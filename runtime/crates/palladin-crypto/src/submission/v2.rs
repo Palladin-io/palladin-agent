@@ -296,7 +296,7 @@ pub fn build_agent_submission_v2(
         1,
         context.agent_access_epoch,
         context.agent_key_version,
-        context.agent_encryption_public_key,
+        context.agent_encryption_key,
         context.agent_signing,
         context.approver,
     )
