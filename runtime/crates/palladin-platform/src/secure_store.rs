@@ -506,7 +506,29 @@ impl OperationAuthorization {
     }
 }
 
+/// Key protection a store provides; declared to the backend at pairing so the
+/// approving user is informed. It never changes what the backend permits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyProtection {
+    Hardened,
+    Convenience,
+}
+
+impl KeyProtection {
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Hardened => "hardened",
+            Self::Convenience => "convenience",
+        }
+    }
+}
+
 pub trait SecretStore {
+    fn key_protection(&self) -> KeyProtection {
+        KeyProtection::Convenience
+    }
+
     fn get(&self, owner_id: &str, slot: SecretSlot) -> Result<Option<SecretSlice<u8>>, StoreError>;
     fn set(&self, owner_id: &str, slot: SecretSlot, secret: &[u8]) -> Result<(), StoreError>;
     fn delete(&self, owner_id: &str, slot: SecretSlot) -> Result<(), StoreError>;

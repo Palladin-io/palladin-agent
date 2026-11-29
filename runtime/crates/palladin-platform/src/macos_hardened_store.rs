@@ -111,6 +111,14 @@ fn capability_tag(
 }
 
 impl SecretStore for MacHardenedSecretStore {
+    fn key_protection(&self) -> crate::secure_store::KeyProtection {
+        if runtime_is_hardened() {
+            crate::secure_store::KeyProtection::Hardened
+        } else {
+            crate::secure_store::KeyProtection::Convenience
+        }
+    }
+
     fn get(&self, owner_id: &str, slot: SecretSlot) -> Result<Option<SecretSlice<u8>>, StoreError> {
         if !direct_read_allowed(slot) {
             return Err(StoreError::AuthorizationFailed);

@@ -6,6 +6,8 @@ use thiserror::Error;
 
 pub mod broker_browser;
 pub mod broker_protocol;
+#[cfg(unix)]
+pub mod convenience_file_store;
 pub mod legacy_typescript_store;
 pub mod secure_store;
 

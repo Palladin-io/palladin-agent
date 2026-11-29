@@ -1555,6 +1555,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                     effective_metadata.display_name.as_deref(),
                     effective_metadata.agent_type.as_deref(),
                     hostname,
+                    self.secrets.key_protection().as_wire(),
                 ) => result?,
             };
             if start.pairing_id != pending.pairing_id() {

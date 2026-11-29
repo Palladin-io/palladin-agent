@@ -14,6 +14,8 @@ macos-hardened = []
 directories.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+hex.workspace = true
+libc.workspace = true
 nix.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -45,3 +47,6 @@ tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

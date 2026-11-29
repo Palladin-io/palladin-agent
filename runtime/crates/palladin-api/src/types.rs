@@ -764,6 +764,7 @@ pub(crate) struct StartBrowserPairingBody<'a> {
     pub display_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub r#type: Option<&'a str>,
+    pub key_protection: &'a str,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
