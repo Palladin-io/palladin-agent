@@ -169,7 +169,7 @@ mod tests {
             .get(OWNER, SecretSlot::Ed25519SecretKey)
             .expect("get")
             .expect("present");
-        assert_eq!(value.expose_secret(), b"secret-bytes");
+        assert!(value.expose_secret() == b"secret-bytes".as_slice());
         let directory = fs::metadata(root.path().join("secrets")).expect("dir");
         assert_eq!(directory.permissions().mode() & 0o777, 0o700);
         let file = fs::metadata(root.path().join("secrets").join(format!(
