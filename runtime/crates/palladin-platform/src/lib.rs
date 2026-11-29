@@ -6,6 +6,8 @@ use thiserror::Error;
 
 pub mod broker_browser;
 pub mod broker_protocol;
+#[cfg(unix)]
+pub mod convenience_file_store;
 pub mod legacy_typescript_store;
 pub mod secure_store;
 
@@ -87,6 +89,11 @@ fn standalone_tier() -> &'static str {
 
 pub fn palladin_root() -> Result<PathBuf, PlatformError> {
     Ok(account_home()?.join(".palladin"))
+}
+
+/// Owner-only directory of the explicitly requested Convenience file store.
+pub fn convenience_secrets_root() -> Result<PathBuf, PlatformError> {
+    Ok(account_home()?.join(".palladin-secrets"))
 }
 
 #[cfg(unix)]

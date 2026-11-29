@@ -79,6 +79,10 @@ impl LinuxBrokerSecretStore {
 }
 
 impl SecretStore for LinuxBrokerSecretStore {
+    fn key_protection(&self) -> palladin_platform::secure_store::KeyProtection {
+        palladin_platform::secure_store::KeyProtection::Hardened
+    }
+
     fn get(&self, owner_id: &str, slot: SecretSlot) -> Result<Option<SecretSlice<u8>>, StoreError> {
         let path = self.path(owner_id, slot)?;
         let metadata = match fs::symlink_metadata(&path) {

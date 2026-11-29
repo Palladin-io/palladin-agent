@@ -53,6 +53,7 @@ const SAFE_CLIENT_ENVIRONMENT: &[&str] = &[
 ];
 #[cfg(target_os = "linux")]
 const SAFE_CONVENIENCE_WORKER_ENVIRONMENT: &[&str] = &[
+    palladin_platform::convenience_file_store::CONVENIENCE_REQUEST_ENVIRONMENT,
     "HOME",
     "USER",
     "LOGNAME",
@@ -87,6 +88,7 @@ pub async fn run(arguments: Vec<String>) -> Result<ExitCode, ClientError> {
         current == Path::new(SYSTEM_CLIENT),
         &mapping,
         current_process_is_in_broker_group()?,
+        palladin_platform::convenience_file_store::convenience_requested(),
     );
     match tier {
         RuntimeTier::Hardened => run_hardened(arguments, current).await,
@@ -447,6 +449,19 @@ fn current_executable() -> Result<PathBuf, ClientError> {
         .map_err(|_| ClientError::Installation)
 }
 
+/// Convenience is allowed only on an explicit request for a UID that was never
+/// designated as a Hardened Agent and is not a broker-group member. The client
+/// and the directly executable worker both enforce it.
+#[must_use]
+pub fn convenience_eligible() -> bool {
+    palladin_platform::convenience_file_store::convenience_requested()
+        && matches!(
+            load_authorized_principal(Path::new("/etc/palladin/agents.d"), current_uid()),
+            Err(PeerError::UnauthorizedUid)
+        )
+        && matches!(current_process_is_in_broker_group(), Ok(false))
+}
+
 fn current_process_is_in_broker_group() -> Result<bool, ClientError> {
     #[cfg(target_os = "linux")]
     {
@@ -472,11 +487,14 @@ fn select_tier<T>(
     is_system_client: bool,
     mapping: &Result<T, PeerError>,
     broker_group_member: bool,
+    convenience_requested: bool,
 ) -> RuntimeTier {
     if is_system_client || mapping.is_ok() {
         return RuntimeTier::Hardened;
     }
-    if cfg!(feature = "local-development")
+    // Convenience is an explicit per-invocation request, never a downgrade of an
+    // authorized Hardened UID or a broker-group member.
+    if (cfg!(feature = "local-development") || convenience_requested)
         && matches!(mapping, Err(PeerError::UnauthorizedUid))
         && !broker_group_member
     {
@@ -635,7 +653,7 @@ pub enum ClientError {
     #[error("the dedicated Agent UID authorization is invalid or revoked")]
     AuthorizationConfiguration,
     #[error(
-        "Linux Hardened requires the signed palladin-runtime system package and an authorized dedicated Agent account. Install the matching DEB/RPM as an administrator, then authorize the account as described at https://github.com/Palladin-io/palladin-agent/blob/main/packaging/linux/README.md. The installation is missing or has unsafe permissions; npm does not install system services and no Convenience fallback is allowed"
+        "Linux Hardened requires the signed palladin-runtime system package and an authorized dedicated Agent account. Install the matching DEB/RPM as an administrator, then authorize the account as described at https://github.com/Palladin-io/palladin-agent/blob/main/packaging/linux/README.md. The installation is missing or has unsafe permissions; npm does not install system services. Where that is impossible, for example in a hosted AI sandbox, set PALLADIN_KEY_PROTECTION=convenience to store the Agent key in owner-only files that any process of this user can read; the approving user is informed"
     )]
     Installation,
     #[error(
@@ -684,15 +702,24 @@ mod tests {
     #[test]
     fn system_client_never_downgrades_when_mapping_is_missing() {
         let mapping: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
-        assert_eq!(select_tier(true, &mapping, false), RuntimeTier::Hardened);
+        assert_eq!(
+            select_tier(true, &mapping, false, false),
+            RuntimeTier::Hardened
+        );
     }
 
     #[test]
     fn designated_or_revoked_uid_never_downgrades() {
         let missing: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
         let revoked: Result<(), PeerError> = Err(PeerError::RevokedUid);
-        assert_eq!(select_tier(false, &missing, true), RuntimeTier::Hardened);
-        assert_eq!(select_tier(false, &revoked, false), RuntimeTier::Hardened);
+        assert_eq!(
+            select_tier(false, &missing, true, false),
+            RuntimeTier::Hardened
+        );
+        assert_eq!(
+            select_tier(false, &revoked, false, false),
+            RuntimeTier::Hardened
+        );
     }
 
     #[cfg(feature = "local-development")]
@@ -700,7 +727,7 @@ mod tests {
     fn only_never_designated_npm_client_uses_convenience() {
         let mapping: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
         assert_eq!(
-            select_tier(false, &mapping, false),
+            select_tier(false, &mapping, false, false),
             RuntimeTier::Convenience
         );
     }
@@ -709,13 +736,50 @@ mod tests {
     #[test]
     fn npm_client_requires_hardened_even_before_first_system_installation() {
         let mapping: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
-        assert_eq!(select_tier(false, &mapping, false), RuntimeTier::Hardened);
+        assert_eq!(
+            select_tier(false, &mapping, false, false),
+            RuntimeTier::Hardened
+        );
+    }
+
+    #[test]
+    fn explicit_convenience_request_applies_only_to_a_never_designated_uid() {
+        let missing: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
+        let revoked: Result<(), PeerError> = Err(PeerError::RevokedUid);
+        let authorized: Result<(), PeerError> = Ok(());
+        assert_eq!(
+            select_tier(false, &missing, false, true),
+            RuntimeTier::Convenience
+        );
+        assert_eq!(
+            select_tier(true, &missing, false, true),
+            RuntimeTier::Hardened
+        );
+        assert_eq!(
+            select_tier(false, &missing, true, true),
+            RuntimeTier::Hardened
+        );
+        assert_eq!(
+            select_tier(false, &revoked, false, true),
+            RuntimeTier::Hardened
+        );
+        assert_eq!(
+            select_tier(false, &authorized, false, true),
+            RuntimeTier::Hardened
+        );
     }
 
     #[test]
     fn invalid_authorization_never_uses_convenience() {
         let mapping: Result<(), PeerError> = Err(PeerError::AuthorizationConfiguration);
-        assert_eq!(select_tier(false, &mapping, false), RuntimeTier::Hardened);
+        assert_eq!(
+            select_tier(false, &mapping, false, false),
+            RuntimeTier::Hardened
+        );
+        assert_eq!(
+            select_tier(false, &mapping, false, true),
+            RuntimeTier::Hardened
+        );
     }
 
     #[tokio::test]

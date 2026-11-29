@@ -48,8 +48,15 @@ pub fn load_authorized_principal(
     directory: &Path,
     uid: u32,
 ) -> Result<AuthorizedPrincipal, PeerError> {
-    let directory_metadata =
-        fs::symlink_metadata(directory).map_err(|_| PeerError::UnauthorizedUid)?;
+    // Only a missing directory proves the UID was never designated; any other
+    // lookup failure may hide an active or revoked record and fails closed.
+    let directory_metadata = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PeerError::UnauthorizedUid);
+        }
+        Err(_) => return Err(PeerError::AuthorizationConfiguration),
+    };
     if !directory_metadata.file_type().is_dir()
         || directory_metadata.file_type().is_symlink()
         || directory_metadata.uid() != 0
@@ -257,8 +264,8 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        PeerError, parse_principal_record, prepare_principal_profile_root, principal_profile_root,
-        valid_authorized_host,
+        PeerError, load_authorized_principal, parse_principal_record,
+        prepare_principal_profile_root, principal_profile_root, valid_authorized_host,
     };
 
     #[test]
@@ -318,6 +325,25 @@ mod tests {
             principal_profile_root(root, "1001"),
             Err(PeerError::InvalidStateRoot)
         ));
+    }
+
+    #[test]
+    fn only_a_missing_authorization_directory_means_never_designated() {
+        let root = tempfile::tempdir().expect("root");
+        assert!(matches!(
+            load_authorized_principal(&root.path().join("agents.d"), 1001),
+            Err(PeerError::UnauthorizedUid)
+        ));
+
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).expect("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("permissions");
+        let result = load_authorized_principal(&locked.join("agents.d"), 1001);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("restore");
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        assert!(matches!(result, Err(PeerError::AuthorizationConfiguration)));
     }
 
     #[test]

@@ -63,6 +63,7 @@ impl<'a> BrowserPairingClient<'a> {
         display_name: Option<&str>,
         agent_type: Option<&str>,
         hostname: &str,
+        key_protection: &str,
     ) -> Result<crate::StartBrowserPairingResponse, ApiError> {
         let public_key = STANDARD.encode(self.encryption_identity.public_key());
         let signing_public_key = STANDARD.encode(self.signing_identity.public_key());
@@ -73,6 +74,7 @@ impl<'a> BrowserPairingClient<'a> {
             display_name,
             r#type: agent_type,
             hostname,
+            key_protection,
         })
         .map_err(|_| ApiError::InvalidInput)?;
         let response = self
@@ -1307,7 +1309,12 @@ mod tests {
         .expect("pairing client");
 
         client
-            .start(None, Some("custom/runtime"), "pairing-workstation")
+            .start(
+                None,
+                Some("custom/runtime"),
+                "pairing-workstation",
+                "convenience",
+            )
             .await
             .expect("start");
         let status = client.poll().await.expect("retried pending status");
@@ -1326,6 +1333,7 @@ mod tests {
         assert_eq!(payload["pairingId"], pairing_id);
         assert_eq!(payload["type"], "custom/runtime");
         assert_eq!(payload["hostname"], "pairing-workstation");
+        assert_eq!(payload["keyProtection"], "convenience");
         assert!(payload.get("displayName").is_none());
 
         let timestamp = header_value(headers, "x-agent-timestamp")
@@ -1372,7 +1380,7 @@ mod tests {
 
         assert_eq!(
             client
-                .start(None, None, "pairing-workstation")
+                .start(None, None, "pairing-workstation", "hardened")
                 .await
                 .expect_err("oversized response"),
             ApiError::SizeLimitExceeded

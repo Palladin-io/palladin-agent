@@ -75,6 +75,8 @@ const EXIT_UNSAFE_ENVIRONMENT: u8 = 78;
 #[cfg(windows)]
 const WINDOWS_HARDENED_TIER: &str = "Hardened - restricted LocalService service-SID broker with authenticated AppContainer and Windows Hello consent";
 #[cfg(target_os = "linux")]
+const LINUX_CONVENIENCE_FILE_TIER: &str = "Convenience - explicitly requested; owner-only files in ~/.palladin-secrets that any process running as this user can read. The approving user is informed";
+#[cfg(target_os = "linux")]
 const LINUX_HARDENED_TIER: &str = "Hardened - dedicated Agent UID, authenticated Unix broker, encrypted broker-owned store, and separate executor UID";
 
 #[tokio::main]
@@ -146,6 +148,13 @@ async fn main() -> ExitCode {
         Ok(store) => store,
         Err(error) => return fail(&error.to_string()),
     };
+    #[cfg(target_os = "linux")]
+    let runtime_storage_tier = if matches!(secret_store, RuntimeSecretStore::ConvenienceFile(_)) {
+        LINUX_CONVENIENCE_FILE_TIER
+    } else {
+        hardened_tier_description(hardened_worker_root.is_some())
+    };
+    #[cfg(not(target_os = "linux"))]
     let runtime_storage_tier = hardened_tier_description(hardened_worker_root.is_some());
 
     let root = match hardened_worker_root {
@@ -419,9 +428,23 @@ enum RuntimeSecretStore {
     Hardened(BrokerSecretStore),
     #[cfg(target_os = "linux")]
     LinuxHardened(LinuxBrokerSecretStore),
+    #[cfg(target_os = "linux")]
+    ConvenienceFile(palladin_platform::convenience_file_store::ConvenienceFileSecretStore),
 }
 
 impl SecretStore for RuntimeSecretStore {
+    fn key_protection(&self) -> palladin_platform::secure_store::KeyProtection {
+        match self {
+            Self::Convenience(store) => store.key_protection(),
+            #[cfg(windows)]
+            Self::Hardened(store) => store.key_protection(),
+            #[cfg(target_os = "linux")]
+            Self::LinuxHardened(store) => store.key_protection(),
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => store.key_protection(),
+        }
+    }
+
     fn get(
         &self,
         owner_id: &str,
@@ -433,6 +456,8 @@ impl SecretStore for RuntimeSecretStore {
             Self::Hardened(store) => store.get(owner_id, slot),
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.get(owner_id, slot),
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => store.get(owner_id, slot),
         }
     }
 
@@ -443,6 +468,8 @@ impl SecretStore for RuntimeSecretStore {
             Self::Hardened(store) => store.set(owner_id, slot, secret),
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.set(owner_id, slot, secret),
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => store.set(owner_id, slot, secret),
         }
     }
 
@@ -453,6 +480,8 @@ impl SecretStore for RuntimeSecretStore {
             Self::Hardened(store) => store.delete(owner_id, slot),
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.delete(owner_id, slot),
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => store.delete(owner_id, slot),
         }
     }
 
@@ -463,6 +492,8 @@ impl SecretStore for RuntimeSecretStore {
             Self::Hardened(store) => store.requires_operation_authorization(),
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.requires_operation_authorization(),
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => store.requires_operation_authorization(),
         }
     }
 
@@ -473,6 +504,8 @@ impl SecretStore for RuntimeSecretStore {
             Self::Hardened(store) => store.initialize_operation_authorization(identity_id),
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.initialize_operation_authorization(identity_id),
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => store.initialize_operation_authorization(identity_id),
         }
     }
 
@@ -488,6 +521,8 @@ impl SecretStore for RuntimeSecretStore {
             Self::Hardened(store) => store.authorize_operation(scope, prompt, binding),
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.authorize_operation(scope, prompt, binding),
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => store.authorize_operation(scope, prompt, binding),
         }
     }
 
@@ -506,6 +541,10 @@ impl SecretStore for RuntimeSecretStore {
             Self::Hardened(store) => store.get_authorized(owner_id, slot, authorization, binding),
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => {
+                store.get_authorized(owner_id, slot, authorization, binding)
+            }
+            #[cfg(target_os = "linux")]
+            Self::ConvenienceFile(store) => {
                 store.get_authorized(owner_id, slot, authorization, binding)
             }
         }
@@ -537,6 +576,11 @@ fn runtime_secret_store(
         || {
             if cfg!(feature = "local-development") {
                 Ok(RuntimeSecretStore::Convenience(NativeSecretStore::default()))
+            } else if palladin_linux_broker::client::convenience_eligible() {
+                let root = palladin_platform::convenience_secrets_root()
+                    .map_err(|_| StoreError::Unavailable)?;
+                palladin_platform::convenience_file_store::ConvenienceFileSecretStore::open(&root)
+                    .map(RuntimeSecretStore::ConvenienceFile)
             } else {
                 Err(StoreError::Unavailable)
             }

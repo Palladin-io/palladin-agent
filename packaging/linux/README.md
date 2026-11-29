@@ -29,6 +29,24 @@ identity continuity, revocation and cleanup through the broker boundary. Record
 the exact package/source and actual host distribution; no Windows acceptance is
 claimed by this Linux rollout.
 
+## Sandboxes without a system package (Convenience)
+
+Hosted AI sandboxes and containers without root cannot install the system
+package. There, and only when explicitly requested, the npm client may run
+Convenience:
+
+```bash
+export PALLADIN_KEY_PROTECTION=convenience
+palladin pair-agent --host https://api.palladin.io
+```
+
+The Agent identity is stored in owner-only files under `~/.palladin-secrets`.
+Any process running as the same user, including the AI agent itself, can read
+it. Pairing declares `keyProtection: convenience`; the web and mobile approval
+screens show it so the approving user decides what to grant. An authorized
+Hardened Agent UID or a broker-group member never uses Convenience, even with
+the variable set. Without the variable, behavior is unchanged.
+
 ## Platform contract
 
 The installer accepts these candidate targets on x64 and ARM64:
