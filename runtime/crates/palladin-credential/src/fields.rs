@@ -184,6 +184,9 @@ fn resolve_by_label<'a>(
         }
         [] => {}
     }
+    if let Some(id) = label.strip_prefix("custom:") {
+        return resolve_by_id(secret, id).map(Selected::Custom);
+    }
 
     let lower = Zeroizing::new(label.to_lowercase());
     if lower.as_str() == "totp"
@@ -365,6 +368,29 @@ mod tests {
             ),
             Err(FieldSelectionError::DuplicateLabel { .. })
         ));
+    }
+
+    #[test]
+    fn custom_field_selector_accepts_label_or_public_identifier() {
+        let parsed = parse_secret(
+            br#"{"password":"primary","fields":[{"id":"11111111-1111-4111-8111-111111111111","label":"auth_token","type":"concealed","value":"synthetic"}]}"#,
+        )
+        .expect("parse");
+        for selector in ["auth_token", "custom:11111111-1111-4111-8111-111111111111"] {
+            let resolved = resolve_field_at(
+                &parsed,
+                &FieldSelector {
+                    field: Some(selector.to_owned()),
+                    field_id: None,
+                },
+                59,
+            )
+            .expect("custom field selector");
+            assert!(
+                resolved.expose_for_authorized_operation() == "synthetic",
+                "custom field selector diverged"
+            );
+        }
     }
 
     #[test]
