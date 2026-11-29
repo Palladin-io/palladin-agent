@@ -576,7 +576,7 @@ fn runtime_secret_store(
         || {
             if cfg!(feature = "local-development") {
                 Ok(RuntimeSecretStore::Convenience(NativeSecretStore::default()))
-            } else if palladin_platform::convenience_file_store::convenience_requested() {
+            } else if palladin_linux_broker::client::convenience_eligible() {
                 let root = palladin_platform::convenience_secrets_root()
                     .map_err(|_| StoreError::Unavailable)?;
                 palladin_platform::convenience_file_store::ConvenienceFileSecretStore::open(&root)

@@ -449,6 +449,19 @@ fn current_executable() -> Result<PathBuf, ClientError> {
         .map_err(|_| ClientError::Installation)
 }
 
+/// Convenience is allowed only on an explicit request for a UID that was never
+/// designated as a Hardened Agent and is not a broker-group member. The client
+/// and the directly executable worker both enforce it.
+#[must_use]
+pub fn convenience_eligible() -> bool {
+    palladin_platform::convenience_file_store::convenience_requested()
+        && matches!(
+            load_authorized_principal(Path::new("/etc/palladin/agents.d"), current_uid()),
+            Err(PeerError::UnauthorizedUid)
+        )
+        && matches!(current_process_is_in_broker_group(), Ok(false))
+}
+
 fn current_process_is_in_broker_group() -> Result<bool, ClientError> {
     #[cfg(target_os = "linux")]
     {
