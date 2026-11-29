@@ -40,7 +40,7 @@ export PALLADIN_KEY_PROTECTION=convenience
 palladin pair-agent --host https://api.palladin.io
 ```
 
-The Agent identity is stored in owner-only files under `~/.palladin/secrets`.
+The Agent identity is stored in owner-only files under `~/.palladin-secrets`.
 Any process running as the same user, including the AI agent itself, can read
 it. Pairing declares `keyProtection: convenience`; the web and mobile approval
 screens show it so the approving user decides what to grant. An authorized

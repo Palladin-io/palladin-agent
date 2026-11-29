@@ -31,14 +31,13 @@ pub struct ConvenienceFileSecretStore {
 }
 
 impl ConvenienceFileSecretStore {
-    /// Opens `<palladin root>/secrets`, creating it owner-only when absent.
-    pub fn open(palladin_root: &Path) -> Result<Self, StoreError> {
+    /// Opens an owner-only secret directory, creating it when absent. It is kept
+    /// outside the public profile root, which must stay empty before first init.
+    pub fn open(directory: &Path) -> Result<Self, StoreError> {
         let owner_uid = nix::unistd::getuid().as_raw();
-        ensure_private_directory(palladin_root, owner_uid)?;
-        let directory = palladin_root.join("secrets");
-        ensure_private_directory(&directory, owner_uid)?;
+        ensure_private_directory(directory, owner_uid)?;
         Ok(Self {
-            directory,
+            directory: directory.to_path_buf(),
             owner_uid,
         })
     }
@@ -160,7 +159,7 @@ mod tests {
     #[test]
     fn stores_owner_only_files_and_round_trips() {
         let root = tempfile::tempdir().expect("tempdir");
-        let store = ConvenienceFileSecretStore::open(root.path()).expect("store");
+        let store = ConvenienceFileSecretStore::open(&root.path().join("secrets")).expect("store");
         store
             .set(OWNER, SecretSlot::Ed25519SecretKey, b"secret-bytes")
             .expect("set");
@@ -202,7 +201,7 @@ mod tests {
     #[test]
     fn rejects_invalid_owners_and_widened_or_linked_files() {
         let root = tempfile::tempdir().expect("tempdir");
-        let store = ConvenienceFileSecretStore::open(root.path()).expect("store");
+        let store = ConvenienceFileSecretStore::open(&root.path().join("secrets")).expect("store");
         assert!(matches!(
             store.set("../escape", SecretSlot::Ed25519SecretKey, b"x"),
             Err(StoreError::InvalidOwner)
@@ -240,7 +239,7 @@ mod tests {
         let secrets = root.path().join("secrets");
         fs::create_dir(&secrets).expect("dir");
         fs::set_permissions(&secrets, fs::Permissions::from_mode(0o755)).expect("chmod");
-        ConvenienceFileSecretStore::open(root.path()).expect("store");
+        ConvenienceFileSecretStore::open(&root.path().join("secrets")).expect("store");
         assert_eq!(
             fs::metadata(&secrets).expect("dir").permissions().mode() & 0o777,
             0o700

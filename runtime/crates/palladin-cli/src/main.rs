@@ -75,7 +75,7 @@ const EXIT_UNSAFE_ENVIRONMENT: u8 = 78;
 #[cfg(windows)]
 const WINDOWS_HARDENED_TIER: &str = "Hardened - restricted LocalService service-SID broker with authenticated AppContainer and Windows Hello consent";
 #[cfg(target_os = "linux")]
-const LINUX_CONVENIENCE_FILE_TIER: &str = "Convenience - explicitly requested; owner-only files in ~/.palladin/secrets that any process running as this user can read. The approving user is informed";
+const LINUX_CONVENIENCE_FILE_TIER: &str = "Convenience - explicitly requested; owner-only files in ~/.palladin-secrets that any process running as this user can read. The approving user is informed";
 #[cfg(target_os = "linux")]
 const LINUX_HARDENED_TIER: &str = "Hardened - dedicated Agent UID, authenticated Unix broker, encrypted broker-owned store, and separate executor UID";
 
@@ -577,8 +577,8 @@ fn runtime_secret_store(
             if cfg!(feature = "local-development") {
                 Ok(RuntimeSecretStore::Convenience(NativeSecretStore::default()))
             } else if palladin_platform::convenience_file_store::convenience_requested() {
-                let root =
-                    palladin_platform::palladin_root().map_err(|_| StoreError::Unavailable)?;
+                let root = palladin_platform::convenience_secrets_root()
+                    .map_err(|_| StoreError::Unavailable)?;
                 palladin_platform::convenience_file_store::ConvenienceFileSecretStore::open(&root)
                     .map(RuntimeSecretStore::ConvenienceFile)
             } else {

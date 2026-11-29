@@ -91,6 +91,11 @@ pub fn palladin_root() -> Result<PathBuf, PlatformError> {
     Ok(account_home()?.join(".palladin"))
 }
 
+/// Owner-only directory of the explicitly requested Convenience file store.
+pub fn convenience_secrets_root() -> Result<PathBuf, PlatformError> {
+    Ok(account_home()?.join(".palladin-secrets"))
+}
+
 #[cfg(unix)]
 fn account_home() -> Result<PathBuf, PlatformError> {
     use nix::unistd::{Uid, User};
