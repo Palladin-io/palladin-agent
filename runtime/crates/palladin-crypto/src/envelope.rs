@@ -1496,10 +1496,21 @@ fn normalize_projected_member_secret(
     projected.0["fields"] = Value::Array(std::mem::take(&mut fields.0));
     let projected_bytes =
         Zeroizing::new(serde_json::to_vec(&projected.0).map_err(|_| CryptoError::InvalidEncoding)?);
-    normalize_grant_payload(
+    let custom_labels = custom_fields
+        .iter()
+        .filter_map(|field| {
+            let object = field.as_object()?;
+            Some((
+                object.get("id")?.as_str()?.to_owned(),
+                object.get("label")?.as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    normalize_grant_payload_with_labels(
         &projected_bytes,
         &projected_field_ids(&projected.0)?,
         requested_method,
+        &custom_labels,
     )
 }
 
@@ -2110,6 +2121,22 @@ fn normalize_grant_payload(
     envelope_field_ids: &[String],
     requested_method: u16,
 ) -> Result<NormalizedGrant, CryptoError> {
+    normalize_grant_payload_with_labels(
+        plaintext,
+        envelope_field_ids,
+        requested_method,
+        &BTreeMap::new(),
+    )
+}
+
+// Grant payloads carry no labels; a FULL MemberSecret does, and label selectors
+// such as `exec --env NAME=label` depend on them reaching the parsed credential.
+fn normalize_grant_payload_with_labels(
+    plaintext: &[u8],
+    envelope_field_ids: &[String],
+    requested_method: u16,
+    custom_labels: &BTreeMap<String, String>,
+) -> Result<NormalizedGrant, CryptoError> {
     let text = std::str::from_utf8(plaintext).map_err(|_| CryptoError::InvalidEncoding)?;
     let canonical_value =
         SensitiveJson(serde_json::from_str(text).map_err(|_| CryptoError::InvalidEncoding)?);
@@ -2190,7 +2217,13 @@ fn normalize_grant_payload(
                 if matches!(field.id.as_str(), "key.url" | "credential.url") {
                     has_inject_origin = !value.is_empty();
                 }
-                insert_scalar_field(normalized_object, &mut custom_fields.0, &field, &value)?;
+                insert_scalar_field(
+                    normalized_object,
+                    &mut custom_fields.0,
+                    &field,
+                    &value,
+                    custom_labels,
+                )?;
             }
             "totp" => {
                 if field.value.is_null() && field.id == "credential.totp" {
@@ -2198,7 +2231,7 @@ fn normalize_grant_payload(
                 }
                 if runtime_totp {
                     crate::validate_runtime_totp_source(&field.value)?;
-                    let mut value = custom_field(&field, Value::Null);
+                    let mut value = custom_field(&field, Value::Null, custom_labels);
                     value["value"] = std::mem::take(&mut field.value);
                     if field.id == "credential.totp" {
                         value["label"] = Value::String("totp".to_owned());
@@ -2346,6 +2379,7 @@ fn insert_scalar_field(
     custom_fields: &mut Vec<Value>,
     field: &GrantField,
     value: &str,
+    custom_labels: &BTreeMap<String, String>,
 ) -> Result<(), CryptoError> {
     let target = match field.id.as_str() {
         "key.value" => "value",
@@ -2358,7 +2392,11 @@ fn insert_scalar_field(
         "script.source" => "script",
         "script.notes" => "notes",
         custom if is_custom_field_id(custom) => {
-            custom_fields.push(custom_field(field, Value::String(value.to_owned())));
+            custom_fields.push(custom_field(
+                field,
+                Value::String(value.to_owned()),
+                custom_labels,
+            ));
             return Ok(());
         }
         _ => return Err(CryptoError::InvalidDescriptor),
@@ -2367,10 +2405,14 @@ fn insert_scalar_field(
     Ok(())
 }
 
-fn custom_field(field: &GrantField, value: Value) -> Value {
+fn custom_field(
+    field: &GrantField,
+    value: Value,
+    custom_labels: &BTreeMap<String, String>,
+) -> Value {
     serde_json::json!({
         "id": field.id.strip_prefix("custom:").unwrap_or(&field.id),
-        "label": field.id,
+        "label": custom_labels.get(&field.id).unwrap_or(&field.id),
         "type": field.kind,
         "value": value,
         "agentVisible": true,
@@ -3079,6 +3121,80 @@ mod tests {
         assert_eq!(
             normalized.plaintext,
             br#"{"password":"not-a-real-password","url":"postgresql://fixture.invalid"}"#
+        );
+    }
+
+    #[test]
+    fn full_projection_keeps_custom_field_labels_for_label_selectors() {
+        let plaintext = serde_json::to_string(&serde_json::json!({
+            "agentFieldAccess": {
+                "agentLabel": "discovery",
+                "color": "never",
+                "credential.password": "onGrantValue",
+                "credential.totp": "never",
+                "credential.url": "onGrantValue",
+                "credential.urlDomain": "discovery",
+                "credential.username": "onGrantValue",
+                "custom:11111111-1111-4111-8111-111111111111": "onGrantValue",
+                "custom:22222222-2222-4222-8222-222222222222": "onGrantValue",
+                "description": "never",
+                "entryType": "discovery",
+                "icon": "never",
+                "memberLabel": "never",
+                "notes": "never"
+            },
+            "agentLabel": "Fixture login",
+            "color": null,
+            "content": {
+                "customFields": [
+                    {
+                        "id": "custom:11111111-1111-4111-8111-111111111111",
+                        "label": "auth_token",
+                        "type": "concealed",
+                        "value": "fixture-token"
+                    },
+                    {
+                        "id": "custom:22222222-2222-4222-8222-222222222222",
+                        "label": "ct0",
+                        "type": "text",
+                        "value": "fixture-ct0"
+                    }
+                ],
+                "notes": null,
+                "password": "fixture-password",
+                "totp": null,
+                "url": "https://fixture.invalid/login",
+                "urlDomain": "fixture.invalid",
+                "username": "fixture-user"
+            },
+            "description": null,
+            "discoverable": true,
+            "entryType": "credential",
+            "icon": null,
+            "memberLabel": "Member-only fixture label",
+            "schema": "palladin.member-secret.v1"
+        }))
+        .expect("canonical MemberSecret with custom fields");
+
+        let normalized =
+            normalize_full_member_secret(plaintext.as_bytes(), 2, 0).expect("FULL exec projection");
+        let projected: Value =
+            serde_json::from_slice(&normalized.plaintext).expect("projected exec credential");
+        let labels: Vec<(&str, &str)> = projected["fields"]
+            .as_array()
+            .expect("custom fields")
+            .iter()
+            .map(|field| {
+                (
+                    field["label"].as_str().expect("label"),
+                    field["value"].as_str().expect("value"),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            labels,
+            [("auth_token", "fixture-token"), ("ct0", "fixture-ct0")]
         );
     }
 
