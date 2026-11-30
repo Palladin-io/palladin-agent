@@ -2445,26 +2445,32 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             &organization_owners,
         );
         let scope = OperationScope::new(&profile.identity_id, &organization_owners)?;
-        let authorization = self.secrets.authorize_operation(
-            &scope,
-            request.operation.authorization_prompt(),
-            &binding,
-        )?;
+        // The hardened macOS authorization is not `Send`; it must be dropped before the
+        // key-migration `.await` so the session future stays `Send`.
+        let (stored, organization_api_key, lease) = {
+            let authorization = self.secrets.authorize_operation(
+                &scope,
+                request.operation.authorization_prompt(),
+                &binding,
+            )?;
+            let stored = self.read_identity_authorized(
+                &profile.identity_id,
+                Some(&config),
+                &authorization,
+                &binding,
+            )?;
+            let organization_api_key = self.load_organization_api_key_authorized(
+                &config.organization_credential_id,
+                &authorization,
+                &binding,
+            )?;
+            (stored, organization_api_key, authorization.into_lease()?)
+        };
         let StoredIdentity {
             keys: encryption,
             pending: pending_encryption_key,
             signing,
-        } = self.read_identity_authorized(
-            &profile.identity_id,
-            Some(&config),
-            &authorization,
-            &binding,
-        )?;
-        let organization_api_key = self.load_organization_api_key_authorized(
-            &config.organization_credential_id,
-            &authorization,
-            &binding,
-        )?;
+        } = stored;
         let host = ApiHost::parse(&config.host).map_err(|_| RuntimeError::InvalidPublicConfig)?;
         let agent_id = config
             .agent_id
@@ -2487,7 +2493,6 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             hostname,
             signing,
         )?;
-        let lease = authorization.into_lease()?;
         let (config, encryption) = if config.agent_active {
             // A failed step changes nothing durable and is retried on the next session.
             match self
