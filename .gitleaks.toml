@@ -50,3 +50,8 @@ regexes = [
   '^GEZDGNBVGY3TQOJQGEZDGNBVGY======$',
   '^GEZDGNBVGY3TQOJQGEZDGNBV$',
 ]
+
+[[allowlists]]
+description = "CVT-763 first commit: a synthetic PEM header around the literal x in a unit test, replaced in 6a2ff6b; not key material"
+targetRules = ["private-key"]
+commits = ["7682fab7573b3866fc326250349d37e0735c5081"]
