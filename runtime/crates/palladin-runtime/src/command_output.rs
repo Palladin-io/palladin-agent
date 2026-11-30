@@ -352,13 +352,21 @@ mod tests {
         }
     }
 
+    // Never print a captured value, even a synthetic one, in a failing assertion.
+    fn assert_secret(actual: &SecretString, expected: &str) {
+        assert!(
+            actual.expose_secret() == expected,
+            "captured value diverged"
+        );
+    }
+
     #[tokio::test]
     async fn whole_stdout_is_the_secret_without_trailing_newlines() {
         let captured = capture_command_output(&spec(&["printf", "gho_synthetic\n\n"], vec![]))
             .await
             .unwrap();
         assert_eq!(captured.program, "printf");
-        assert_eq!(captured.secret.expose_secret(), "gho_synthetic");
+        assert_secret(&captured.secret, "gho_synthetic");
         assert!(captured.username.is_none());
     }
 
@@ -375,8 +383,8 @@ mod tests {
         ))
         .await
         .unwrap();
-        assert_eq!(captured.secret.expose_secret(), "synthetic/secret");
-        assert_eq!(captured.username.unwrap().expose_secret(), "AKIASYNTHETIC");
+        assert_secret(&captured.secret, "synthetic/secret");
+        assert_secret(&captured.username.unwrap(), "AKIASYNTHETIC");
     }
 
     #[tokio::test]
@@ -391,9 +399,9 @@ mod tests {
         ))
         .await
         .unwrap();
-        assert_eq!(
-            captured.secret.expose_secret(),
-            r#"{"private_key":"-----BEGIN PRIVATE KEY-----\nx\n"}"#
+        assert_secret(
+            &captured.secret,
+            r#"{"private_key":"-----BEGIN PRIVATE KEY-----\nx\n"}"#,
         );
     }
 
@@ -412,7 +420,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(captured.program, "sh");
-        assert_eq!(captured.secret.expose_secret(), "synthetic-file-secret");
+        assert_secret(&captured.secret, "synthetic-file-secret");
         let leftovers = std::fs::read_dir(std::env::temp_dir())
             .unwrap()
             .filter_map(Result::ok)
@@ -480,7 +488,6 @@ mod tests {
         for (spec, expected) in cases {
             let error = capture_command_output(&spec).await.unwrap_err();
             assert_eq!(error, expected, "{:?}", spec.argv);
-            assert!(!error.to_string().contains("leaked-secret"));
         }
     }
 

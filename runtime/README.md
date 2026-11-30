@@ -93,12 +93,28 @@ Vault creation, onboarding, and recovery materially more complex.
 
 `palladin submit new|update` proposes an Entry, or a new secret for a granted Entry,
 under the [`palladin-agent-submission` v1](contracts/agent-submission/README.md)
-contract. The secret comes only from the native CSPRNG generator (`--generate`,
-honoring explicit length, class and symbol constraints; an unsatisfiable policy fails
-before anything else) or from a masked, confirmed prompt on an interactive terminal
-(`--from-prompt`; piped or redirected stdin is refused because it could carry model
-output, an environment variable or a file). It is never accepted in argv or environment variables, printed,
-logged, returned to MCP, or persisted.
+contract. The secret comes from exactly one source:
+
+- `--generate`: the native CSPRNG generator, honoring explicit length, class and symbol
+  constraints; an unsatisfiable policy fails before anything else.
+- `--from-prompt`: a masked, confirmed prompt on an interactive terminal; piped or redirected
+  stdin is refused because it could carry model output, an environment variable or a file.
+- `--from-browser <plan>`: fields captured by the paired extension
+  ([payload v2](../docs/browser-capture.md)).
+- `--from-command -- <argv>` (MCP `submit_from_command`): the output of a provider CLI that the
+  runtime itself runs from an argv list, without a shell, with stdin closed and stderr discarded,
+  for at most 120 seconds and 64 KiB. `--output-field TARGET[=JSON_POINTER]` maps the output to
+  `secret`, `username` or `notes`; without it the whole output, minus trailing newlines, is the
+  secret. `{palladin-secret-file}` in an argument becomes a path in a fresh owner-only temporary
+  directory, read and removed afterwards. The payload is
+  [`agent-submission` v3](contracts/agent-submission/v3/README.md): v2 plus an authenticated
+  `secretSource` with the program name, so the reviewer is warned that an Agent-chosen command
+  produced the value. If the command completed but the submission was not saved, the result says
+  that the issued secret exists only at the provider and must be revoked there.
+
+The secret is never accepted in argv or environment variables, printed, logged, returned to MCP,
+or persisted. The operating-system authorization for a command submission is bound to the
+request, the full argv, the output mapping and the description.
 
 Before any secret is generated or encrypted, the runtime verifies the organization's
 approver manifest chain. The first manifest is a trust-on-first-use introduction from
