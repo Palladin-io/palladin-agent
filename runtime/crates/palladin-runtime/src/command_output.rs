@@ -100,6 +100,22 @@ pub enum CommandOutputError {
     MissingField(&'static str),
 }
 
+impl CommandOutputError {
+    /// The provider command ran to completion, so it may already have issued a secret.
+    #[must_use]
+    pub const fn command_completed(&self) -> bool {
+        matches!(
+            self,
+            Self::TimedOut
+                | Self::SecretFileMissing
+                | Self::OutputTooLarge
+                | Self::NotUtf8
+                | Self::NotJson
+                | Self::MissingField(_)
+        )
+    }
+}
+
 pub async fn capture_command_output(
     spec: &CommandOutputSpec,
 ) -> Result<CapturedCommandOutput, CommandOutputError> {

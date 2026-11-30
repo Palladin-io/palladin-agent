@@ -24,12 +24,15 @@ use palladin_credential::wait::{
     parse_wait_duration,
 };
 use palladin_crypto::ScriptExecutionParameters;
+use palladin_crypto::SubmissionEntryType;
 use palladin_inject::{BrowserTarget, InjectExecution, InjectOperation, InjectServiceError};
+use palladin_runtime::command_output::{CommandOutputSpec, OutputField, OutputTarget};
 use palladin_runtime::{
-    BrowserPairingMetadata, CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome,
-    CredentialExecRequest, CredentialOutputPolicy, InvocationSurface, OperationConnection,
-    OperationDescriptor, OperatorOutput, RuntimeError, RuntimeService, SecretStore,
-    open_system_browser,
+    AgentSubmissionResult, BrowserPairingMetadata, CredentialDelivery, CredentialDeliveryRequest,
+    CredentialExecOutcome, CredentialExecRequest, CredentialOutputPolicy, InvocationSurface,
+    OperationConnection, OperationDescriptor, OperatorOutput, RuntimeError, RuntimeService,
+    SecretStore, SubmissionHint, SubmissionRequest, SubmissionRequestTarget, SubmissionResult,
+    command_submission_digest, open_system_browser, validate_command_submission,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -59,7 +62,7 @@ const UNSUPPORTED_VERSION_SENTINEL: &str = "palladin-unsupported-version";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
     ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const GET_EXPOSURE_WARNING: &str = "Note: this secret is now in the Agent's context. On a hosted LLM it may leave your machine. Prefer exec_with_credential or inject_credential when the credential only needs to authenticate another operation.";
-const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.3/mcp-tools.json");
+const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.4/mcp-tools.json");
 
 type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'a>>;
 
@@ -118,6 +121,11 @@ pub trait McpApplication: Send + Sync + 'static {
     fn report_stale<'a>(
         &'a self,
         input: ReportStaleInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a>;
+    fn submit_from_command<'a>(
+        &'a self,
+        input: SubmitFromCommandInput,
         cancellation: CancellationToken,
     ) -> ApplicationFuture<'a>;
 }
@@ -584,6 +592,81 @@ where
             }
         })
     }
+
+    fn submit_from_command<'a>(
+        &'a self,
+        input: SubmitFromCommandInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let label = input.label.as_deref().map(str::trim);
+            let target = match input.kind {
+                SubmissionKindInput::New => SubmissionRequestTarget::New {
+                    suggested_vault_id: input.suggested_vault_id.as_deref().map(str::trim),
+                },
+                SubmissionKindInput::Update => {
+                    match (input.vault_id.as_deref(), input.entry_id.as_deref()) {
+                        (Some(vault_id), Some(entry_id)) => SubmissionRequestTarget::Update {
+                            vault_id: vault_id.trim(),
+                            entry_id: entry_id.trim(),
+                        },
+                        _ => {
+                            return ToolOutcome::error(
+                                "vaultId and entryId are required for update.",
+                            );
+                        }
+                    }
+                }
+            };
+            let request = SubmissionRequest {
+                target,
+                entry_type: Some(input.r#type.into()),
+                label,
+                url: input.url.as_deref().map(str::trim),
+                username: input.username.as_deref().map(str::trim),
+            };
+            let spec = CommandOutputSpec {
+                argv: input.command,
+                fields: input
+                    .output_fields
+                    .into_iter()
+                    .map(|field| OutputField {
+                        target: field.target.into(),
+                        pointer: field.pointer,
+                    })
+                    .collect(),
+            };
+            if let Err(result) = validate_command_submission(&request, &spec.fields) {
+                return submission_outcome(&result);
+            }
+            let description = input.description.as_deref().map(str::trim);
+            let descriptor = OperationDescriptor::SubmitEntry {
+                surface: InvocationSurface::Mcp,
+                request_digest: command_submission_digest(&request, &spec, description),
+            };
+            let session = match self.service.open_session(
+                Some(input.profile.trim()),
+                &self.hostname,
+                &self.connection,
+                descriptor,
+            ) {
+                Ok(session) => session,
+                Err(error) => return runtime_failure(&error),
+            };
+            if cancellation.is_cancelled() {
+                return ToolOutcome::error("Submission was cancelled before the command ran.");
+            }
+            // Not cancellable once started: interrupting the provider command could leave an
+            // issued secret that is neither saved nor reported. The command has its own timeout.
+            match session
+                .submit_from_command(request, description, &spec)
+                .await
+            {
+                Ok(result) => submission_outcome(&result),
+                Err(error) => ToolOutcome::error(error.to_string()),
+            }
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -707,6 +790,16 @@ impl<A: McpApplication> PalladinMcpServer<A> {
                     McpError::internal_error("Another credential operation is in progress", None)
                 })?;
                 self.application.inject(input, cancellation).await
+            }
+            "submit_from_command" => {
+                let input = parse_input::<SubmitFromCommandInput>(arguments)?;
+                validate_submit_from_command(&input)?;
+                let _secret = self.secret_limit.clone().try_acquire_owned().map_err(|_| {
+                    McpError::internal_error("Another credential operation is in progress", None)
+                })?;
+                self.application
+                    .submit_from_command(input, cancellation)
+                    .await
             }
             "report_credential_stale" => {
                 let input = parse_input::<ReportStaleInput>(arguments)?;
@@ -1405,7 +1498,7 @@ fn load_tools() -> Result<Vec<Tool>, ContractError> {
     let contract: ContractFile =
         serde_json::from_str(CONTRACT_JSON).map_err(|_| ContractError::Invalid)?;
     if contract.contract != "palladin-agent-mcp-tools"
-        || contract.version != "2.3.0"
+        || contract.version != "2.4.0"
         || contract.status != "frozen"
         || contract.server.name != "Palladin Agents"
         || contract.server.title != "Palladin Agent Runtime"
@@ -1431,6 +1524,7 @@ fn load_tools() -> Result<Vec<Tool>, ContractError> {
         ("inject_credential", Some("Inject")),
         ("report_credential_stale", None),
         ("list_browser_sessions", None),
+        ("submit_from_command", None),
     ];
     if contract.tools.len() != expected.len()
         || !contract.tools.iter().zip(expected).all(|(tool, expected)| {
@@ -1616,6 +1710,111 @@ fn validate_report(input: &ReportStaleInput) -> Result<(), McpError> {
         ));
     }
     Ok(())
+}
+
+fn validate_submit_from_command(input: &SubmitFromCommandInput) -> Result<(), McpError> {
+    validate_profile(&input.profile)?;
+    let optional = |value: &Option<String>, max| {
+        value
+            .as_deref()
+            .is_none_or(|value| valid_required(value, max))
+    };
+    let pointer_valid = |pointer: &Option<String>| {
+        pointer.as_deref().is_none_or(|pointer| {
+            pointer.is_empty() || (pointer.starts_with('/') && !exceeds_chars(pointer, 1024))
+        })
+    };
+    if !optional(&input.label, 256)
+        || !optional(&input.suggested_vault_id, 256)
+        || !optional(&input.vault_id, 256)
+        || !optional(&input.entry_id, 256)
+        || !optional(&input.url, 2048)
+        || !optional(&input.username, 1024)
+        || !optional(&input.description, 4096)
+        || input.command.is_empty()
+        || input.command.len() > 64
+        || input
+            .command
+            .iter()
+            .any(|argument| argument.is_empty() || exceeds_chars(argument, 4096))
+        || input.output_fields.len() > 3
+        || !input
+            .output_fields
+            .iter()
+            .all(|field| pointer_valid(&field.pointer))
+    {
+        return Err(McpError::invalid_params(
+            "Submission arguments are invalid",
+            None,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SubmitFromCommandInput {
+    pub profile: String,
+    pub kind: SubmissionKindInput,
+    pub r#type: SubmissionEntryTypeInput,
+    pub label: Option<String>,
+    pub suggested_vault_id: Option<String>,
+    pub vault_id: Option<String>,
+    pub entry_id: Option<String>,
+    pub url: Option<String>,
+    pub username: Option<String>,
+    pub description: Option<String>,
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub output_fields: Vec<OutputFieldInput>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubmissionKindInput {
+    New,
+    Update,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SubmissionEntryTypeInput {
+    Key,
+    Credential,
+}
+
+impl From<SubmissionEntryTypeInput> for SubmissionEntryType {
+    fn from(value: SubmissionEntryTypeInput) -> Self {
+        match value {
+            SubmissionEntryTypeInput::Key => Self::Key,
+            SubmissionEntryTypeInput::Credential => Self::Credential,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct OutputFieldInput {
+    pub target: OutputTargetInput,
+    pub pointer: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputTargetInput {
+    Secret,
+    Username,
+    Notes,
+}
+
+impl From<OutputTargetInput> for OutputTarget {
+    fn from(value: OutputTargetInput) -> Self {
+        match value {
+            OutputTargetInput::Secret => Self::Secret,
+            OutputTargetInput::Username => Self::Username,
+            OutputTargetInput::Notes => Self::Notes,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1836,6 +2035,46 @@ impl ToolOutcome {
         result.content = vec![ContentBlock::text(self.text)];
         result.is_error = self.is_error.then_some(true);
         result
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SubmissionToolResult {
+    #[serde(flatten)]
+    result: AgentSubmissionResult,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<String>,
+}
+
+fn submission_outcome(result: &SubmissionResult) -> ToolOutcome {
+    let notes = result
+        .hints
+        .iter()
+        .map(|hint| match hint {
+            SubmissionHint::ApproverReintroduction { signing_key_fingerprint } => format!(
+                "The organization approver key was re-created without continuity (signing key fingerprint {signing_key_fingerprint}). Ask the user to verify it with a Palladin administrator and re-trust it in the CLI; do not retry until then."
+            ),
+            SubmissionHint::InvalidInput { field, rule } => format!("Invalid input: {field} {rule}."),
+            SubmissionHint::UsernameNeededForAutofill => {
+                "This update has no username; login autofill may need one.".to_owned()
+            }
+            SubmissionHint::CommandOutputNotSaved { program } => format!(
+                "{program} completed and may have issued a secret at its provider, but it is not saved in Palladin and its value is gone. Ask the user to revoke the unused secret at the provider; do not run the command again before that."
+            ),
+        })
+        .collect();
+    let outcome = pretty_result(&SubmissionToolResult {
+        result: AgentSubmissionResult::from_result(result),
+        notes,
+    });
+    if result.outcome.is_ok() {
+        outcome
+    } else {
+        ToolOutcome {
+            is_error: true,
+            ..outcome
+        }
     }
 }
 

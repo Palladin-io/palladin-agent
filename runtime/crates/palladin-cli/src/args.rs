@@ -404,10 +404,12 @@ pub struct SubmitSecretArgs {
     /// Map part of the command output: TARGET or TARGET=JSON_POINTER, where TARGET is secret,
     /// username or notes and the pointer follows RFC 6901 ("" is the whole JSON document).
     /// Default: the whole output, without trailing newlines, is the secret.
-    #[arg(long = "output-field", requires = "from_command", value_parser = parse_output_field)]
+    #[arg(long = "output-field", conflicts_with_all = ["generate", "from_prompt", "from_browser"], value_parser = parse_output_field)]
     pub output_fields: Vec<palladin_runtime::command_output::OutputField>,
     /// The provider command and its arguments, after `--`.
-    #[arg(last = true, requires = "from_command")]
+    // The source flags exclude these instead of `requires = "from_command"`, which clap does not
+    // enforce here because `--generate` is implied when no source is given.
+    #[arg(last = true, conflicts_with_all = ["generate", "from_prompt", "from_browser"])]
     pub command: Vec<String>,
     /// Generated password length (default 24).
     #[arg(long, conflicts_with = "from_prompt")]
