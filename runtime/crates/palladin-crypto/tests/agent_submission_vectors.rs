@@ -1615,13 +1615,20 @@ fn v2_sparse_custom_update_roundtrips_and_retains_authenticated_bindings() {
         open_agent_submission_v2,
     };
     let fixture = fixture();
-    let keys = keys(&fixture);
     let signing = Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap();
-    let pin = verify_chain(
-        &fixture,
-        &fixture["approverManifests"].as_array().unwrap()[..1],
-    )
-    .unwrap();
+    // New submissions are sealed only to keys published with the active suite.
+    let agent_keys =
+        AgentEncryptionKeys::new(EncryptionIdentity::generate().unwrap(), None).unwrap();
+    let agent_public = agent_keys.current().recipient_public_key();
+    let approver_key = EncryptionIdentity::generate().unwrap();
+    let pin = PinnedApproverTrust {
+        message_public_key: approver_key.recipient_public_key(),
+        ..verify_chain(
+            &fixture,
+            &fixture["approverManifests"].as_array().unwrap()[..1],
+        )
+        .unwrap()
+    };
     let identity = SubmissionIdentity {
         organization_id: organization(&fixture),
         submission_id: Uuid::from_u128(100),
@@ -1652,7 +1659,7 @@ fn v2_sparse_custom_update_roundtrips_and_retains_authenticated_bindings() {
             identity: identity.clone(),
             agent_access_epoch: 4,
             agent_key_version: 3,
-            agent_encryption_public_key: keys.agent_box.public_key(),
+            agent_encryption_key: &agent_public,
             agent_signing: &signing,
             approver: &pin,
         },
@@ -1665,7 +1672,7 @@ fn v2_sparse_custom_update_roundtrips_and_retains_authenticated_bindings() {
     assert!(!transport.contains("captured-"));
     assert!(!format!("{content:?}").contains("captured-"));
     let parsed = AgentEntrySubmission::from_value(&built.to_value()).unwrap();
-    let authority = agent_authority(&fixture, signing.public_key(), &keys.agent_box);
+    let authority = agent_authority(&fixture, signing.public_key(), &agent_keys);
     assert!(open_agent_submission(&parsed, &authority).is_err());
     let opened = open_agent_submission_v2(&parsed, &authority).unwrap();
     assert_eq!(opened.identity, identity);
@@ -1691,7 +1698,7 @@ fn v2_sparse_custom_update_roundtrips_and_retains_authenticated_bindings() {
     assert!(open_agent_submission_v2(&corrupted, &authority).is_err());
     let approver = open_agent_submission_v2(
         &parsed,
-        &approver_authority(&fixture, signing.public_key(), 1, &keys.approver_v1_box),
+        &approver_authority(&fixture, signing.public_key(), 1, &approver_key),
     )
     .unwrap();
     assert_eq!(approver.description.as_deref(), Some("Description"));
@@ -1710,7 +1717,7 @@ fn generated_v2_fixture_opens_cross_language_sparse_and_typed_values() {
         let submission = AgentEntrySubmission::from_value(value).unwrap();
         let opened = open_agent_submission_v2(
             &submission,
-            &agent_authority(&fixture, signing.public_key(), &keys.agent_box),
+            &agent_authority(&fixture, signing.public_key(), &keys.agent_keys),
         )
         .unwrap();
         assert_eq!(

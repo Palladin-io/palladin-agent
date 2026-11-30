@@ -1882,7 +1882,10 @@ async fn submit_browser_capture(
         surface: InvocationSurface::Cli,
         request_digest: digest.finalize().into(),
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };

@@ -21,6 +21,5 @@ pub use types::{
     GrantStatusResponse, GrantedCredential, InjectDiscoveryBinding, ReportCredentialStaleInput,
     ScriptExecutionDiscovery, ScriptExecutionPackageResponse, ScriptExecutionVaultEntry,
     SignInAlternative, SignInMethod, SignInProviderEntry, StaleReasonCode,
-    StartBrowserPairingResponse, VaultManifest,
-    X25519WrappedKey, X25519WrapperDescriptor,
+    StartBrowserPairingResponse, VaultManifest, X25519WrappedKey, X25519WrapperDescriptor,
 };
