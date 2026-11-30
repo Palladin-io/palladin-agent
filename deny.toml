@@ -18,6 +18,11 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "Temporary Zbus 5 maintenance exception; expires 2026-12-08 UTC; CVT-677" },
     { id = "RUSTSEC-2026-0371", reason = "Temporary Zbus 5 maintenance exception; expires 2026-12-08 UTC; CVT-677" },
     { id = "RUSTSEC-2026-0372", reason = "Temporary Zbus 5 maintenance exception; expires 2026-12-08 UTC; CVT-677" },
+    # curve25519-dalek 4.1.3 is miscomputed only on its AVX-512 backend, which a stable build
+    # never selects; check_advisory_expiry.py fails CI if that backend can be enabled.
+    # crypto_box has no release on the patched 5.1 yet. Owner approved 2026-11-30 through
+    # 2027-01-31 UTC; CI fails from 2027-02-01. CVT-765 tracks the upgrade.
+    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend never built; expires 2027-02-01 UTC; CVT-765" },
     # The runtime uses rsa only to parse public keys and verify PKCS#1 v1.5
     # consent signatures. Private-key operations exist only in local unit tests,
     # so the remote timing/key-recovery precondition does not exist here. Remove
