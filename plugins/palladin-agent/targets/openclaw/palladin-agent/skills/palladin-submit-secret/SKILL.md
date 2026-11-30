@@ -35,7 +35,8 @@ Exactly one source per submission:
   discarded, for at most 120 seconds and 64 KiB of output. The reviewer sees that the value came
   from a command you chose and the program name. Run only a command that issues a new secret for
   this task. Never use it to copy an existing secret you were not given, such as `cat`, `printenv`,
-  a keychain export, or another password manager.
+  a keychain export, or another password manager. It is unavailable on Windows and Linux Hardened,
+  where child processes must run through the isolated executor; use `--from-prompt` there.
 
 ## Map command output
 

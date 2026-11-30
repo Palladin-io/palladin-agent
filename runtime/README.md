@@ -110,7 +110,10 @@ contract. The secret comes from exactly one source:
   [`agent-submission` v3](contracts/agent-submission/v3/README.md): v2 plus an authenticated
   `secretSource` with the program name, so the reviewer is warned that an Agent-chosen command
   produced the value. If the command completed but the submission was not saved, the result says
-  that the issued secret exists only at the provider and must be revoked there.
+  that the issued secret exists only at the provider and must be revoked there. Capture is
+  refused before anything runs on Windows and Linux Hardened: a direct child there would inherit
+  the broker identity that can read the runtime master key, and the isolated executor has no
+  capture channel yet.
 
 The secret is never accepted in argv or environment variables, printed, logged, returned to MCP,
 or persisted. The operating-system authorization for a command submission is bound to the

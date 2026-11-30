@@ -76,6 +76,7 @@ child.stdout.on('data', (chunk) => {
         'inject_credential',
         'report_credential_stale',
         'list_browser_sessions',
+        'submit_from_command',
       ];
       if (message?.id !== 2 || JSON.stringify(names) !== JSON.stringify(expected)) {
         fail();

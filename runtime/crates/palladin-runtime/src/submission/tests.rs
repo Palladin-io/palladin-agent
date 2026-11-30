@@ -2796,3 +2796,70 @@ async fn captured_submission_requires_available_trusted_approvers() {
             .all(|request| !request.starts_with("POST"))
     );
 }
+
+#[test]
+fn command_submission_rules_reject_a_request_before_the_provider_command_runs() {
+    let new = |entry_type, label, url, username| SubmissionRequest {
+        target: SubmissionRequestTarget::New {
+            suggested_vault_id: None,
+        },
+        entry_type: Some(entry_type),
+        label,
+        url,
+        username,
+    };
+    let secret = OutputField {
+        target: OutputTarget::Secret,
+        pointer: None,
+    };
+    let username = OutputField {
+        target: OutputTarget::Username,
+        pointer: Some("/id".to_owned()),
+    };
+    let rejected_field =
+        |request: SubmissionRequest<'_>, fields: &[OutputField]| match validate_command_submission(
+            &request, fields,
+        ) {
+            Err(SubmissionResult { hints, .. }) => match hints.as_slice() {
+                [SubmissionHint::InvalidInput { field, .. }] => Some(*field),
+                _ => None,
+            },
+            Ok(()) => None,
+        };
+    let key = SubmissionEntryType::Key;
+    let credential = SubmissionEntryType::Credential;
+    assert!(validate_command_submission(&new(key, Some("Key"), None, None), &[]).is_ok());
+    assert!(
+        validate_command_submission(
+            &new(credential, Some("Login"), None, None),
+            &[secret.clone(), username.clone()]
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        rejected_field(new(key, None, None, None), &[]),
+        Some("label")
+    );
+    assert_eq!(
+        rejected_field(
+            new(key, Some("Key"), Some("http://example.test"), None),
+            &[]
+        ),
+        Some("url")
+    );
+    assert_eq!(
+        rejected_field(new(credential, Some("Login"), None, None), &[]),
+        Some("username")
+    );
+    assert_eq!(
+        rejected_field(
+            new(credential, Some("Login"), None, Some("agent")),
+            &[secret.clone(), username.clone()]
+        ),
+        Some("username")
+    );
+    assert_eq!(
+        rejected_field(new(key, Some("Key"), None, None), &[secret, username]),
+        Some("output-field")
+    );
+}

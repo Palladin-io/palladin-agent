@@ -82,6 +82,10 @@ pub enum CommandOutputError {
     InvalidPlaceholder,
     #[error("each output field target may be mapped once and exactly one must be the secret")]
     InvalidFieldMapping,
+    #[error(
+        "command output capture is not available with this platform's isolated executor; nothing was run"
+    )]
+    IsolationUnsupported,
     #[error("the command could not be started")]
     SpawnFailed,
     #[error("the command did not finish within {} seconds", COMMAND_TIMEOUT.as_secs())]
@@ -101,12 +105,14 @@ pub enum CommandOutputError {
 }
 
 impl CommandOutputError {
-    /// The provider command ran to completion, so it may already have issued a secret.
+    /// The provider command ran, so it may already have issued a secret; a nonzero exit does not
+    /// roll back the provider's side effects.
     #[must_use]
-    pub const fn command_completed(&self) -> bool {
+    pub const fn may_have_issued_secret(&self) -> bool {
         matches!(
             self,
-            Self::TimedOut
+            Self::Exited(_)
+                | Self::TimedOut
                 | Self::SecretFileMissing
                 | Self::OutputTooLarge
                 | Self::NotUtf8
@@ -130,6 +136,11 @@ pub async fn capture_command_output(
         .ok_or(CommandOutputError::InvalidProgram)?
         .to_owned();
     validate_fields(&spec.fields)?;
+    // A direct child would inherit the broker identity that can read the runtime master key;
+    // the isolated executor has no capture channel for issued secrets yet.
+    if palladin_exec::requires_isolated_executor() {
+        return Err(CommandOutputError::IsolationUnsupported);
+    }
     let placeholders: usize = spec
         .argv
         .iter()
@@ -393,16 +404,13 @@ mod tests {
             &[
                 "printf",
                 "%s",
-                "{\n  \"private_key\": \"-----BEGIN PRIVATE KEY-----\\nx\\n\"\n}\n",
+                "{\n  \"private_key\": \"synthetic\\nkey\\n\"\n}\n",
             ],
             vec![field(OutputTarget::Secret, Some(""))],
         ))
         .await
         .unwrap();
-        assert_secret(
-            &captured.secret,
-            r#"{"private_key":"-----BEGIN PRIVATE KEY-----\nx\n"}"#,
-        );
+        assert_secret(&captured.secret, r#"{"private_key":"synthetic\nkey\n"}"#);
     }
 
     #[tokio::test]

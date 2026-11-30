@@ -1105,9 +1105,9 @@ pub enum CommandSubmissionError {
 }
 
 fn command_failure(error: &CommandOutputError) -> String {
-    if error.command_completed() {
+    if error.may_have_issued_secret() {
         format!(
-            "{error}; nothing was submitted. The command completed; if it issued a secret, revoke it at the provider"
+            "{error}; nothing was submitted. The command ran; if it issued a secret, revoke it at the provider"
         )
     } else {
         format!("{error}; nothing was submitted")
@@ -1162,25 +1162,17 @@ pub fn validate_command_submission(
     let maps_username = fields
         .iter()
         .any(|field| field.target == OutputTarget::Username);
+    if let Err(problem) = validate_request_fields(request, maps_username) {
+        return invalid(problem.field, problem.rule);
+    }
     match request.entry_type {
-        None => invalid("type", "is required"),
         Some(SubmissionEntryType::Key) if maps_username => {
             invalid("output-field", "username applies only to a credential")
         }
-        Some(_) if request.username.is_some() && maps_username => {
+        _ if request.username.is_some() && maps_username => {
             invalid("username", "conflicts with a username output field")
         }
-        Some(SubmissionEntryType::Credential)
-            if matches!(request.target, SubmissionRequestTarget::New { .. })
-                && request.username.is_none()
-                && !maps_username =>
-        {
-            invalid(
-                "username",
-                "is required for a new credential, as a literal or a username output field",
-            )
-        }
-        Some(_) => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -1191,10 +1183,11 @@ fn request_kind(request: &SubmissionRequest<'_>) -> SubmissionKind {
     }
 }
 
-/// Contract field rules checked before any request, so a rejection names the offending field.
-fn validate_request(
+/// Non-secret request rules; `username_from_output` defers a new credential's username to the
+/// command output mapping.
+fn validate_request_fields(
     request: &SubmissionRequest<'_>,
-    secret: &SubmissionSecret,
+    username_from_output: bool,
 ) -> Result<(), InputProblem> {
     let problem = |field, rule| Err(InputProblem { field, rule });
     let Some(entry_type) = request.entry_type else {
@@ -1241,7 +1234,9 @@ fn validate_request(
         (SubmissionEntryType::Key, Some(_)) => {
             return problem("username", "is not part of a key entry");
         }
-        (SubmissionEntryType::Credential, None) if kind == SubmissionKind::New => {
+        (SubmissionEntryType::Credential, None)
+            if kind == SubmissionKind::New && !username_from_output =>
+        {
             return problem("username", "is required for a new credential");
         }
         (_, Some(username))
@@ -1251,6 +1246,20 @@ fn validate_request(
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Contract field rules checked before any request, so a rejection names the offending field.
+fn validate_request(
+    request: &SubmissionRequest<'_>,
+    secret: &SubmissionSecret,
+) -> Result<(), InputProblem> {
+    validate_request_fields(request, false)?;
+    let problem = |field, rule| Err(InputProblem { field, rule });
+    let entry_type = request.entry_type.ok_or(InputProblem {
+        field: "type",
+        rule: "is required",
+    })?;
     if let SubmissionSecret::Provided(secret) = secret {
         let (field, limit, rule) = match entry_type {
             SubmissionEntryType::Credential => {
