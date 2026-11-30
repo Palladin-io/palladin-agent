@@ -1,7 +1,11 @@
-//! Additive payload v2 inside the unchanged authenticated v1 transport.
+//! Additive payloads v2 and v3 inside the unchanged authenticated v1 transport. v3 is v2 plus the
+//! authenticated `secretSource` `command-output`, so the approver learns that an Agent-chosen
+//! program issued the secret.
 use super::*;
 
 const SCHEMA: &str = "palladin.agent-submission-payload.v2";
+const SCHEMA_V3: &str = "palladin.agent-submission-payload.v3";
+const PROGRAM_MAX_BYTES: usize = 128;
 const DESCRIPTION_MAX_BYTES: usize = 4096;
 
 /// Values are memory-only. For TOTP, value contains a JSON object; other kinds use raw text.
@@ -103,15 +107,47 @@ fn validate_totp(value: &Value) -> Result<(), SubmissionError> {
     Ok(())
 }
 
+/// The final path component of the program that issued the secret; never a path or argument.
+#[must_use]
+pub fn is_valid_secret_source_program(program: &str) -> bool {
+    let bytes = program.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= PROGRAM_MAX_BYTES
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-'))
+}
+
 fn validate(payload: &Value, identity: &SubmissionIdentity) -> Result<(), SubmissionError> {
+    validate_schema(payload, identity, SCHEMA)
+}
+
+fn validate_schema(
+    payload: &Value,
+    identity: &SubmissionIdentity,
+    schema: &str,
+) -> Result<(), SubmissionError> {
     let object = payload.as_object().ok_or(SubmissionError::InvalidField)?;
-    check_fields(
-        object,
-        &["schema", "identity", "content"],
-        &["label", "description"],
-    )?;
-    if object["schema"].as_str() != Some(SCHEMA) {
+    let required: &[&str] = if schema == SCHEMA_V3 {
+        &["schema", "identity", "content", "secretSource"]
+    } else {
+        &["schema", "identity", "content"]
+    };
+    check_fields(object, required, &["label", "description"])?;
+    if object["schema"].as_str() != Some(schema) {
         return Err(SubmissionError::InvalidField);
+    }
+    if let Some(source) = object.get("secretSource") {
+        let source = source.as_object().ok_or(SubmissionError::InvalidField)?;
+        check_fields(source, &["kind", "program"], &[])?;
+        if source["kind"].as_str() != Some("command-output")
+            || !source["program"]
+                .as_str()
+                .is_some_and(is_valid_secret_source_program)
+        {
+            return Err(SubmissionError::InvalidField);
+        }
     }
     if canonical_json(&object["identity"])? != identity.canonical()? {
         return Err(SubmissionError::IdentityMismatch);
@@ -258,15 +294,44 @@ pub fn build_agent_submission_v2(
     description: Option<&str>,
     content: &SubmissionContentV2,
 ) -> Result<AgentEntrySubmission, SubmissionError> {
+    build(context, label, description, content, None)
+}
+
+/// Payload v3: v2 content whose secret values were read from the stdout or private output file
+/// of `program`, which the runtime ran for the Agent without a shell.
+pub fn build_agent_submission_v3(
+    context: &SubmissionBuildContext<'_>,
+    label: Option<&str>,
+    description: Option<&str>,
+    content: &SubmissionContentV2,
+    program: &str,
+) -> Result<AgentEntrySubmission, SubmissionError> {
+    build(context, label, description, content, Some(program))
+}
+
+fn build(
+    context: &SubmissionBuildContext<'_>,
+    label: Option<&str>,
+    description: Option<&str>,
+    content: &SubmissionContentV2,
+    program: Option<&str>,
+) -> Result<AgentEntrySubmission, SubmissionError> {
     if context.identity.entry_type != content.entry_type {
         return Err(SubmissionError::InvalidInput);
     }
     if context.identity.organization_id != context.approver.organization_id {
         return Err(SubmissionError::ContextMismatch);
     }
+    let schema = if program.is_some() { SCHEMA_V3 } else { SCHEMA };
     let mut payload = Map::new();
-    payload.insert("schema".into(), Value::String(SCHEMA.into()));
+    payload.insert("schema".into(), Value::String(schema.into()));
     payload.insert("identity".into(), context.identity.to_value());
+    if let Some(program) = program {
+        payload.insert(
+            "secretSource".into(),
+            json!({"kind": "command-output", "program": program}),
+        );
+    }
     payload.insert("content".into(), content.to_value()?);
     if let Some(label) = label {
         payload.insert("label".into(), Value::String(label.to_owned()));
@@ -275,7 +340,7 @@ pub fn build_agent_submission_v2(
         payload.insert("description".into(), Value::String(description.to_owned()));
     }
     let mut payload = Value::Object(payload);
-    let valid = validate(&payload, &context.identity);
+    let valid = validate_schema(&payload, &context.identity, schema);
     let plaintext = canonical_json(&payload).map(Zeroizing::new);
     zeroize_json(&mut payload);
     valid.map_err(|_| SubmissionError::InvalidInput)?;
@@ -385,6 +450,75 @@ mod tests {
                 entry_id: Uuid::from_u128(5),
                 expected_entry_revision: 1,
             },
+        }
+    }
+
+    #[test]
+    fn v3_requires_an_exact_command_output_source() {
+        let identity = identity();
+        let payload = |source: Value| json!({"schema":SCHEMA_V3,"identity":identity.to_value(),"secretSource":source,"content":{"password":"issued"}});
+        let valid = payload(json!({"kind":"command-output","program":"gcloud"}));
+        assert!(validate_schema(&valid, &identity, SCHEMA_V3).is_ok());
+        assert!(
+            validate(&valid, &identity).is_err(),
+            "v2 readers stay closed"
+        );
+        let mut missing = valid.clone();
+        missing.as_object_mut().unwrap().remove("secretSource");
+        assert!(validate_schema(&missing, &identity, SCHEMA_V3).is_err());
+        for source in [
+            json!("command-output"),
+            json!({"kind":"browser-capture","program":"gcloud"}),
+            json!({"kind":"command-output"}),
+            json!({"kind":"command-output","program":"gcloud","args":"x"}),
+            json!({"kind":"command-output","program":"/usr/bin/gcloud"}),
+            json!({"kind":"command-output","program":"-gcloud"}),
+            json!({"kind":"command-output","program":"g".repeat(129)}),
+        ] {
+            assert!(validate_schema(&payload(source), &identity, SCHEMA_V3).is_err());
+        }
+        let v2_with_source = json!({"schema":SCHEMA,"identity":identity.to_value(),"secretSource":{"kind":"command-output","program":"gcloud"},"content":{"password":"issued"}});
+        assert!(validate(&v2_with_source, &identity).is_err());
+    }
+
+    #[test]
+    fn generated_v3_fixture_plaintext_passes_the_rust_reader_rules() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/agent-submission/v3/fixture.json"
+        ))
+        .unwrap();
+        let payload = &fixture["expectedPlaintext"];
+        let identity = AgentEntrySubmission::from_value(&fixture["submissions"][0])
+            .unwrap()
+            .identity;
+        assert!(validate_schema(payload, &identity, SCHEMA_V3).is_ok());
+        assert_eq!(
+            payload["secretSource"],
+            json!({"kind":"command-output","program":"synthetic-cli"})
+        );
+    }
+
+    #[test]
+    fn secret_source_program_is_a_bare_ascii_name() {
+        for program in [
+            "gcloud",
+            "aws",
+            "python3.12",
+            "g++",
+            "node_22-x",
+            &"g".repeat(128),
+        ] {
+            assert!(is_valid_secret_source_program(program), "{program}");
+        }
+        for program in [
+            "",
+            "gcloud beta",
+            "bin/gcloud",
+            ".hidden",
+            "gcl\u{f6}ud",
+            &"g".repeat(129),
+        ] {
+            assert!(!is_valid_secret_source_program(program), "{program}");
         }
     }
 

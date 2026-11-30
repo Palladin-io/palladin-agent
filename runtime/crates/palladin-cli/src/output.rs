@@ -448,6 +448,12 @@ pub fn render_submission_result(result: &SubmissionResult, json: bool) -> Render
             SubmissionHint::UsernameNeededForAutofill => output.stderr_line(
                 "Note: this update has no username. Login autofill with this submission needs one; resubmit with --username if the login form asks for it.",
             ),
+            SubmissionHint::CommandOutputNotSaved { program } => {
+                let program = safe_terminal_text(program);
+                output.stderr_line(format_args!(
+                    "{program} completed and may have issued a secret at its provider, but it is not saved in Palladin and its value is gone. Revoke the unused secret at the provider; do not assume it was stored."
+                ));
+            }
         }
     }
     if agent_result.code.is_some() {

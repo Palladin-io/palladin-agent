@@ -133,6 +133,8 @@ pub enum SubmissionHint {
     ApproverReintroduction { signing_key_fingerprint: String },
     /// A saved credential update has no username, which login autofill may need.
     UsernameNeededForAutofill,
+    /// The command issued a secret at its provider, but it is not saved in Palladin.
+    CommandOutputNotSaved { program: String },
     /// A field broke a contract rule; detected before any request or encryption.
     InvalidInput {
         field: &'static str,
@@ -381,6 +383,30 @@ impl RuntimeSession<'_> {
         description: Option<&str>,
         content: palladin_crypto::SubmissionContentV2,
     ) -> Result<SubmissionResult, RuntimeError> {
+        self.submit_payload_v2_family(request, description, content, None)
+            .await
+    }
+
+    /// Encrypts values read from the output of `program`, which the runtime ran without a shell.
+    /// The payload records the program so the approver is warned where the secret came from.
+    pub async fn submit_command_output_entry(
+        &self,
+        request: SubmissionRequest<'_>,
+        description: Option<&str>,
+        content: palladin_crypto::SubmissionContentV2,
+        program: &str,
+    ) -> Result<SubmissionResult, RuntimeError> {
+        self.submit_payload_v2_family(request, description, content, Some(program))
+            .await
+    }
+
+    async fn submit_payload_v2_family(
+        &self,
+        request: SubmissionRequest<'_>,
+        description: Option<&str>,
+        content: palladin_crypto::SubmissionContentV2,
+        secret_source_program: Option<&str>,
+    ) -> Result<SubmissionResult, RuntimeError> {
         self.begin_operation(RuntimeOperation::SubmitEntry)?;
         let kind = match request.target {
             SubmissionRequestTarget::New { .. } => SubmissionKind::New,
@@ -437,6 +463,7 @@ impl RuntimeSession<'_> {
                 label.as_deref(),
                 description,
                 &content,
+                secret_source_program,
             ) {
                 Ok(submission) => submission,
                 Err(RuntimeError::Submission(SubmissionError::InvalidInput)) => {
@@ -907,24 +934,32 @@ impl RuntimeSession<'_> {
         label: Option<&str>,
         description: Option<&str>,
         content: &palladin_crypto::SubmissionContentV2,
+        secret_source_program: Option<&str>,
     ) -> Result<AgentEntrySubmission, RuntimeError> {
         let signing = self
             .profile_signing
             .as_ref()
             .ok_or(RuntimeError::IntegrityViolation)?;
-        Ok(palladin_crypto::build_agent_submission_v2(
-            &SubmissionBuildContext {
-                identity: identity.clone(),
-                agent_access_epoch: approver.agent_access_epoch,
-                agent_key_version: approver.agent_key_version,
-                agent_encryption_public_key: self.encryption.public_key(),
-                agent_signing: signing,
-                approver: &approver.pin,
-            },
-            label,
-            description,
-            content,
-        )?)
+        let context = SubmissionBuildContext {
+            identity: identity.clone(),
+            agent_access_epoch: approver.agent_access_epoch,
+            agent_key_version: approver.agent_key_version,
+            agent_encryption_public_key: self.encryption.public_key(),
+            agent_signing: signing,
+            approver: &approver.pin,
+        };
+        Ok(match secret_source_program {
+            Some(program) => palladin_crypto::build_agent_submission_v3(
+                &context,
+                label,
+                description,
+                content,
+                program,
+            )?,
+            None => {
+                palladin_crypto::build_agent_submission_v2(&context, label, description, content)?
+            }
+        })
     }
 
     /// Resolves an ambiguous POST by looking for the Agent-chosen ID; never resends the secret.

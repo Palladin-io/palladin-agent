@@ -62,8 +62,9 @@ pub use submission::{
     SubmissionContentV2, SubmissionCustomFieldV2, SubmissionEntryType, SubmissionError,
     SubmissionIdentity, SubmissionKind, SubmissionRecipient, SubmissionTarget,
     approver_reintroduction_candidate, build_agent_submission, build_agent_submission_v2,
-    open_agent_submission, open_agent_submission_v2, reintroduce_approver_manifest,
-    rewrap_agent_submission, verify_approver_manifest_chain, verify_rewrap,
+    build_agent_submission_v3, is_valid_secret_source_program, open_agent_submission,
+    open_agent_submission_v2, reintroduce_approver_manifest, rewrap_agent_submission,
+    verify_approver_manifest_chain, verify_rewrap,
 };
 pub use suite::{
     CryptoSuiteRegistry, EncodedSuitePayload, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose,

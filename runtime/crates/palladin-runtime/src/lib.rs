@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod browser_pairing;
+pub mod command_output;
 mod discovery;
 mod form_map_cache;
 mod integrity;

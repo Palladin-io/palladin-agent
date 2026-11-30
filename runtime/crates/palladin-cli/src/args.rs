@@ -381,21 +381,34 @@ pub struct SubmitUpdateArgs {
 #[derive(Debug, Args)]
 pub struct SubmitSecretArgs {
     /// Declarative browser capture plan JSON; values are read only inside the extension.
-    #[arg(long, conflicts_with_all = ["generate", "from_prompt", "username", "url", "length", "classes", "require", "symbols"])]
+    #[arg(long, conflicts_with_all = ["generate", "from_prompt", "from_command", "username", "url", "length", "classes", "require", "symbols"])]
     pub from_browser: Option<String>,
-    /// Proposed Entry description; reviewed with the captured changes.
-    #[arg(long, requires = "from_browser")]
+    /// Proposed Entry description; reviewed with the captured or command-issued changes.
+    #[arg(long, conflicts_with_all = ["generate", "from_prompt"])]
     pub description: Option<String>,
     /// Generate the secret with the native CSPRNG; it is never printed.
     #[arg(
         long,
-        required_unless_present_any = ["from_prompt", "from_browser"],
-        conflicts_with = "from_prompt"
+        required_unless_present_any = ["from_prompt", "from_browser", "from_command"],
+        conflicts_with_all = ["from_prompt", "from_command"]
     )]
     pub generate: bool,
     /// Read the secret from a masked, confirmed prompt on an interactive terminal; never stdin.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "from_command")]
     pub from_prompt: bool,
+    /// Run the provider CLI given after `--` without a shell and save the secret it issues. The
+    /// output never reaches the caller. Use {palladin-secret-file} in an argument for a program
+    /// that writes the secret to a file path; the runtime substitutes a private temporary path.
+    #[arg(long, requires = "command", conflicts_with_all = ["length", "classes", "require", "symbols"])]
+    pub from_command: bool,
+    /// Map part of the command output: TARGET or TARGET=JSON_POINTER, where TARGET is secret,
+    /// username or notes and the pointer follows RFC 6901 ("" is the whole JSON document).
+    /// Default: the whole output, without trailing newlines, is the secret.
+    #[arg(long = "output-field", requires = "from_command", value_parser = parse_output_field)]
+    pub output_fields: Vec<palladin_runtime::command_output::OutputField>,
+    /// The provider command and its arguments, after `--`.
+    #[arg(last = true, requires = "from_command")]
+    pub command: Vec<String>,
     /// Generated password length (default 24).
     #[arg(long, conflicts_with = "from_prompt")]
     pub length: Option<usize>,
@@ -579,6 +592,97 @@ mod submit_tests {
         "--label",
         "Example",
     ];
+
+    #[test]
+    fn from_command_takes_the_provider_argv_after_double_dash_and_maps_output_fields() {
+        use palladin_runtime::command_output::OutputTarget;
+        let parsed = parse(
+            &[
+                &NEW[..],
+                &[
+                    "--from-command",
+                    "--output-field",
+                    "secret=/AccessKey/SecretAccessKey",
+                    "--output-field",
+                    "username=/AccessKey/AccessKeyId",
+                    "--",
+                    "aws",
+                    "iam",
+                    "create-access-key",
+                    "--output",
+                    "json",
+                ],
+            ]
+            .concat(),
+        )
+        .unwrap();
+        let Commands::Submit {
+            command: SubmitCommand::New(args),
+        } = parsed.command
+        else {
+            panic!("submit new");
+        };
+        assert!(args.secret.from_command);
+        assert_eq!(
+            args.secret.command,
+            ["aws", "iam", "create-access-key", "--output", "json"]
+        );
+        assert_eq!(args.secret.output_fields[0].target, OutputTarget::Secret);
+        assert_eq!(
+            args.secret.output_fields[1].pointer.as_deref(),
+            Some("/AccessKey/AccessKeyId")
+        );
+    }
+
+    #[test]
+    fn from_command_is_exclusive_and_requires_a_command() {
+        let command = ["--from-command", "--", "gh", "auth", "token"];
+        assert!(parse(&[&NEW[..], &command].concat()).is_ok());
+        assert!(parse(&[&NEW[..], &["--from-command"]].concat()).is_err());
+        for other in [
+            &["--generate"][..],
+            &["--from-prompt"],
+            &["--from-browser", "{}"],
+            &["--length", "30"],
+        ] {
+            assert!(
+                parse(&[&NEW[..], other, &command].concat()).is_err(),
+                "{other:?}"
+            );
+        }
+        assert!(parse(&[&NEW[..], &["--generate", "--", "gh"]].concat()).is_err());
+        assert!(parse(&[&NEW[..], &["--generate", "--output-field", "secret"]].concat()).is_err());
+        for invalid in ["password=/a", "secret=a", "secret=.a"] {
+            assert!(
+                parse(
+                    &[
+                        &NEW[..],
+                        &["--from-command", "--output-field", invalid, "--", "gh"]
+                    ]
+                    .concat()
+                )
+                .is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(
+            parse(
+                &[
+                    &NEW[..],
+                    &[
+                        "--from-command",
+                        "--description",
+                        "Issued by gh",
+                        "--",
+                        "gh"
+                    ]
+                ]
+                .concat()
+            )
+            .is_ok()
+        );
+        assert!(parse(&[&NEW[..], &["--generate", "--description", "x"]].concat()).is_err());
+    }
 
     #[test]
     fn submit_requires_exactly_one_protected_secret_source() {
@@ -776,4 +880,27 @@ mod submit_tests {
             assert!(parse(&[&base[..], flag].concat()).is_err());
         }
     }
+}
+
+fn parse_output_field(
+    value: &str,
+) -> Result<palladin_runtime::command_output::OutputField, String> {
+    use palladin_runtime::command_output::{OutputField, OutputTarget};
+    let (target, pointer) = match value.split_once('=') {
+        Some((target, pointer)) => (target, Some(pointer)),
+        None => (value, None),
+    };
+    let target = match target {
+        "secret" => OutputTarget::Secret,
+        "username" => OutputTarget::Username,
+        "notes" => OutputTarget::Notes,
+        _ => return Err("TARGET must be secret, username or notes".to_owned()),
+    };
+    if pointer.is_some_and(|pointer| !pointer.is_empty() && !pointer.starts_with('/')) {
+        return Err("JSON_POINTER must be empty or start with /".to_owned());
+    }
+    Ok(OutputField {
+        target,
+        pointer: pointer.map(str::to_owned),
+    })
 }

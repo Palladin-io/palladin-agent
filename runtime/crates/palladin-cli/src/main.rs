@@ -1748,6 +1748,9 @@ async fn submit_entry(
     secret_args: &SubmitSecretArgs,
     json: bool,
 ) -> ExitCode {
+    if secret_args.from_command {
+        return submit_command_output(service, profile, request, secret_args, json).await;
+    }
     if let Some(plan) = secret_args.from_browser.as_deref() {
         return submit_browser_capture(
             service,
@@ -1812,6 +1815,152 @@ async fn submit_entry(
         }
         Err(error) => fail(&format!("{error}; the submission was not saved")),
     }
+}
+
+/// Opens the authorized session before running the provider command, so a refused authorization
+/// never leaves an issued secret behind; output and stderr never reach the caller.
+async fn submit_command_output(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    request: SubmissionRequest<'_>,
+    secret_args: &SubmitSecretArgs,
+    json: bool,
+) -> ExitCode {
+    use palladin_runtime::command_output::{
+        CommandOutputSpec, OutputTarget, capture_command_output,
+    };
+    let Some(entry_type) = request.entry_type else {
+        return fail("entry type required");
+    };
+    let kind = match request.target {
+        SubmissionRequestTarget::New { .. } => SubmissionKind::New,
+        SubmissionRequestTarget::Update { .. } => SubmissionKind::Update,
+    };
+    let maps = |target| {
+        secret_args
+            .output_fields
+            .iter()
+            .any(|field| field.target == target)
+    };
+    let invalid = |field, rule| {
+        emit_output(render_submission_result(
+            &SubmissionResult {
+                kind,
+                outcome: Err(SubmissionNotSaved::InvalidInput),
+                submission_id: None,
+                hints: vec![SubmissionHint::InvalidInput { field, rule }],
+            },
+            json,
+        ))
+    };
+    if entry_type == SubmissionEntryType::Key && maps(OutputTarget::Username) {
+        return invalid("--output-field", "username applies only to a credential");
+    }
+    if request.username.is_some() && maps(OutputTarget::Username) {
+        return invalid("--username", "conflicts with --output-field username");
+    }
+    if entry_type == SubmissionEntryType::Credential
+        && kind == SubmissionKind::New
+        && request.username.is_none()
+        && !maps(OutputTarget::Username)
+    {
+        return invalid(
+            "--username",
+            "is required for a new credential, as a literal or --output-field username",
+        );
+    }
+    let hostname = match operating_system_hostname() {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(value) => value,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let mut digest = Sha256::new();
+    digest.update(b"palladin.command-submission.v3\0");
+    digest.update(request.digest(false));
+    for value in secret_args
+        .command
+        .iter()
+        .chain(secret_args.description.iter())
+    {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    let descriptor = OperationDescriptor::SubmitEntry {
+        surface: InvocationSurface::Cli,
+        request_digest: digest.finalize().into(),
+    };
+    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let captured = match capture_command_output(&CommandOutputSpec {
+        argv: secret_args.command.clone(),
+        fields: secret_args.output_fields.clone(),
+    })
+    .await
+    {
+        Ok(captured) => captured,
+        Err(error) => return fail(&format!("{error}; nothing was submitted")),
+    };
+    let literal =
+        |value: Option<&str>| value.map(|value| secrecy::SecretString::from(value.to_owned()));
+    let (username, password, value) = match entry_type {
+        SubmissionEntryType::Credential => (
+            captured.username.or_else(|| literal(request.username)),
+            Some(captured.secret),
+            None,
+        ),
+        SubmissionEntryType::Key => (None, None, Some(captured.secret)),
+    };
+    let content = palladin_crypto::SubmissionContentV2 {
+        entry_type,
+        username,
+        password,
+        value,
+        url: literal(request.url),
+        notes: captured.notes,
+        custom_fields: Vec::new(),
+    };
+    let request = SubmissionRequest {
+        url: None,
+        username: None,
+        ..request
+    };
+    let program = captured.program;
+    let mut result = match session
+        .submit_command_output_entry(
+            request,
+            secret_args.description.as_deref(),
+            content,
+            &program,
+        )
+        .await
+    {
+        Ok(result) => result,
+        Err(RuntimeError::UntrustedApproverManifest) => SubmissionResult {
+            kind,
+            outcome: Err(SubmissionNotSaved::ApproverKeyUntrusted),
+            submission_id: None,
+            hints: Vec::new(),
+        },
+        Err(error) => {
+            return fail(&format!(
+                "{error}; the submission was not saved. {program} completed and may have issued a secret at its provider; revoke the unused secret there"
+            ));
+        }
+    };
+    // An unconfirmed save keeps its submission ID and status guidance instead.
+    let unconfirmed = matches!(result.outcome, Err(SubmissionNotSaved::ServiceUnavailable))
+        && result.submission_id.is_some();
+    if result.outcome.is_err() && !unconfirmed {
+        result
+            .hints
+            .push(SubmissionHint::CommandOutputNotSaved { program });
+    }
+    emit_output(render_submission_result(&result, json))
 }
 
 #[cfg(unix)]
