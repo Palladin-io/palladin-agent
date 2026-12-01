@@ -67,6 +67,7 @@
       { "name": "parentDescriptorHash", "type": "base64url-bytes", "bytes": 32, "rule": "presence follows the purpose" },
       { "name": "encodedSealedKeyPackage", "type": "base64url-bytes", "rule": "exact length defined by the suite" }
     ],
+    "absentFields": "An absent optional or forbidden field and an unselected scope identifier are omitted. An explicitly present null is a present field and fails with malformed-descriptor.",
     "unknownFields": "reject"
   },
   "contextEncoding": {

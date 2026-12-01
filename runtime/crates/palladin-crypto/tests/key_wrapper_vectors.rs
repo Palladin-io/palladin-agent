@@ -4,7 +4,7 @@ use palladin_crypto::{
     WrapperPurpose, WrapperSuite,
 };
 use secrecy::{ExposeSecret, SecretBox};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -15,6 +15,14 @@ const XWING_SUITE: &str =
 const X25519_SUITE: &str =
     include_str!("../../../contracts/key-wrapper/v1/suites/palladin-x25519-sealed-box-v1.json");
 
+/// Registry `descriptor.absentFields`: an omitted field is absent, but an explicit `null` is a
+/// present field and the descriptor is malformed.
+fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Descriptor {
@@ -24,21 +32,29 @@ struct Descriptor {
     scope: Scope,
     resource_revision: String,
     wrapped_key_version: u32,
+    #[serde(default, deserialize_with = "present")]
     member_key_generation: Option<u32>,
     recipient_key_kind: u16,
     recipient_key_version: u32,
     recipient_fingerprint: String,
+    #[serde(default, deserialize_with = "present")]
     parent_descriptor_hash: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Scope {
+    #[serde(default, deserialize_with = "present")]
     organization_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     vault_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     entry_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     grant_or_request_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     agent_id: Option<String>,
+    #[serde(default, deserialize_with = "present")]
     member_id: Option<String>,
 }
 
@@ -172,11 +188,11 @@ fn vendored_contract_files_match_pinned_digests() {
     let digest = |bytes: &str| hex::encode(Sha256::digest(bytes.as_bytes()));
     assert_eq!(
         digest(REGISTRY),
-        "511890576c74b1f78439e10838c4e074a80186179f9ca17f98fb754a84fa223e"
+        "3df2cce4e0bf5f80fee0d648e01a3e846d62f2fd1db7110bed6e64859aa67d65"
     );
     assert_eq!(
         digest(VECTORS),
-        "c5a3fa98287def283527d15407d6aa44fd034af7a6014785637df1e697c9b83a"
+        "234ad4d09e4e40bf3fc947fd164d2dccb502633fb22cf271b868af65751e491b"
     );
     assert_eq!(
         digest(XWING_SUITE),
@@ -278,7 +294,7 @@ fn every_positive_vector_opens_and_active_suites_round_trip() {
 fn every_negative_vector_fails_with_its_contract_error() {
     let vectors: Value = serde_json::from_str(VECTORS).expect("vectors");
     let negatives = vectors["negative"].as_array().expect("negative");
-    assert_eq!(negatives.len(), 30);
+    assert_eq!(negatives.len(), 33);
     for vector in negatives {
         let name = vector["name"].as_str().expect("name");
         let expected = vector["expectedError"].as_str().expect("error");
