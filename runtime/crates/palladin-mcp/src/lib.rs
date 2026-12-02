@@ -1882,6 +1882,11 @@ fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
 }
 
 fn exec_failure(error: &RuntimeError) -> ToolOutcome {
+    if let RuntimeError::EnvironmentFieldUnavailable { .. } = error {
+        return ToolOutcome::error(palladin_core::terminal::safe_terminal_text(
+            &error.to_string(),
+        ));
+    }
     let message = match error {
         RuntimeError::WaitCancelled => "Credential execution was cancelled.",
         RuntimeError::MissingExecCommand => "No command was provided for this non-Script entry.",
