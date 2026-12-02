@@ -6463,6 +6463,9 @@ pub enum RuntimeError {
     InvalidEnvironmentMapping,
     #[error("an environment mapping selects an unavailable field")]
     InvalidEnvironmentField,
+    /// Names only: the reason lists field labels and never field values.
+    #[error("environment mapping {name}: {reason}")]
+    EnvironmentFieldUnavailable { name: String, reason: String },
     #[error("Script parameter values do not match the current Discovery schema")]
     InvalidScriptParameters,
     #[error("Script Discovery is stale; refresh Discovery before retrying")]
@@ -6531,7 +6534,10 @@ fn prepare_explicit_environment(
                 field_id: None,
             },
         )
-        .map_err(|_| RuntimeError::InvalidEnvironmentField)?
+        .map_err(|error| RuntimeError::EnvironmentFieldUnavailable {
+            name: name.clone(),
+            reason: error.to_string(),
+        })?
         .expose_for_authorized_operation()
         .to_owned();
         environment.insert_reference(&name, value.into())?;

@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::secret::{CustomField, CustomFieldType, ParsedSecret, parse_totp_value};
+use crate::secret::{CustomField, CustomFieldType, ParsedSecret, env_field_key, parse_totp_value};
 use crate::totp::{TotpCode, generate_totp, generate_totp_at};
 
 #[derive(Clone, Default, Eq, PartialEq)]
@@ -187,6 +187,29 @@ fn resolve_by_label<'a>(
     if let Some(id) = label.strip_prefix("custom:") {
         return resolve_by_id(secret, id).map(Selected::Custom);
     }
+    // Agents see the environment form of a label (`Auth token` -> `AUTH_TOKEN`),
+    // so `auth_token` selects that field when exactly one label normalizes to it.
+    let key = env_field_key(label);
+    if !key.is_empty() {
+        let normalized = secret
+            .custom_fields
+            .iter()
+            .filter(|field| env_field_key(&field.label) == key)
+            .collect::<Vec<_>>();
+        match normalized.as_slice() {
+            [field] => return Ok(Selected::Custom(field)),
+            [_, _, ..] => {
+                return Err(FieldSelectionError::DuplicateLabel {
+                    label: label.to_owned(),
+                    ids: normalized
+                        .iter()
+                        .map(|field| shorten_identifier(&field.id))
+                        .collect(),
+                });
+            }
+            [] => {}
+        }
+    }
 
     let lower = Zeroizing::new(label.to_lowercase());
     if lower.as_str() == "totp"
@@ -199,11 +222,61 @@ fn resolve_by_label<'a>(
         "password" | "value" => Some(secret.password.clone()),
         "url" => secret.url.clone(),
         "notes" => secret.notes.clone(),
-        _ => return Err(FieldSelectionError::UnknownField(label.to_owned())),
+        _ => {
+            if let Some((name, value)) = secret
+                .fields
+                .iter()
+                .find(|(name, _)| labels_equal(name, label))
+            {
+                return Ok(Selected::WellKnown(name.clone(), value.clone()));
+            }
+            return Err(FieldSelectionError::UnknownField {
+                label: label.to_owned(),
+                available: available_field_names(secret),
+            });
+        }
     }
     .filter(|value| !value.expose_secret().is_empty())
     .ok_or_else(|| FieldSelectionError::FieldAbsent(label.to_owned()))?;
     Ok(Selected::WellKnown(lower.to_string(), value))
+}
+
+/// Selectable field names, never values, so an Agent can correct a mapping.
+#[must_use]
+pub fn available_field_names(secret: &ParsedSecret) -> Vec<String> {
+    let custom_keys = secret
+        .custom_fields
+        .iter()
+        .map(|field| env_field_key(&field.label))
+        .collect::<Vec<_>>();
+    let mut names = secret
+        .custom_fields
+        .iter()
+        .map(|field| field.label.trim().to_owned())
+        .filter(|label| !label.is_empty())
+        .collect::<Vec<_>>();
+    for (name, present) in [
+        ("username", secret.username.as_ref()),
+        ("password", Some(&secret.password)),
+        ("url", secret.url.as_ref()),
+        ("notes", secret.notes.as_ref()),
+        ("totp", secret.legacy_totp.as_ref()),
+    ] {
+        if present.is_some_and(|value| !value.expose_secret().is_empty()) {
+            names.push(name.to_owned());
+        }
+    }
+    for name in secret.fields.keys() {
+        let well_known = ["username", "password", "value", "url", "notes"]
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name));
+        if !well_known && !custom_keys.contains(name) {
+            names.push(name.clone());
+        }
+    }
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    names
 }
 
 fn labels_equal(left: &str, right: &str) -> bool {
@@ -311,8 +384,11 @@ pub enum FieldSelectionError {
     DuplicateFieldId(String),
     #[error("multiple fields are labelled {label}; use fieldId: {ids:?}")]
     DuplicateLabel { label: String, ids: Vec<String> },
-    #[error("no field is named {0}")]
-    UnknownField(String),
+    #[error("no field is named {label}; available fields: {}", if available.is_empty() { "none".to_owned() } else { available.join(", ") })]
+    UnknownField {
+        label: String,
+        available: Vec<String>,
+    },
     #[error("this entry has no value for field {0}")]
     FieldAbsent(String),
     #[error("the selected TOTP descriptor is invalid")]
@@ -338,6 +414,53 @@ mod tests {
     use crate::secret::parse_secret;
 
     const TOTP: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+
+    fn select(
+        parsed: &crate::secret::ParsedSecret,
+        label: &str,
+    ) -> Result<String, FieldSelectionError> {
+        resolve_field_at(
+            parsed,
+            &FieldSelector {
+                field: Some(label.to_owned()),
+                field_id: None,
+            },
+            59,
+        )
+        .map(|field| field.expose_for_authorized_operation().to_owned())
+    }
+
+    #[test]
+    fn environment_style_selectors_match_labels_and_top_level_keys() {
+        let parsed = parse_secret(
+            br#"{"username":"u","password":"p","ct0":"csrf","fields":[{"id":"a","label":"Auth token","type":"concealed","value":"tok"}]}"#,
+        )
+        .expect("parse");
+        assert!(select(&parsed, "auth_token").is_ok_and(|value| value == "tok"));
+        assert!(select(&parsed, "AUTH_TOKEN").is_ok_and(|value| value == "tok"));
+        assert!(select(&parsed, "ct0").is_ok_and(|value| value == "csrf"));
+    }
+
+    #[test]
+    fn unknown_selector_lists_available_names_without_values() {
+        let parsed = parse_secret(
+            br#"{"username":"u","password":"secret-value","ct0":"csrf-value","fields":[{"id":"a","label":"Auth token","type":"concealed","value":"token-value"}]}"#,
+        )
+        .expect("parse");
+        let error = select(&parsed, "session").expect_err("unknown");
+        let message = error.to_string();
+        assert!(matches!(
+            &error,
+            FieldSelectionError::UnknownField { available, .. }
+                if available == &["Auth token", "ct0", "password", "username"]
+        ));
+        assert!(
+            !["secret-value", "csrf-value", "token-value"]
+                .iter()
+                .any(|value| message.contains(value)),
+            "error must name fields only"
+        );
+    }
 
     #[test]
     fn custom_fields_shadow_well_known_and_duplicate_labels_require_field_id() {

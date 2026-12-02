@@ -17,6 +17,11 @@ class AdvisoryExpiryTests(unittest.TestCase):
         self.assertEqual(expired_ignores(policy, date(2026, 12, 7)), [])
         self.assertEqual(expired_ignores(policy, date(2026, 12, 8)), ["RUSTSEC-2026-0543"])
 
+    def test_dalek_exception_expires_on_january_1(self):
+        policy = {"advisories": {"ignore": [{"id": "RUSTSEC-2026-0620"}]}}
+        self.assertEqual(expired_ignores(policy, date(2026, 12, 31)), [])
+        self.assertEqual(expired_ignores(policy, date(2027, 1, 1)), ["RUSTSEC-2026-0620"])
+
     def test_exceptions_are_valid_only_before_deadline(self):
         for advisory in ("RUSTSEC-2026-0370", "RUSTSEC-2026-0371", "RUSTSEC-2026-0372"):
             for entry in (advisory, {"id": advisory, "reason": "approved"}):
