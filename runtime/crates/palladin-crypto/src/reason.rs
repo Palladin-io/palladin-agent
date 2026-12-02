@@ -32,6 +32,7 @@ pub struct EncryptedReasonDescriptor {
     pub scope: EncryptedReasonScope,
     pub resource_revision: String,
     pub key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub member_key_generation: Option<u32>,
     pub binding: EncryptedReasonBinding,
 }
@@ -44,6 +45,8 @@ pub struct EncryptedReasonScope {
     pub entry_id: String,
     pub grant_or_request_id: String,
     pub agent_id: String,
+    // palladin-protocol 942f3bb: an absent descriptor field is omitted, never sent as null.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub member_id: Option<String>,
 }
 
@@ -72,6 +75,7 @@ pub struct ReasonWrapperDescriptor {
     pub scope: EncryptedReasonScope,
     pub resource_revision: String,
     pub wrapped_key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub member_key_generation: Option<u32>,
     pub recipient_key_kind: String,
     pub recipient_key_version: u32,
@@ -281,6 +285,18 @@ mod tests {
             recipient_agent_message_key_fingerprint: recipient
                 .fingerprint(RecipientKeyKind::VaultAgentMessage),
         }
+    }
+
+    #[test]
+    fn wire_envelope_omits_absent_scope_fields_instead_of_sending_null() {
+        let signer = Ed25519Identity::from_seed(vec![9; 32]).unwrap();
+        let recipient = EncryptionIdentity::generate().unwrap();
+        let envelope = encrypt_reason("reason", context(&recipient), &signer).unwrap();
+        let json = serde_json::to_value(&envelope).unwrap();
+        for descriptor in [&json["descriptor"], &json["wrappedReasonDek"]["descriptor"]] {
+            assert!(descriptor["scope"].get("memberId").is_none());
+        }
+        assert!(!serde_json::to_string(&envelope).unwrap().contains("null"));
     }
 
     #[test]
