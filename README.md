@@ -22,7 +22,7 @@ The approving user chooses which delivery methods a grant allows. Each method ha
 | `exec` | Uses approved fields in a child process. | The child receives the values; MCP withholds child stdout and stderr from the model. |
 | `inject` | Sends approved fields to the authenticated browser integration. | The target page receives the values; the tool returns a value-free outcome to the model. |
 
-Prefer `exec` or `inject` when an agent needs to use a credential without receiving its value. Browser injection is currently implemented for macOS Google Chrome; installed-browser acceptance remains pending. See [credential delivery methods](#credential-delivery-methods) and [browser providers](#browser-providers) for the complete boundaries and limitations.
+Prefer `exec` or `inject` when an agent needs to use a credential without receiving its value. Browser injection is currently implemented for macOS Google Chrome and, with Linux Convenience key protection, for Google Chrome or Chromium on Linux; installed-browser acceptance remains pending. See [credential delivery methods](#credential-delivery-methods) and [browser providers](#browser-providers) for the complete boundaries and limitations.
 
 ## Security boundary
 
@@ -187,7 +187,7 @@ API keys in argv or environment variables are rejected. Connecting a second prof
 | `palladin search <query>` | Search metadata visible to the Agent. |
 | `palladin get <vaultId> <entryId>` | Intentionally return a granted credential to the operator. |
 | `palladin exec <vaultId> <entryId> -- <program>` | Run an allowlisted program with delivered values in a sanitized child environment. |
-| `palladin inject <vaultId> <entryId> --provider extension --target-tab-id <id> --page-url <URL> --form-json <JSON>` | Use the code-enabled authenticated Chrome extension route on macOS and bind a framework-prepared operation to one exact WebExtensions tab. Other providers and platforms fail closed before profile, grant, or credential access. Release acceptance remains gated on the signed/notarized package and real Chrome E2E. |
+| `palladin inject <vaultId> <entryId> --provider extension --target-tab-id <id> --page-url <URL> --form-json <JSON>` | Use the code-enabled authenticated Chrome extension route on macOS, or Chrome/Chromium on Linux Convenience, and bind a framework-prepared operation to one exact WebExtensions tab. Other providers and platforms fail closed before profile, grant, or credential access. Release acceptance remains gated on the signed/notarized package and real Chrome E2E. |
 | `palladin mcp serve` | Serve Palladin tools over MCP stdio. |
 | `palladin security upgrade` | Explicitly migrate pre-production schema v2 state and secret slots to integrity-bound schema v3. |
 | `palladin security legacy-status` | Inspect legacy TypeScript state without opening config or private-key contents. |
@@ -354,6 +354,18 @@ Installation and uninstallation also remove the retired `io.palladin.browser_bri
 `io.palladin`; there is no automatic fallback to a second host.
 The extension connects automatically and stores no host key, fingerprint, or pairing state.
 `palladin browser status` reports the manifest and OS-secured host authorization.
+On Linux the host is supported only when the runtime uses Convenience key protection
+(`PALLADIN_KEY_PROTECTION=convenience`, for example in a hosted AI sandbox that runs its own
+browser). Without `--chrome-user-data-dir`, `browser install` writes the manifest to
+`~/.config/google-chrome/NativeMessagingHosts` and `~/.config/chromium/NativeMessagingHosts` for
+each of those browser directories that already exists (home is taken from the account database,
+not `$HOME`); if neither exists, start the browser once or pass the option below. Chrome starts a
+Native Messaging host with its own environment, so the manifest points to an owner-only launcher
+`~/.palladin/chrome-native-host` that sets the Convenience request and the public signed release
+policy and then `exec`s the exact npm worker image. Run `browser install` again after upgrading the
+CLI; until then `browser status` reports the host as not installed. Under Linux Hardened every
+`browser` command fails closed because the dedicated Agent account does not run the user's browser.
+Windows, Firefox, Safari, and other Chromium browsers remain unsupported.
 Chrome started with `--user-data-dir`, such as an OpenClaw-managed browser, reads Native Messaging
 manifests only from that directory. Run `palladin browser install --chrome-user-data-dir <absolute path>`
 (and pass the same option to `status` or `uninstall`) to install the identical manifest there; the
@@ -361,7 +373,11 @@ directory must already exist, be owned by the current user, and contain no symli
 allowlist, host identity, exact tab/URL probe and grant approval are unchanged. Restart that browser
 after installing so the extension reconnects. This connects the extension only: Inject still needs the
 exact WebExtensions tab ID, which OpenClaw's managed `openclaw` profile does not report, so Agent Inject
-from that profile remains unsupported. `uninstall` with this option still revokes the shared
+from that profile remains unsupported. Tab routing is identical on Linux: a browser framework that
+knows the WebExtensions tab ID passes `--target-tab-id`/`--page-url` (MCP `targetTabId`/`targetUrl`),
+and a Chrome DevTools target ID is not a WebExtensions tab ID. A sandbox Chrome such as
+`--user-data-dir=/home/box/chrome-profile/Fork-2` needs `browser install --chrome-user-data-dir`
+with that directory. `uninstall` with this option still revokes the shared
 host authorization for every Chrome profile.
 The authenticated channel is verified when Inject begins; no Palladin account or profile in the
 extension participates in that decision.
@@ -386,12 +402,21 @@ does not change extension host-name routing or the selected runtime secure-stora
 
 The local socket is only a rendezvous point. The CLI signs a fresh ephemeral handshake with the
 OS-secured host identity, the host signs its response, and both derive independent directional
-XChaCha20-Poly1305 keys. The host also dynamically validates that Google-signed Chrome launched it
-and that Chrome supplied exactly one allowlisted origin before loading the identity. That
+XChaCha20-Poly1305 keys. On macOS the host also dynamically validates that Google-signed Chrome
+launched it and that Chrome supplied exactly one allowlisted origin before loading the identity.
+On Linux it requires the same single allowlisted origin and checks that its direct parent runs
+as the same user (all `/proc` UIDs) from an executable named `chrome`, `chromium`,
+`chromium-browser`, `google-chrome`, or `google-chrome-stable`. Linux has no equivalent of the
+macOS code-signing attestation, so this is a consistency check, not a security boundary: any
+process of the same user can rename a binary and, in the Convenience tier, can read the host
+identity files directly. The boundary there remains grant approval in the Palladin app, the
+extension's exact tab/URL/origin checks, value-free outcomes, and the encrypted hops; the product
+owner accepted this for Linux Convenience on 2026-12-03. The local socket uses the same
+owner-only path and same-UID peer check (`SO_PEERCRED`) on Linux. That
 specific browser-supplied origin binds the session handshake; another allowed extension's origin
 cannot verify the same session. The existing single-host rendezvous remains unchanged. A
 strict value-free `session.offer` announces the public host key only for the current port; the
-extension keeps it in memory to verify the signed transcript. Windows, Linux, other Chromium browsers, Firefox, and Safari fail
+extension keeps it in memory to verify the signed transcript. Windows, Linux Hardened, other Chromium browsers, Firefox, and Safari fail
 closed until their platform-specific launch attestation and installation paths are implemented.
 The reviewed Chrome/macOS trust boundary, accepted by the product owner on 2026-09-24,
 is Google-signed Chrome plus its exact compiled extension origin, in both debug and release.

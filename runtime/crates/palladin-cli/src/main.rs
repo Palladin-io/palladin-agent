@@ -76,13 +76,14 @@ const EXIT_UNSAFE_ENVIRONMENT: u8 = 78;
 const WINDOWS_HARDENED_TIER: &str = "Hardened - restricted LocalService service-SID broker with authenticated AppContainer and Windows Hello consent";
 #[cfg(target_os = "linux")]
 const LINUX_CONVENIENCE_FILE_TIER: &str = "Convenience - explicitly requested; owner-only files in ~/.palladin-secrets that any process running as this user can read. The approving user is informed";
+const LINUX_BROWSER_HOST_NOTICE: &str = "Linux launch check: Chrome or Chromium parent process of the same user (consistency check, not code-signing attestation). Grant approval and exact tab, URL and origin checks remain the boundary.";
 #[cfg(target_os = "linux")]
 const LINUX_HARDENED_TIER: &str = "Hardened - dedicated Agent UID, authenticated Unix broker, encrypted broker-owned store, and separate executor UID";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     install_redacted_panic_hook();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(origin) = palladin_cli::browser::ChromeExtensionOrigin::from_native_arguments(
         std::env::args_os().skip(1),
     ) {
@@ -144,6 +145,11 @@ async fn main() -> ExitCode {
     }
 
     let hardened_runtime = hardened_worker_root.is_some();
+    if cfg!(target_os = "linux")
+        && browser_command_refused_under_hardened(&cli.command, hardened_runtime)
+    {
+        return fail(&BrowserInstallError::LinuxHardened.to_string());
+    }
     let secret_store = match runtime_secret_store(hardened_worker_root.as_deref()) {
         Ok(store) => store,
         Err(error) => return fail(&error.to_string()),
@@ -222,7 +228,7 @@ async fn main() -> ExitCode {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn chrome_native_host_main(
     extension_origin: palladin_cli::browser::ChromeExtensionOrigin,
 ) -> ExitCode {
@@ -275,7 +281,7 @@ async fn chrome_native_host_main(
 
 /// Only a definite revocation may end the host. A busy lock or unavailable secure storage
 /// denies the current request but keeps the browser connection.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn lifecycle_failure(error: &RuntimeError) -> palladin_cli::native_browser::NativeBrowserError {
     use palladin_cli::native_browser::NativeBrowserError;
     match error {
@@ -336,17 +342,25 @@ async fn browser(
                 Ok(authorization) => authorization,
                 Err(error) => return fail(&error.to_string()),
             };
-            let path = match install_manifest(
+            let paths = match install_manifest(
                 service.repository().root(),
                 profile.chrome_user_data_dir.as_deref(),
             ) {
-                Ok(path) => path,
+                Ok(paths) => paths,
                 Err(error) => return fail(&error.to_string()),
             };
+            for path in &paths {
+                println!(
+                    "Palladin Chrome host installed at {}.",
+                    safe_terminal_text(&path.to_string_lossy())
+                );
+            }
             println!(
-                "Palladin Chrome host installed at {}.\nA Chrome extension with the compiled Palladin origin allowlist can now receive Agent Inject requests automatically; artifact provenance is not attested.",
-                safe_terminal_text(&path.to_string_lossy())
+                "A Chrome extension with the compiled Palladin origin allowlist can now receive Agent Inject requests automatically; artifact provenance is not attested.\nRestart the browser so the extension reconnects."
             );
+            if cfg!(target_os = "linux") {
+                println!("{LINUX_BROWSER_HOST_NOTICE}");
+            }
             drop(provisioning);
             ExitCode::SUCCESS
         }
@@ -368,6 +382,9 @@ async fn browser(
                             "not installed"
                         }
                     );
+                    if cfg!(target_os = "linux") {
+                        println!("{LINUX_BROWSER_HOST_NOTICE}");
+                    }
                     true
                 }
                 Err(RuntimeError::BrowserHostNotProvisioned) => {
@@ -410,8 +427,14 @@ async fn browser(
     }
 }
 
+/// The Linux Hardened worker runs under a dedicated Agent account that does not run the user's
+/// browser, so it must not install a host or report browser sessions for that account.
+const fn browser_command_refused_under_hardened(command: &Commands, hardened: bool) -> bool {
+    hardened && matches!(command, Commands::Browser { .. })
+}
+
 const fn browser_command_unsupported_on_platform(command: &Commands) -> bool {
-    !cfg!(target_os = "macos")
+    !cfg!(any(target_os = "macos", target_os = "linux"))
         && matches!(
             command,
             Commands::Browser {
@@ -2590,7 +2613,10 @@ fn print_unsafe_environment(environment: &EnvironmentReport, protocol_stdout: bo
 mod version_policy_gate_tests {
     use clap::Parser;
 
-    use super::{Cli, browser_command_unsupported_on_platform, requires_version_policy};
+    use super::{
+        Cli, browser_command_refused_under_hardened, browser_command_unsupported_on_platform,
+        requires_version_policy,
+    };
 
     fn command(arguments: &[&str]) -> Cli {
         Cli::try_parse_from(arguments).expect("valid command")
@@ -2646,11 +2672,36 @@ mod version_policy_gate_tests {
         ] {
             assert_eq!(
                 browser_command_unsupported_on_platform(&command(arguments).command),
-                !cfg!(target_os = "macos"),
+                !cfg!(any(target_os = "macos", target_os = "linux")),
             );
         }
         assert!(!browser_command_unsupported_on_platform(
             &command(&["palladin", "browser", "uninstall", "--confirm"]).command
+        ));
+    }
+
+    #[test]
+    fn hardened_runtime_refuses_every_browser_host_command() {
+        for arguments in [
+            &["palladin", "browser", "install"][..],
+            &["palladin", "browser", "status"][..],
+            &["palladin", "browser", "sessions"][..],
+            &["palladin", "browser", "uninstall", "--confirm"][..],
+            &[
+                "palladin",
+                "browser",
+                "install",
+                "--chrome-user-data-dir",
+                "/home/box/chrome-profile/Fork-2",
+            ][..],
+        ] {
+            let parsed = command(arguments).command;
+            assert!(browser_command_refused_under_hardened(&parsed, true));
+            assert!(!browser_command_refused_under_hardened(&parsed, false));
+        }
+        assert!(!browser_command_refused_under_hardened(
+            &command(&["palladin", "status"]).command,
+            true
         ));
     }
 }

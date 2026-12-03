@@ -50,11 +50,27 @@ struct NativeHostManifest {
     allowed_origins: Vec<String>,
 }
 
+/// Installs the host manifest and returns every manifest path written.
 pub fn install_manifest(
     palladin_root: &Path,
     chrome_user_data_dir: Option<&Path>,
-) -> Result<PathBuf, BrowserInstallError> {
-    require_macos()?;
+) -> Result<Vec<PathBuf>, BrowserInstallError> {
+    require_supported_platform()?;
+    let directories = manifest_directories(palladin_root, chrome_user_data_dir)?;
+    let host = install_host_executable(palladin_root)?;
+    directories
+        .iter()
+        .map(|directory| write_manifest(directory, &host))
+        .collect()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn install_host_executable(_palladin_root: &Path) -> Result<PathBuf, BrowserInstallError> {
+    current_executable()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_executable() -> Result<PathBuf, BrowserInstallError> {
     let executable =
         fs::canonicalize(std::env::current_exe().map_err(|_| BrowserInstallError::Executable)?)
             .map_err(|_| BrowserInstallError::Executable)?;
@@ -63,13 +79,16 @@ pub fn install_manifest(
     if !executable_metadata.file_type().is_file() || executable_metadata.file_type().is_symlink() {
         return Err(BrowserInstallError::Executable);
     }
-    let directory = manifest_directory(palladin_root, chrome_user_data_dir)?;
-    fs::create_dir_all(&directory).map_err(|_| BrowserInstallError::Directory)?;
-    validate_owner_directory(&directory)?;
+    Ok(executable)
+}
+
+fn write_manifest(directory: &Path, executable: &Path) -> Result<PathBuf, BrowserInstallError> {
+    fs::create_dir_all(directory).map_err(|_| BrowserInstallError::Directory)?;
+    validate_owner_directory(directory)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
             .map_err(|_| BrowserInstallError::Directory)?;
     }
     for name in LEGACY_NATIVE_HOST_NAMES {
@@ -89,35 +108,65 @@ pub fn install_manifest(
             .map(|origin| (*origin).to_owned())
             .collect(),
     };
-    let bytes = serde_json::to_vec_pretty(&manifest).map_err(|_| BrowserInstallError::Manifest)?;
-    let temporary = directory.join(format!(".{NATIVE_HOST_NAME}.{}.tmp", std::process::id()));
+    let mut bytes =
+        serde_json::to_vec_pretty(&manifest).map_err(|_| BrowserInstallError::Manifest)?;
+    bytes.push(b'\n');
+    write_owner_file(directory, &destination, &bytes, 0o600)?;
+    Ok(destination)
+}
+
+fn write_owner_file(
+    directory: &Path,
+    destination: &Path,
+    bytes: &[u8],
+    #[cfg_attr(not(unix), allow(unused_variables))] mode: u32,
+) -> Result<(), BrowserInstallError> {
+    let file_name = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(BrowserInstallError::Manifest)?;
+    let temporary = directory.join(format!(".{file_name}.{}.tmp", std::process::id()));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options.mode(mode);
     }
     let mut file = options
         .open(&temporary)
         .map_err(|_| BrowserInstallError::Manifest)?;
-    file.write_all(&bytes)
-        .and_then(|()| file.write_all(b"\n"))
+    file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|_| BrowserInstallError::Manifest)?;
     drop(file);
-    fs::rename(&temporary, &destination).map_err(|_| BrowserInstallError::Manifest)?;
-    Ok(destination)
+    fs::rename(&temporary, destination).map_err(|_| BrowserInstallError::Manifest)
 }
 
 pub fn manifest_status(
     palladin_root: &Path,
     chrome_user_data_dir: Option<&Path>,
 ) -> Result<bool, BrowserInstallError> {
-    require_macos()?;
-    let path = manifest_directory(palladin_root, chrome_user_data_dir)?
-        .join(format!("{NATIVE_HOST_NAME}.json"));
-    let metadata = match fs::symlink_metadata(&path) {
+    require_supported_platform()?;
+    let Some(host) = expected_host_executable(palladin_root)? else {
+        return Ok(false);
+    };
+    let mut installed = true;
+    for directory in manifest_directories(palladin_root, chrome_user_data_dir)? {
+        installed &= manifest_matches(&directory.join(format!("{NATIVE_HOST_NAME}.json")), &host)?;
+    }
+    Ok(installed)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn expected_host_executable(_palladin_root: &Path) -> Result<Option<PathBuf>, BrowserInstallError> {
+    fs::canonicalize(std::env::current_exe().map_err(|_| BrowserInstallError::Executable)?)
+        .map(Some)
+        .map_err(|_| BrowserInstallError::Executable)
+}
+
+fn manifest_matches(path: &Path, executable: &Path) -> Result<bool, BrowserInstallError> {
+    let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(_) => return Err(BrowserInstallError::Manifest),
@@ -125,15 +174,12 @@ pub fn manifest_status(
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err(BrowserInstallError::Manifest);
     }
-    let bytes = fs::read(&path).map_err(|_| BrowserInstallError::Manifest)?;
+    let bytes = fs::read(path).map_err(|_| BrowserInstallError::Manifest)?;
     if bytes.len() > 16 * 1024 {
         return Err(BrowserInstallError::Manifest);
     }
     let manifest: NativeHostManifest =
         serde_json::from_slice(&bytes).map_err(|_| BrowserInstallError::Manifest)?;
-    let executable =
-        fs::canonicalize(std::env::current_exe().map_err(|_| BrowserInstallError::Executable)?)
-            .map_err(|_| BrowserInstallError::Executable)?;
     Ok(manifest.name == NATIVE_HOST_NAME
         && manifest.description == NATIVE_HOST_DESCRIPTION
         && manifest.host_type == "stdio"
@@ -145,12 +191,16 @@ pub fn remove_manifest(
     palladin_root: &Path,
     chrome_user_data_dir: Option<&Path>,
 ) -> Result<bool, BrowserInstallError> {
-    require_macos()?;
-    let directory = manifest_directory(palladin_root, chrome_user_data_dir)?;
-    let current = remove_manifest_file(&directory.join(format!("{NATIVE_HOST_NAME}.json")))?;
-    let mut removed = current;
-    for name in LEGACY_NATIVE_HOST_NAMES {
-        removed |= remove_manifest_file(&directory.join(format!("{name}.json")))?;
+    require_supported_platform()?;
+    let directories = match manifest_directories(palladin_root, chrome_user_data_dir) {
+        Err(BrowserInstallError::NoLinuxBrowser) => Vec::new(),
+        directories => directories?,
+    };
+    let mut removed = false;
+    for directory in directories {
+        for name in std::iter::once(&NATIVE_HOST_NAME).chain(LEGACY_NATIVE_HOST_NAMES) {
+            removed |= remove_manifest_file(&directory.join(format!("{name}.json")))?;
+        }
     }
     Ok(removed)
 }
@@ -174,27 +224,190 @@ pub fn local_socket_path(palladin_root: &Path) -> PathBuf {
 
 // Chrome started with --user-data-dir reads user-level Native Messaging manifests
 // only from that directory, so an isolated profile such as OpenClaw's needs its own copy.
-fn manifest_directory(
+fn manifest_directories(
     palladin_root: &Path,
     chrome_user_data_dir: Option<&Path>,
-) -> Result<PathBuf, BrowserInstallError> {
+) -> Result<Vec<PathBuf>, BrowserInstallError> {
     if let Some(user_data_dir) = chrome_user_data_dir {
         if !user_data_dir.is_absolute() {
             return Err(BrowserInstallError::UserDataDirectory);
         }
         validate_owner_directory(user_data_dir)
             .map_err(|_| BrowserInstallError::UserDataDirectory)?;
-        return Ok(user_data_dir.join("NativeMessagingHosts"));
+        return Ok(vec![user_data_dir.join("NativeMessagingHosts")]);
     }
+    // The root is derived from the passwd home directory, never from $HOME.
     let home = palladin_root
         .parent()
         .ok_or(BrowserInstallError::Directory)?;
-    Ok(home
-        .join("Library")
-        .join("Application Support")
-        .join("Google")
-        .join("Chrome")
-        .join("NativeMessagingHosts"))
+    #[cfg(target_os = "linux")]
+    {
+        linux_default_manifest_directories(home)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(vec![
+            home.join("Library")
+                .join("Application Support")
+                .join("Google")
+                .join("Chrome")
+                .join("NativeMessagingHosts"),
+        ])
+    }
+}
+
+/// Default Linux user data directories of Google Chrome and Chromium.
+///
+/// Only browsers that have already created their configuration directory receive a manifest, so
+/// installation never creates a browser profile directory as a side effect.
+#[cfg(any(target_os = "linux", test))]
+fn linux_default_manifest_directories(home: &Path) -> Result<Vec<PathBuf>, BrowserInstallError> {
+    let mut directories = Vec::new();
+    for browser in LINUX_BROWSER_CONFIG_DIRECTORIES {
+        let user_data_dir = home.join(".config").join(browser);
+        match fs::symlink_metadata(&user_data_dir) {
+            Ok(_) => {
+                validate_owner_directory(&user_data_dir)?;
+                directories.push(user_data_dir.join("NativeMessagingHosts"));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(BrowserInstallError::Directory),
+        }
+    }
+    if directories.is_empty() {
+        return Err(BrowserInstallError::NoLinuxBrowser);
+    }
+    Ok(directories)
+}
+
+#[cfg(any(target_os = "linux", test))]
+const LINUX_BROWSER_CONFIG_DIRECTORIES: &[&str] = &["google-chrome", "chromium"];
+#[cfg(target_os = "linux")]
+const LINUX_HOST_LAUNCHER: &str = "chrome-native-host";
+#[cfg(any(target_os = "linux", test))]
+const POLICY_ENVELOPE_ENVIRONMENT: &str = "PALLADIN_VERSION_POLICY_ENVELOPE_BASE64";
+#[cfg(any(target_os = "linux", test))]
+const MAX_LAUNCHER_BYTES: usize = 256 * 1024;
+
+/// Chrome starts a Native Messaging host with its own environment and no arguments other than
+/// the caller origin. The npm worker additionally needs the explicit Convenience request and the
+/// public signed release policy that its client normally passes, so the manifest points to an
+/// owner-only launcher that `exec`s the exact worker image (keeping Chrome as its direct parent).
+#[cfg(target_os = "linux")]
+fn install_host_executable(palladin_root: &Path) -> Result<PathBuf, BrowserInstallError> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    // A host-only installation can precede the first Agent profile, so the root may not exist yet.
+    match fs::DirBuilder::new().mode(0o700).create(palladin_root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(BrowserInstallError::Launcher),
+    }
+    validate_owner_directory(palladin_root)?;
+    let launcher = linux_host_launcher()?;
+    let path = palladin_root.join(LINUX_HOST_LAUNCHER);
+    write_owner_file(palladin_root, &path, launcher.as_bytes(), 0o700)
+        .map_err(|_| BrowserInstallError::Launcher)?;
+    Ok(path)
+}
+
+/// Returns the launcher path only while it still starts this exact worker with this release
+/// policy; an upgraded runtime therefore reports the host as not installed until reinstalled.
+#[cfg(target_os = "linux")]
+fn expected_host_executable(palladin_root: &Path) -> Result<Option<PathBuf>, BrowserInstallError> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let path = palladin_root.join(LINUX_HOST_LAUNCHER);
+    let metadata = match fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(BrowserInstallError::Launcher),
+    };
+    if !metadata.file_type().is_file()
+        || metadata.uid() != nix::unistd::geteuid().as_raw()
+        || metadata.permissions().mode() & 0o077 != 0
+        || metadata.len() > MAX_LAUNCHER_BYTES as u64
+    {
+        return Err(BrowserInstallError::Launcher);
+    }
+    let current = fs::read_to_string(&path).map_err(|_| BrowserInstallError::Launcher)?;
+    Ok((current == linux_host_launcher()?).then_some(path))
+}
+
+#[cfg(target_os = "linux")]
+fn linux_host_launcher() -> Result<String, BrowserInstallError> {
+    let envelope = match std::env::var(POLICY_ENVELOPE_ENVIRONMENT) {
+        Ok(envelope) => Some(envelope),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(std::env::VarError::NotUnicode(_)) => return Err(BrowserInstallError::Launcher),
+    };
+    render_linux_host_launcher(&linux_worker_executable()?, envelope.as_deref())
+}
+
+/// The npm client runs the worker from a sealed memfd, so `/proc/self/exe` is not a launchable
+/// path. The on-disk worker beside the client is accepted only when its bytes equal this image.
+#[cfg(target_os = "linux")]
+fn linux_worker_executable() -> Result<PathBuf, BrowserInstallError> {
+    let image = fs::read_link("/proc/self/exe").map_err(|_| BrowserInstallError::Executable)?;
+    let candidate = if fs::symlink_metadata(&image).is_ok_and(|metadata| metadata.is_file()) {
+        image
+    } else {
+        let parent = fs::read_link(format!("/proc/{}/exe", nix::unistd::getppid()))
+            .map_err(|_| BrowserInstallError::Executable)?;
+        parent
+            .parent()
+            .ok_or(BrowserInstallError::Executable)?
+            .join("palladin-worker")
+    };
+    let candidate = fs::canonicalize(candidate).map_err(|_| BrowserInstallError::Executable)?;
+    let metadata = fs::symlink_metadata(&candidate).map_err(|_| BrowserInstallError::Executable)?;
+    if !metadata.file_type().is_file()
+        || file_sha256(&candidate)? != file_sha256(Path::new("/proc/self/exe"))?
+    {
+        return Err(BrowserInstallError::Executable);
+    }
+    Ok(candidate)
+}
+
+#[cfg(target_os = "linux")]
+fn file_sha256(path: &Path) -> Result<[u8; 32], BrowserInstallError> {
+    use sha2::{Digest, Sha256};
+
+    let mut file = fs::File::open(path).map_err(|_| BrowserInstallError::Executable)?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut file, &mut hasher).map_err(|_| BrowserInstallError::Executable)?;
+    Ok(hasher.finalize().into())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn render_linux_host_launcher(
+    worker: &Path,
+    policy_envelope: Option<&str>,
+) -> Result<String, BrowserInstallError> {
+    let worker = worker.to_str().ok_or(BrowserInstallError::Executable)?;
+    if !worker.starts_with('/') || worker.chars().any(|c| c == '\'' || c.is_control()) {
+        return Err(BrowserInstallError::Executable);
+    }
+    let policy = match policy_envelope {
+        Some(envelope)
+            if !envelope.is_empty()
+                && envelope.len() <= MAX_LAUNCHER_BYTES / 2
+                && envelope
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"+/=".contains(&byte)) =>
+        {
+            format!(
+                "{POLICY_ENVELOPE_ENVIRONMENT}='{envelope}'\nexport {POLICY_ENVELOPE_ENVIRONMENT}\n"
+            )
+        }
+        Some(_) => return Err(BrowserInstallError::Launcher),
+        None => format!("unset {POLICY_ENVELOPE_ENVIRONMENT}\n"),
+    };
+    let convenience = palladin_platform::convenience_file_store::CONVENIENCE_REQUEST_ENVIRONMENT;
+    let value = palladin_platform::convenience_file_store::CONVENIENCE_REQUEST_VALUE;
+    Ok(format!(
+        "#!/bin/sh\n# Generated by `palladin browser install`: Chrome or Chromium starts this Palladin Native Messaging host.\n{convenience}={value}\nexport {convenience}\n{policy}exec '{worker}' \"$@\"\n"
+    ))
 }
 
 fn validate_owner_directory(path: &Path) -> Result<(), BrowserInstallError> {
@@ -216,8 +429,8 @@ fn validate_owner_directory(path: &Path) -> Result<(), BrowserInstallError> {
     Ok(())
 }
 
-fn require_macos() -> Result<(), BrowserInstallError> {
-    if cfg!(target_os = "macos") {
+fn require_supported_platform() -> Result<(), BrowserInstallError> {
+    if cfg!(any(target_os = "macos", target_os = "linux")) {
         Ok(())
     } else {
         Err(BrowserInstallError::UnsupportedPlatform)
@@ -227,11 +440,21 @@ fn require_macos() -> Result<(), BrowserInstallError> {
 #[derive(Clone, Copy, Debug, Error, Eq, PartialEq)]
 pub enum BrowserInstallError {
     #[error(
-        "the authenticated browser host is currently supported only for Google Chrome on macOS"
+        "the authenticated browser host is currently supported only for Google Chrome on macOS and for Google Chrome or Chromium on Linux Convenience"
     )]
     UnsupportedPlatform,
+    #[error(
+        "the authenticated browser host is unavailable under Linux Hardened because the dedicated Agent account does not run your browser; browser Inject on Linux is available only with Convenience key protection, for example in a hosted AI sandbox that runs its own Chrome"
+    )]
+    LinuxHardened,
+    #[error(
+        "no Google Chrome or Chromium configuration directory was found in ~/.config; start the browser once, or pass --chrome-user-data-dir <absolute path> for a browser started with --user-data-dir"
+    )]
+    NoLinuxBrowser,
     #[error("the Palladin native executable path is invalid")]
     Executable,
+    #[error("the Palladin Linux browser host launcher could not be written safely")]
+    Launcher,
     #[error("the Chrome Native Messaging directory is not owner-controlled")]
     Directory,
     #[error("the Chrome Native Messaging manifest is invalid")]
@@ -291,7 +514,10 @@ mod tests {
         let home = std::fs::canonicalize(temporary.path()).expect("canonical home");
         let root = home.join(".palladin");
         std::fs::create_dir(&root).expect("root");
-        let manifest_directory = manifest_directory(&root, None).expect("manifest directory");
+        let [manifest_directory] = manifest_directories(&root, None)
+            .expect("manifest directory")
+            .try_into()
+            .expect("one default directory");
         std::fs::create_dir_all(&manifest_directory).expect("create manifest directory");
         let legacy_manifests: Vec<_> = LEGACY_NATIVE_HOST_NAMES
             .iter()
@@ -300,7 +526,10 @@ mod tests {
         for path in &legacy_manifests {
             std::fs::write(path, b"legacy").expect("legacy manifest");
         }
-        let manifest = install_manifest(&root, None).expect("install");
+        let [manifest] = install_manifest(&root, None)
+            .expect("install")
+            .try_into()
+            .expect("one manifest");
         assert!(legacy_manifests.iter().all(|path| !path.exists()));
         assert_eq!(
             manifest.file_name().and_then(std::ffi::OsStr::to_str),
@@ -372,7 +601,10 @@ mod tests {
         let user_data = home.join(".openclaw/browser/openclaw/user-data");
         std::fs::create_dir_all(&user_data).expect("user data");
 
-        let manifest = install_manifest(&root, Some(&user_data)).expect("install");
+        let [manifest] = install_manifest(&root, Some(&user_data))
+            .expect("install")
+            .try_into()
+            .expect("one manifest");
         assert_eq!(
             manifest,
             user_data.join("NativeMessagingHosts/io.palladin.json")
@@ -414,5 +646,83 @@ mod tests {
             );
         }
         assert!(!redirected.join("NativeMessagingHosts").exists());
+    }
+
+    #[test]
+    fn linux_default_directories_cover_only_existing_owned_browser_profiles() {
+        let temporary = tempfile::tempdir().expect("temporary home");
+        let home = std::fs::canonicalize(temporary.path()).expect("canonical home");
+        assert_eq!(
+            linux_default_manifest_directories(&home),
+            Err(BrowserInstallError::NoLinuxBrowser)
+        );
+
+        let chrome = home.join(".config/google-chrome");
+        std::fs::create_dir_all(&chrome).expect("chrome profile");
+        assert_eq!(
+            linux_default_manifest_directories(&home).expect("chrome only"),
+            vec![chrome.join("NativeMessagingHosts")]
+        );
+
+        let chromium = home.join(".config/chromium");
+        std::fs::create_dir(&chromium).expect("chromium profile");
+        assert_eq!(
+            linux_default_manifest_directories(&home).expect("both browsers"),
+            vec![
+                chrome.join("NativeMessagingHosts"),
+                chromium.join("NativeMessagingHosts")
+            ]
+        );
+        assert!(!chrome.join("NativeMessagingHosts").exists());
+
+        std::fs::remove_dir(&chromium).expect("remove chromium");
+        let redirected = home.join("redirected");
+        std::fs::create_dir(&redirected).expect("redirected");
+        std::os::unix::fs::symlink(&redirected, &chromium).expect("symlink");
+        assert_eq!(
+            linux_default_manifest_directories(&home),
+            Err(BrowserInstallError::Directory)
+        );
+    }
+
+    #[test]
+    fn linux_launcher_execs_the_exact_worker_with_convenience_and_policy() {
+        let worker = Path::new(
+            "/home/box/.npm-global/lib/node_modules/@palladin/runtime-linux-x64-gnu/bin/palladin-worker",
+        );
+        let launcher =
+            render_linux_host_launcher(worker, Some("eyJzaWduZWQiOnt9fQ==")).expect("launcher");
+        assert!(launcher.starts_with("#!/bin/sh\n"));
+        assert!(
+            launcher.contains(
+                "\nPALLADIN_KEY_PROTECTION=convenience\nexport PALLADIN_KEY_PROTECTION\n"
+            )
+        );
+        assert!(launcher.contains(
+            "\nPALLADIN_VERSION_POLICY_ENVELOPE_BASE64='eyJzaWduZWQiOnt9fQ=='\nexport PALLADIN_VERSION_POLICY_ENVELOPE_BASE64\n"
+        ));
+        assert!(launcher.ends_with(&format!("\nexec '{}' \"$@\"\n", worker.display())));
+
+        let development = render_linux_host_launcher(worker, None).expect("development launcher");
+        assert!(development.contains("\nunset PALLADIN_VERSION_POLICY_ENVELOPE_BASE64\n"));
+
+        for rejected in [
+            "relative/palladin-worker",
+            "/tmp/it's/palladin-worker",
+            "/tmp/line\nbreak/palladin-worker",
+        ] {
+            assert_eq!(
+                render_linux_host_launcher(Path::new(rejected), None),
+                Err(BrowserInstallError::Executable),
+                "must reject {rejected:?}"
+            );
+        }
+        for envelope in ["", "abc'; rm -rf ~; '", "abc\ndef", "abc$(id)"] {
+            assert_eq!(
+                render_linux_host_launcher(worker, Some(envelope)),
+                Err(BrowserInstallError::Launcher),
+                "must reject {envelope:?}"
+            );
+        }
     }
 }

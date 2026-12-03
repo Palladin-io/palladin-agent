@@ -155,7 +155,7 @@ impl SecretStore for MemoryStore {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn pending_inject_does_not_prepare_expiring_browser_handles() {
     let root = tempfile::tempdir().expect("isolated state");

@@ -16,7 +16,8 @@ host. Both debug and release compile the store origin
 `chrome-extension://hmljnknogdeonphikmeofcbkikmpokba/`. Each uses the shared host `io.palladin`.
 The Runtime accepts only Chrome's exact
 browser-authored origin argument and, on macOS, validates the direct Google-signed Chrome parent
-before it opens the host identity or local socket. An Extension ID inside a message payload has no
+before it opens the host identity or local socket. On Linux Convenience it performs only a
+same-user Chrome/Chromium parent-name consistency check, which is not an attestation. An Extension ID inside a message payload has no
 authority.
 
 The extension stores no host key, fingerprint, pairing intent, account, or profile binding. The

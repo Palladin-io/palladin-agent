@@ -49,3 +49,21 @@ Any enabled implementation must bind release to HTTPS, a trusted backend-provide
 - At the time of this ADR, browser injection remained unavailable pending a separately reviewed
   trust boundary. ADR 0005 records the authenticated provider boundary that enables `Inject` while
   preserving this ADR's rejection of caller-controlled CDP.
+
+## Amendment 2026-12-03: Linux Convenience Chrome/Chromium host
+
+Product-owner decision 2026-12-03 (CVT-787): the authenticated extension provider of ADR 0005 is
+enabled for Google Chrome and Chromium on Linux when the runtime uses Convenience key protection,
+so a hosted AI Agent can install the Palladin extension in its own browser profile, run
+`palladin browser install [--chrome-user-data-dir <dir>]`, restart the browser and use `inject`.
+
+- Linux has no code-signing attestation for the launching browser. The host accepts exactly one
+  allowlisted origin argument, as on macOS, and checks that its direct parent runs as the same
+  user from a known Chrome/Chromium executable name. This is a consistency check, not an
+  attestation boundary: any same-user process can already read Convenience keys. The boundary
+  remains grant approval, the extension's exact tab/URL/origin checks, value-free outcomes and
+  both encrypted hops. This follows the Convenience rule "inform, don't restrict".
+- Linux Hardened keeps failing closed: the dedicated Agent account does not run the user's
+  browser, and no broker browser path is designed.
+- Windows, Firefox, Safari and other Chromium browsers remain unsupported. The caller-controlled
+  CDP rejection above is unchanged on every platform.

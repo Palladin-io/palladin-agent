@@ -16,7 +16,7 @@ use crate::secure_store::{SecretSlot, SecretStore, StoreError, valid_opaque_id};
 
 /// Environment value that explicitly selects this tier.
 pub const CONVENIENCE_REQUEST_ENVIRONMENT: &str = "PALLADIN_KEY_PROTECTION";
-const CONVENIENCE_REQUEST_VALUE: &str = "convenience";
+pub const CONVENIENCE_REQUEST_VALUE: &str = "convenience";
 const MAX_SECRET_BYTES: u64 = 64 * 1024;
 
 #[must_use]
