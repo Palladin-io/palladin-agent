@@ -246,6 +246,36 @@ describe('Palladin plugin targets', () => {
     }
   }, 90_000);
 
+  it('publishes the canonical default authorization rules as a generic target', async () => {
+    const [skill, genericRules, cliArgs] = await Promise.all([
+      readFile(canonicalSkill, 'utf8'),
+      readFile(
+        resolve(pluginSourceRoot, 'targets/generic/palladin-default-authorization.md'),
+        'utf8',
+      ),
+      readFile(resolve(repositoryRoot, 'runtime/crates/palladin-cli/src/args.rs'), 'utf8'),
+    ]);
+    const section = skill
+      .split('<!-- palladin-default-authorization:start -->\n')[1]
+      ?.split('<!-- palladin-default-authorization:end -->')[0]
+      ?.trimEnd();
+
+    expect(section).toMatch(/^## Default authorization\n/u);
+    expect(genericRules).toContain(`${section}\n`);
+    for (const command of [
+      'Search(SearchArgs)',
+      'Inject(Box<InjectArgs>)',
+      'Exec(ExecArgs)',
+      'Get(GetArgs)',
+      'pub target_tab_id: Option<u64>',
+      'pub page_url: Option<String>',
+      'pub chrome_user_data_dir: Option<std::path::PathBuf>',
+      '#[arg(long = "env", value_name = "NAME=FIELD")]',
+    ]) {
+      expect(cliArgs).toContain(command);
+    }
+  });
+
   it('keeps host, MCP, CLI, and browser provider identifiers aligned', async () => {
     const providerContract = JSON.parse(
       await readFile(canonicalProviderContract, 'utf8'),

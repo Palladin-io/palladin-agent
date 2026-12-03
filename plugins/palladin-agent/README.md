@@ -1,7 +1,30 @@
-# Palladin plugin for Codex
+# Palladin Agent plugins
 
-The plugin uses the `palladin` executable provided by `@palladin/cli`. It is a
-repository-local Codex integration, not a separate npm package.
+The plugins use the `palladin` executable provided by `@palladin/cli`. They are
+repository-local integrations, not separate npm packages.
+
+## Default authorization rules
+
+The shared `palladin-browser-login` skill starts with one rule set for every
+runtime: whenever a task needs to sign in or needs a credential, check Palladin
+first with the saved profile, prefer `inject`, then `exec`, and use `get` only with
+the user's explicit consent; request access through Palladin instead of asking for
+secrets in chat. The source is the marked `Default authorization` section of
+`core/skills/palladin-browser-login/SKILL.md`; `generate-targets.mjs` packages it
+for each runtime.
+
+| Runtime | Install |
+|---|---|
+| Codex | Install the plugin from the local marketplace (below). |
+| Claude Code | Start with `claude --plugin-dir <repository>/plugins/palladin-agent/targets/claude/palladin-agent`, or publish that directory in a plugin marketplace and run `claude plugin install palladin-agent@<marketplace>`. |
+| OpenClaw | Install the Agent Plugins v1 bundle `targets/openclaw/palladin-agent/`. |
+| Hermes | Install the Agent Plugins v1 bundle `targets/hermes/palladin-agent/`. |
+| Cursor, hosted bots and other runtimes without plugins | Copy `targets/generic/palladin-default-authorization.md` into the Agent's persistent instructions, such as `AGENTS.md` or a rules file. |
+
+Every runtime still needs the `palladin` CLI paired once as described in
+https://palladin.io/agents/setup.md, and the saved profile alias in the Agent's
+persistent memory. Browser Inject additionally needs the Palladin extension in
+the Agent's own browser profile and `palladin browser install`.
 
 The repository exposes two Codex artifacts from one generated source:
 
