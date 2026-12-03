@@ -34,7 +34,7 @@ artifact-specific SPDX SBOM for every published native package.
 ## Apache-2.0 OR ISC OR MIT
 
 - [hyper-rustls 0.27.9](https://github.com/rustls/hyper-rustls)
-- [rustls 0.23.46](https://github.com/rustls/rustls)
+- [rustls 0.23.47](https://github.com/rustls/rustls)
 
 ## Apache-2.0 OR MIT
 
@@ -48,6 +48,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [atomic-waker 1.1.2](https://github.com/smol-rs/atomic-waker)
 - [autocfg 1.5.1](https://github.com/cuviper/autocfg)
 - [base64ct 1.8.3](https://github.com/RustCrypto/formats)
+- [bit-vec 0.9.1](https://github.com/contain-rs/bit-vec)
 - [blocking 1.6.2](https://github.com/smol-rs/blocking)
 - [chacha20 0.9.1](https://github.com/RustCrypto/stream-ciphers)
 - [chacha20poly1305 0.10.1](https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305)
@@ -80,7 +81,6 @@ artifact-specific SPDX SBOM for every published native package.
 - [pkcs8 0.10.2](https://github.com/RustCrypto/formats/tree/master/pkcs8)
 - [polling 3.11.0](https://github.com/smol-rs/polling)
 - [poly1305 0.8.0](https://github.com/RustCrypto/universal-hashes)
-- [rustc-hash 2.1.3](https://github.com/rust-lang/rustc-hash)
 - [secrecy 0.10.3](https://github.com/iqlusioninc/crates/tree/main/secrecy)
 - [signature 2.2.0](https://github.com/RustCrypto/traits/tree/master/signature)
 - [spki 0.7.3](https://github.com/RustCrypto/formats/tree/master/spki)
@@ -108,6 +108,10 @@ artifact-specific SPDX SBOM for every published native package.
 - [subtle 2.6.1](https://github.com/dalek-cryptography/subtle)
 - [x25519-dalek 2.0.1](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek)
 
+## CC0-1.0 OR MIT-0 OR Apache-2.0
+
+- [dunce 1.0.5](https://gitlab.com/kornelski/dunce)
+
 ## CDLA-Permissive-2.0
 
 - [webpki-roots 1.0.10](https://github.com/rustls/webpki-roots)
@@ -115,14 +119,25 @@ artifact-specific SPDX SBOM for every published native package.
 ## ISC
 
 - [rustls-webpki 0.103.16](https://github.com/rustls/webpki)
+- [untrusted 0.7.1](https://github.com/briansmith/untrusted)
 - [untrusted 0.9.0](https://github.com/briansmith/untrusted)
+
+## ISC AND (Apache-2.0 OR ISC)
+
+- [aws-lc-rs 1.19.0](https://github.com/aws/aws-lc-rs)
+
+## ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
+
+- [aws-lc-sys 0.47.0](https://github.com/aws/aws-lc-rs)
 
 ## MIT
 
 - [block2 0.6.2](https://github.com/madsmtm/objc2)
 - [bytes 1.12.1](https://github.com/tokio-rs/bytes)
 - [cfg_aliases 0.2.2](https://github.com/katharostech/cfg_aliases)
+- [data-encoding 2.11.1](https://github.com/ia0/data-encoding)
 - [endi 1.1.1](https://github.com/zeenix/endi)
+- [fs_extra 1.3.0](https://github.com/webdesus/fs_extra)
 - [generic-array 0.14.7](https://github.com/fizyk20/generic-array.git)
 - [hostname 0.4.2](https://github.com/djc/hostname)
 - [http-body-util 0.1.4](https://github.com/hyperium/http-body)
@@ -135,6 +150,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [mio 1.2.2](https://github.com/tokio-rs/mio)
 - [nix 0.27.1](https://github.com/nix-rust/nix)
 - [nix 0.31.3](https://github.com/nix-rust/nix)
+- [nom 7.1.3](https://github.com/Geal/nom)
 - [objc2-encode 4.1.0](https://github.com/madsmtm/objc2)
 - [objc2-foundation 0.3.2](https://github.com/madsmtm/objc2)
 - [objc2 0.6.4](https://github.com/madsmtm/objc2)
@@ -177,6 +193,8 @@ artifact-specific SPDX SBOM for every published native package.
 - [anstyle-wincon 3.0.11](https://github.com/rust-cli/anstyle.git)
 - [anstyle 1.0.14](https://github.com/rust-cli/anstyle.git)
 - [apple-native-keyring-store 1.0.1](https://github.com/open-source-cooperative/apple-native-keyring-store.git)
+- [asn1-rs-derive 0.6.0](https://github.com/rusticata/asn1-rs.git)
+- [asn1-rs 0.7.2](https://github.com/rusticata/asn1-rs.git)
 - [async-broadcast 0.7.2](https://github.com/smol-rs/async-broadcast)
 - [async-recursion 1.1.1](https://github.com/dcchut/async-recursion)
 - [async-trait 0.1.91](https://github.com/dtolnay/async-trait)
@@ -190,13 +208,13 @@ artifact-specific SPDX SBOM for every published native package.
 - [cbc 0.1.2](https://github.com/RustCrypto/block-modes)
 - [cc 1.4.0](https://github.com/rust-lang/cc-rs)
 - [cfg-if 1.0.4](https://github.com/rust-lang/cfg-if)
-- [chacha20 0.10.1](https://github.com/RustCrypto/stream-ciphers)
 - [chrono 0.4.45](https://github.com/chronotope/chrono)
 - [cipher 0.4.4](https://github.com/RustCrypto/traits)
 - [clap_builder 4.6.6](https://github.com/clap-rs/clap)
 - [clap_derive 4.6.4](https://github.com/clap-rs/clap)
 - [clap_lex 1.1.0](https://github.com/clap-rs/clap)
 - [clap 4.6.6](https://github.com/clap-rs/clap)
+- [cmake 0.1.58](https://github.com/rust-lang/cmake-rs)
 - [colorchoice 1.0.5](https://github.com/rust-cli/anstyle.git)
 - [core-foundation-sys 0.8.7](https://github.com/servo/core-foundation-rs)
 - [core-foundation 0.10.1](https://github.com/servo/core-foundation-rs)
@@ -205,6 +223,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [crossbeam-utils 0.8.22](https://github.com/crossbeam-rs/crossbeam)
 - [crypto-common 0.1.7](https://github.com/RustCrypto/traits)
 - [crypto-common 0.2.2](https://github.com/RustCrypto/traits)
+- [der-parser 10.0.0](https://github.com/rusticata/der-parser.git)
 - [deranged 0.5.8](https://github.com/jhpratt/deranged)
 - [digest 0.10.7](https://github.com/RustCrypto/traits)
 - [digest 0.11.3](https://github.com/RustCrypto/traits)
@@ -244,6 +263,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [ipnet 2.12.0](https://github.com/krisprice/ipnet)
 - [is_terminal_polyfill 1.70.2](https://github.com/polyfill-rs/is_terminal_polyfill)
 - [itoa 1.0.18](https://github.com/dtolnay/itoa)
+- [jobserver 0.1.35](https://github.com/rust-lang/jobserver-rs)
 - [js-sys 0.3.103](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
 - [keyring-core 1.0.0](https://github.com/open-source-cooperative/keyring-core.git)
 - [keyring 4.1.5](https://github.com/open-source-cooperative/keyring-rs)
@@ -259,6 +279,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [num-rational 0.4.2](https://github.com/rust-num/num-rational)
 - [num-traits 0.2.19](https://github.com/rust-num/num-traits)
 - [num 0.4.3](https://github.com/rust-num/num)
+- [oid-registry 0.8.1](https://github.com/rusticata/oid-registry.git)
 - [once_cell_polyfill 1.70.2](https://github.com/polyfill-rs/once_cell_polyfill)
 - [once_cell 1.21.4](https://github.com/matklad/once_cell)
 - [opaque-debug 0.3.1](https://github.com/RustCrypto/utils)
@@ -266,20 +287,17 @@ artifact-specific SPDX SBOM for every published native package.
 - [pastey 0.2.3](https://github.com/as1100k/pastey)
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
 - [piper 0.2.5](https://github.com/smol-rs/piper)
+- [pkg-config 0.3.34](https://github.com/rust-lang/pkg-config-rs)
 - [powerfmt 0.2.0](https://github.com/jhpratt/powerfmt)
 - [ppv-lite86 0.2.21](https://github.com/cryptocorrosion/cryptocorrosion)
 - [proc-macro-crate 3.5.0](https://github.com/bkchr/proc-macro-crate)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
-- [quinn-proto 0.11.16](https://github.com/quinn-rs/quinn)
-- [quinn-udp 0.5.15](https://github.com/quinn-rs/quinn)
-- [quinn 0.11.11](https://github.com/quinn-rs/quinn)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [rand_chacha 0.3.1](https://github.com/rust-random/rand)
 - [rand_core 0.10.1](https://github.com/rust-random/rand_core)
 - [rand_core 0.6.4](https://github.com/rust-random/rand)
-- [rand_pcg 0.10.2](https://github.com/rust-random/rngs)
-- [rand 0.10.2](https://github.com/rust-random/rand)
 - [rand 0.8.7](https://github.com/rust-random/rand)
+- [rcgen 0.14.10](https://github.com/rustls/rcgen)
 - [ref-cast-impl 1.0.26](https://github.com/dtolnay/ref-cast)
 - [ref-cast 1.0.26](https://github.com/dtolnay/ref-cast)
 - [regex-automata 0.4.16](https://github.com/rust-lang/regex)
@@ -335,7 +353,6 @@ artifact-specific SPDX SBOM for every published native package.
 - [wasm-bindgen-shared 0.2.126](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/shared)
 - [wasm-bindgen 0.2.126](https://github.com/wasm-bindgen/wasm-bindgen)
 - [web-sys 0.3.103](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/web-sys)
-- [web-time 1.1.0](https://github.com/daxpedda/web-time)
 - [widestring 1.2.1](https://github.com/VoidStarKat/widestring-rs)
 - [windows_aarch64_gnullvm 0.52.6](https://github.com/microsoft/windows-rs)
 - [windows_aarch64_msvc 0.52.6](https://github.com/microsoft/windows-rs)
@@ -362,6 +379,8 @@ artifact-specific SPDX SBOM for every published native package.
 - [windows-targets 0.52.6](https://github.com/microsoft/windows-rs)
 - [windows-threading 0.2.1](https://github.com/microsoft/windows-rs)
 - [windows 0.62.2](https://github.com/microsoft/windows-rs)
+- [x509-parser 0.18.1](https://github.com/rusticata/x509-parser.git)
+- [yasna 0.6.0](https://github.com/qnighy/yasna.rs)
 - [zbus-secret-service-keyring-store 1.0.0](https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git)
 
 ## MIT OR Apache-2.0 OR BSD-1-Clause
@@ -374,15 +393,17 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## MIT OR Apache-2.0 OR Zlib
 
-- [lru-slab 0.1.2](https://github.com/Ralith/lru-slab)
 - [tinyvec_macros 0.1.1](https://github.com/Soveu/tinyvec_macros)
 
 ## MIT/Apache-2.0
 
 - [android_system_properties 0.1.5](https://github.com/nical/android_system_properties)
+- [asn1-rs-impl 0.2.0](https://github.com/rusticata/asn1-rs.git)
 - [curve25519-dalek-derive 0.1.1](https://github.com/dalek-cryptography/curve25519-dalek)
 - [fs2 0.4.3](https://github.com/danburkert/fs2-rs)
+- [minimal-lexical 0.2.1](https://github.com/Alexhuszagh/minimal-lexical)
 - [num-bigint-dig 0.8.6](https://github.com/dignifiedquire/num-bigint)
+- [rusticata-macros 4.1.0](https://github.com/rusticata/rusticata-macros.git)
 - [serde_urlencoded 0.7.1](https://github.com/nox/serde_urlencoded)
 - [version_check 0.9.5](https://github.com/SergioBenitez/version_check)
 - [winapi-i686-pc-windows-gnu 0.4.0](https://github.com/retep998/winapi-rs)

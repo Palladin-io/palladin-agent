@@ -13,11 +13,14 @@ palladin-browser-bridge = { path = "../palladin-browser-bridge" }
 palladin-crypto = { path = "../palladin-crypto" }
 percent-encoding.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
+rcgen.workspace = true
 ed25519-dalek.workspace = true
 secrecy.workspace = true

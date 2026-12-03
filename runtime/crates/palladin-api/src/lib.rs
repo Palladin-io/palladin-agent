@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod client;
+mod tls;
 mod types;
 
 pub use client::{

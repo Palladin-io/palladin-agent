@@ -43,7 +43,8 @@ impl<'a> BrowserPairingClient<'a> {
         encryption_identity: &'a X25519Identity,
         signing_identity: &'a Ed25519Identity,
     ) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http_client_builder()
+            .map_err(|_| ApiError::Transport)?
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
@@ -253,7 +254,8 @@ impl ApiClient {
         timeout: Duration,
     ) -> Result<Self, ApiError> {
         let hostname = HeaderValue::from_str(hostname).map_err(|_| ApiError::InvalidInput)?;
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http_client_builder()
+            .map_err(|_| ApiError::Transport)?
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
