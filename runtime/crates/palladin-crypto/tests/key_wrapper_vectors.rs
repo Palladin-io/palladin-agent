@@ -1,7 +1,7 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use palladin_crypto::{
-    EncryptionIdentity, EnvelopeScope, RecipientKeyKind, WrapperContext, WrapperError,
-    WrapperPurpose, WrapperSuite,
+    EncryptionIdentity, EnvelopeScope, RecipientKeyKind, RecipientPublicKey, WrapperContext,
+    WrapperError, WrapperPurpose, WrapperSuite,
 };
 use secrecy::{ExposeSecret, SecretBox};
 use serde::{Deserialize, Deserializer};
@@ -192,7 +192,7 @@ fn vendored_contract_files_match_pinned_digests() {
     );
     assert_eq!(
         digest(VECTORS),
-        "234ad4d09e4e40bf3fc947fd164d2dccb502633fb22cf271b868af65751e491b"
+        "f244b3497095389b262f479c465758d4e54c2f95131e1fff106d46052a086353"
     );
     assert_eq!(
         digest(XWING_SUITE),
@@ -294,7 +294,7 @@ fn every_positive_vector_opens_and_active_suites_round_trip() {
 fn every_negative_vector_fails_with_its_contract_error() {
     let vectors: Value = serde_json::from_str(VECTORS).expect("vectors");
     let negatives = vectors["negative"].as_array().expect("negative");
-    assert_eq!(negatives.len(), 33);
+    assert_eq!(negatives.len(), 36);
     for vector in negatives {
         let name = vector["name"].as_str().expect("name");
         let expected = vector["expectedError"].as_str().expect("error");
@@ -306,12 +306,13 @@ fn every_negative_vector_fails_with_its_contract_error() {
                     .expect("hex")
                     .try_into()
                     .expect("32 bytes");
+                // A sealer knows only the published directory key, never the private key.
+                let published = hex::decode(&recipient.public_key_hex).expect("public key");
                 context(&vector["descriptor"])
                     .and_then(|context| {
-                        context.seal(
-                            &SecretBox::new(Box::new(key)),
-                            &identity(&recipient).recipient_public_key(),
-                        )
+                        let recipient =
+                            RecipientPublicKey::new(&recipient.directory_suite_id, published)?;
+                        context.seal(&SecretBox::new(Box::new(key)), &recipient)
                     })
                     .map(|_| ())
                     .expect_err(name)

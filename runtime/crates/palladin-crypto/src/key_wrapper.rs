@@ -847,11 +847,13 @@ impl EncryptionIdentity {
         suite: WrapperSuite,
         mut private_key: Vec<u8>,
     ) -> Result<Self, CryptoError> {
-        let Ok(seed) = <[u8; 32]>::try_from(private_key.as_slice()) else {
+        if private_key.len() != 32 {
             private_key.zeroize();
             return Err(CryptoError::InvalidLength);
-        };
-        let seed = Zeroizing::new(seed);
+        }
+        // Copied straight into a zeroizing buffer so no plain stack copy of the seed remains.
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        seed.copy_from_slice(&private_key);
         let public_key = match suite {
             WrapperSuite::XWingV1 => xwing::ExpandedKey::from_seed(&seed).public_key().to_vec(),
             WrapperSuite::X25519SealedBoxV1 => {
@@ -1030,6 +1032,47 @@ mod tests {
             .expect("hex")
             .try_into()
             .expect("32 bytes")
+    }
+
+    /// Reproduces every shared X-Wing package byte for byte from its published randomness, so a
+    /// package sealed here opens in every other implementation that opens the same vectors.
+    #[test]
+    fn xwing_seal_reproduces_the_shared_vectors() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/key-wrapper/v1/vectors.json"
+        ))
+        .expect("vectors");
+        let mut checked = 0;
+        for vector in fixture["positive"].as_array().expect("positive") {
+            let Some(randomness) = vector["encapsulationRandomnessHex"].as_str() else {
+                assert_ne!(vector["descriptor"]["wrapperSuiteId"], "palladin-xwing-v1");
+                continue;
+            };
+            let field = |name: &str| hex::decode(vector[name].as_str().expect(name)).expect(name);
+            let mut hasher = Sha256::new();
+            hasher.update(CONTEXT_HASH_DOMAIN);
+            hasher.update(field("expectedContextHex"));
+            let context_hash: [u8; 32] = hasher.finalize().into();
+            let key = SecretBox::new(Box::new(
+                <[u8; KEY_BYTES]>::try_from(field("wrappedKeyHex")).expect("32-byte key"),
+            ));
+            let public_key =
+                hex::decode(vector["recipient"]["publicKeyHex"].as_str().expect("key"))
+                    .expect("hex");
+            let randomness: [u8; xwing::ENCAPSULATION_RANDOMNESS_BYTES] = hex::decode(randomness)
+                .expect("hex")
+                .try_into()
+                .expect("64 bytes");
+            let package = seal_xwing(&key, &public_key, &context_hash, &randomness).expect("seal");
+            assert_eq!(
+                base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, package),
+                vector["encodedSealedKeyPackage"].as_str().expect("package"),
+                "{}",
+                vector["name"]
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 10);
     }
 
     #[test]

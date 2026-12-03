@@ -123,3 +123,17 @@ fn combine(
     }
     Zeroizing::new(hasher.finalize().into())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Fails to compile if a dependency feature change stops wiping the expanded secret key.
+    #[test]
+    fn expanded_key_secrets_zeroize_on_drop() {
+        fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        wiped_on_drop::<DecapsulationKey>();
+        wiped_on_drop::<Zeroizing<[u8; 32]>>();
+        wiped_on_drop::<Zeroizing<[u8; 96]>>();
+    }
+}
