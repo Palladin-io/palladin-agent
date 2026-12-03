@@ -1,0 +1,4 @@
+interface:
+  display_name: "Palladin Submit Secret"
+  short_description: "Save a new secret for approval without exposing it"
+  default_prompt: "Use $palladin-submit-secret to save the key this command issues to Palladin."

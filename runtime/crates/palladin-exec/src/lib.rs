@@ -301,6 +301,24 @@ fn valid_interpreter_candidate(candidate: &Path) -> bool {
             .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
 }
 
+/// Whether child processes must run through the separate isolated executor identity instead of
+/// being spawned directly by this runtime process.
+#[must_use]
+pub fn requires_isolated_executor() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux_hardened_worker()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 pub async fn run_command(
     command: &[String],
     environment: SecretEnvironment,

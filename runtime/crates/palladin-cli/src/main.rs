@@ -1748,6 +1748,9 @@ async fn submit_entry(
     secret_args: &SubmitSecretArgs,
     json: bool,
 ) -> ExitCode {
+    if secret_args.from_command {
+        return submit_command_output(service, profile, request, secret_args, json).await;
+    }
     if let Some(plan) = secret_args.from_browser.as_deref() {
         return submit_browser_capture(
             service,
@@ -1811,6 +1814,48 @@ async fn submit_entry(
             not_saved(SubmissionNotSaved::InvalidInput)
         }
         Err(error) => fail(&format!("{error}; the submission was not saved")),
+    }
+}
+
+/// Opens the authorized session before running the provider command, so a refused authorization
+/// never leaves an issued secret behind; output and stderr never reach the caller.
+async fn submit_command_output(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    request: SubmissionRequest<'_>,
+    secret_args: &SubmitSecretArgs,
+    json: bool,
+) -> ExitCode {
+    let spec = palladin_runtime::command_output::CommandOutputSpec {
+        argv: secret_args.command.clone(),
+        fields: secret_args.output_fields.clone(),
+    };
+    if let Err(result) = palladin_runtime::validate_command_submission(&request, &spec.fields) {
+        return emit_output(render_submission_result(&result, json));
+    }
+    let hostname = match operating_system_hostname() {
+        Ok(value) => value,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(value) => value,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let description = secret_args.description.as_deref();
+    let descriptor = OperationDescriptor::SubmitEntry {
+        surface: InvocationSurface::Cli,
+        request_digest: palladin_runtime::command_submission_digest(&request, &spec, description),
+    };
+    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    match session
+        .submit_from_command(request, description, &spec)
+        .await
+    {
+        Ok(result) => emit_output(render_submission_result(&result, json)),
+        Err(error) => fail(&error.to_string()),
     }
 }
 

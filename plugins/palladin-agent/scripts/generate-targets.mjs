@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 const pluginSourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const checkOnly = process.argv.includes('--check');
 const version = '0.1.0-preview.2';
-const codexVersion = `${version}+codex.20261002120000`;
+const codexVersion = `${version}+codex.20261130120000`;
 
 const canonicalSkill = await readFile(
   resolve(pluginSourceRoot, 'core/skills/palladin-browser-login/SKILL.md'),
@@ -17,6 +17,10 @@ const providerReference = await readFile(
 );
 const connectionSetup = await readFile(
   resolve(pluginSourceRoot, 'core/skills/palladin-browser-login/references/connection-setup.md'),
+  'utf8',
+);
+const submitSkill = await readFile(
+  resolve(pluginSourceRoot, 'core/skills/palladin-submit-secret/SKILL.md'),
   'utf8',
 );
 const providerContract = await readFile(
@@ -112,6 +116,13 @@ const targets = [
         '  default_prompt: "Use $palladin-browser-login to sign in on the exact browser tab through Palladin."',
         '',
       ].join('\n'),
+      'skills/palladin-submit-secret/agents/openai.yaml': [
+        'interface:',
+        '  display_name: "Palladin Submit Secret"',
+        '  short_description: "Save a new secret for approval without exposing it"',
+        '  default_prompt: "Use $palladin-submit-secret to save the key this command issues to Palladin."',
+        '',
+      ].join('\n'),
     },
   },
   {
@@ -194,6 +205,8 @@ for (const target of targets) {
     'skills/palladin-browser-login/references/provider-contract.md': providerReference,
     'skills/palladin-browser-login/references/connection-setup.md': connectionSetup,
     'skills/palladin-browser-login/references/host-browser.md': hostAdapter,
+    'skills/palladin-submit-secret/SKILL.md': submitSkill,
+    'skills/palladin-submit-secret/references/connection-setup.md': connectionSetup,
     ...target.extraFiles,
   };
 

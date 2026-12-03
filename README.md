@@ -266,6 +266,7 @@ validated profile, including separate profiles within an MCP batch.
 | `exec_with_credential` | Execute without returning child stdout/stderr to the model. |
 | `inject_credential` | Invoke the same native Inject service as the CLI, through the authenticated extension provider, without returning the credential to the model. MCP contract v1.1 adds the paired `targetTabId`/`targetUrl` routing hints. |
 | `report_credential_stale` | Report a stale credential without sending its value. |
+| `submit_from_command` | Run a provider CLI without a shell and submit the secret it issues for Inbox approval; the output never reaches the model. MCP contract v2.4. |
 
 ## Credential delivery methods
 

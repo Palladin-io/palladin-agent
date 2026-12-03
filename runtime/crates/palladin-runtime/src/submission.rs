@@ -18,6 +18,9 @@ use sha2::{Digest, Sha256};
 use unicode_normalization::is_nfc;
 use uuid::Uuid;
 
+use crate::command_output::{
+    CommandOutputError, CommandOutputSpec, OutputField, OutputTarget, capture_command_output,
+};
 use crate::{DeliveredCredential, RuntimeError, RuntimeOperation, RuntimeSession};
 
 const LABEL_MAX_BYTES: usize = 256;
@@ -133,6 +136,8 @@ pub enum SubmissionHint {
     ApproverReintroduction { signing_key_fingerprint: String },
     /// A saved credential update has no username, which login autofill may need.
     UsernameNeededForAutofill,
+    /// The command issued a secret at its provider, but it is not saved in Palladin.
+    CommandOutputNotSaved { program: String },
     /// A field broke a contract rule; detected before any request or encryption.
     InvalidInput {
         field: &'static str,
@@ -381,6 +386,80 @@ impl RuntimeSession<'_> {
         description: Option<&str>,
         content: palladin_crypto::SubmissionContentV2,
     ) -> Result<SubmissionResult, RuntimeError> {
+        self.submit_payload_v2_family(request, description, content, None)
+            .await
+    }
+
+    /// Runs the provider command without a shell and submits the secret it issues. The payload
+    /// records the program so the approver is warned where the secret came from. Check the
+    /// request with [`validate_command_submission`] before the session is opened.
+    pub async fn submit_from_command(
+        &self,
+        request: SubmissionRequest<'_>,
+        description: Option<&str>,
+        spec: &CommandOutputSpec,
+    ) -> Result<SubmissionResult, CommandSubmissionError> {
+        let captured = capture_command_output(spec)
+            .await
+            .map_err(CommandSubmissionError::Command)?;
+        let entry_type = request.entry_type.ok_or(CommandSubmissionError::Command(
+            CommandOutputError::InvalidFieldMapping,
+        ))?;
+        let literal = |value: Option<&str>| value.map(|value| SecretString::from(value.to_owned()));
+        let (username, password, value) = match entry_type {
+            SubmissionEntryType::Credential => (
+                captured.username.or_else(|| literal(request.username)),
+                Some(captured.secret),
+                None,
+            ),
+            SubmissionEntryType::Key => (None, None, Some(captured.secret)),
+        };
+        let content = palladin_crypto::SubmissionContentV2 {
+            entry_type,
+            username,
+            password,
+            value,
+            url: literal(request.url),
+            notes: captured.notes,
+            custom_fields: Vec::new(),
+        };
+        let request = SubmissionRequest {
+            url: None,
+            username: None,
+            ..request
+        };
+        let program = captured.program;
+        let mut result = match self
+            .submit_payload_v2_family(request, description, content, Some(&program))
+            .await
+        {
+            Ok(result) => result,
+            Err(RuntimeError::UntrustedApproverManifest) => SubmissionResult {
+                kind: request_kind(&request),
+                outcome: Err(SubmissionNotSaved::ApproverKeyUntrusted),
+                submission_id: None,
+                hints: Vec::new(),
+            },
+            Err(source) => return Err(CommandSubmissionError::NotSaved { program, source }),
+        };
+        // An unconfirmed save keeps its submission ID and status guidance instead.
+        let unconfirmed = matches!(result.outcome, Err(SubmissionNotSaved::ServiceUnavailable))
+            && result.submission_id.is_some();
+        if result.outcome.is_err() && !unconfirmed {
+            result
+                .hints
+                .push(SubmissionHint::CommandOutputNotSaved { program });
+        }
+        Ok(result)
+    }
+
+    async fn submit_payload_v2_family(
+        &self,
+        request: SubmissionRequest<'_>,
+        description: Option<&str>,
+        content: palladin_crypto::SubmissionContentV2,
+        secret_source_program: Option<&str>,
+    ) -> Result<SubmissionResult, RuntimeError> {
         self.begin_operation(RuntimeOperation::SubmitEntry)?;
         let kind = match request.target {
             SubmissionRequestTarget::New { .. } => SubmissionKind::New,
@@ -437,6 +516,7 @@ impl RuntimeSession<'_> {
                 label.as_deref(),
                 description,
                 &content,
+                secret_source_program,
             ) {
                 Ok(submission) => submission,
                 Err(RuntimeError::Submission(SubmissionError::InvalidInput)) => {
@@ -907,24 +987,32 @@ impl RuntimeSession<'_> {
         label: Option<&str>,
         description: Option<&str>,
         content: &palladin_crypto::SubmissionContentV2,
+        secret_source_program: Option<&str>,
     ) -> Result<AgentEntrySubmission, RuntimeError> {
         let signing = self
             .profile_signing
             .as_ref()
             .ok_or(RuntimeError::IntegrityViolation)?;
-        Ok(palladin_crypto::build_agent_submission_v2(
-            &SubmissionBuildContext {
-                identity: identity.clone(),
-                agent_access_epoch: approver.agent_access_epoch,
-                agent_key_version: approver.agent_key_version,
-                agent_encryption_public_key: self.encryption.public_key(),
-                agent_signing: signing,
-                approver: &approver.pin,
-            },
-            label,
-            description,
-            content,
-        )?)
+        let context = SubmissionBuildContext {
+            identity: identity.clone(),
+            agent_access_epoch: approver.agent_access_epoch,
+            agent_key_version: approver.agent_key_version,
+            agent_encryption_public_key: self.encryption.public_key(),
+            agent_signing: signing,
+            approver: &approver.pin,
+        };
+        Ok(match secret_source_program {
+            Some(program) => palladin_crypto::build_agent_submission_v3(
+                &context,
+                label,
+                description,
+                content,
+                program,
+            )?,
+            None => {
+                palladin_crypto::build_agent_submission_v2(&context, label, description, content)?
+            }
+        })
     }
 
     /// Resolves an ambiguous POST by looking for the Agent-chosen ID; never resends the secret.
@@ -954,10 +1042,152 @@ impl RuntimeSession<'_> {
     }
 }
 
-/// Contract field rules checked before any request, so a rejection names the offending field.
-fn validate_request(
+/// The contract's value-free `agentResult`; it has no field that could carry a secret.
+#[derive(Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSubmissionResult {
+    pub submission_status: &'static str,
+    pub site_status: &'static str,
+    pub submission_id: Option<String>,
+    pub submission_state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<&'static str>,
+    pub message: String,
+}
+
+impl AgentSubmissionResult {
+    #[must_use]
+    pub fn from_result(result: &SubmissionResult) -> Self {
+        let kind = result.kind.name();
+        match &result.outcome {
+            Ok(saved) => {
+                let id = result.submission_id.as_deref().unwrap_or_default();
+                Self {
+                    submission_status: "saved",
+                    site_status: "not-attempted",
+                    submission_id: result.submission_id.clone(),
+                    submission_state: Some(saved.state.clone()),
+                    code: None,
+                    message: format!(
+                        "Saved to Palladin as a pending {kind} submission ({id}). A reviewer must approve it in Palladin Inbox."
+                    ),
+                }
+            }
+            Err(code) => {
+                let message = format!(
+                    "Not saved to Palladin ({}). Nothing was submitted to any site.",
+                    code.code()
+                );
+                Self {
+                    submission_status: "not-saved",
+                    site_status: "not-attempted",
+                    submission_id: result.submission_id.clone(),
+                    submission_state: None,
+                    code: Some(code.code()),
+                    message,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CommandSubmissionError {
+    #[error("{}", command_failure(.0))]
+    Command(CommandOutputError),
+    #[error(
+        "{source}; the submission was not saved. {program} completed and may have issued a secret at its provider; revoke the unused secret there"
+    )]
+    NotSaved {
+        program: String,
+        source: RuntimeError,
+    },
+}
+
+fn command_failure(error: &CommandOutputError) -> String {
+    if error.may_have_issued_secret() {
+        format!(
+            "{error}; nothing was submitted. The command ran; if it issued a secret, revoke it at the provider"
+        )
+    } else {
+        format!("{error}; nothing was submitted")
+    }
+}
+
+/// Value-free digest of a command-output submission, bound into the operating-system
+/// authorization so an approval covers exactly this command and request.
+#[must_use]
+pub fn command_submission_digest(
     request: &SubmissionRequest<'_>,
-    secret: &SubmissionSecret,
+    spec: &CommandOutputSpec,
+    description: Option<&str>,
+) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"palladin.command-submission.v3\0");
+    digest.update(request.digest(false));
+    let fields = spec.fields.iter().map(|field| {
+        format!(
+            "{}={}",
+            field.target.name(),
+            field.pointer.as_deref().unwrap_or("-")
+        )
+    });
+    for value in spec
+        .argv
+        .iter()
+        .cloned()
+        .chain(fields)
+        .chain(description.map(str::to_owned))
+    {
+        digest.update((value.len() as u64).to_be_bytes());
+        digest.update(value.as_bytes());
+    }
+    digest.finalize().into()
+}
+
+/// Rules that depend on the request and the output mapping, checked before the session opens
+/// and before the provider command runs.
+pub fn validate_command_submission(
+    request: &SubmissionRequest<'_>,
+    fields: &[OutputField],
+) -> Result<(), SubmissionResult> {
+    let invalid = |field, rule| {
+        Err(SubmissionResult {
+            kind: request_kind(request),
+            outcome: Err(SubmissionNotSaved::InvalidInput),
+            submission_id: None,
+            hints: vec![SubmissionHint::InvalidInput { field, rule }],
+        })
+    };
+    let maps_username = fields
+        .iter()
+        .any(|field| field.target == OutputTarget::Username);
+    if let Err(problem) = validate_request_fields(request, maps_username) {
+        return invalid(problem.field, problem.rule);
+    }
+    match request.entry_type {
+        Some(SubmissionEntryType::Key) if maps_username => {
+            invalid("output-field", "username applies only to a credential")
+        }
+        _ if request.username.is_some() && maps_username => {
+            invalid("username", "conflicts with a username output field")
+        }
+        _ => Ok(()),
+    }
+}
+
+fn request_kind(request: &SubmissionRequest<'_>) -> SubmissionKind {
+    match request.target {
+        SubmissionRequestTarget::New { .. } => SubmissionKind::New,
+        SubmissionRequestTarget::Update { .. } => SubmissionKind::Update,
+    }
+}
+
+/// Non-secret request rules; `username_from_output` defers a new credential's username to the
+/// command output mapping.
+fn validate_request_fields(
+    request: &SubmissionRequest<'_>,
+    username_from_output: bool,
 ) -> Result<(), InputProblem> {
     let problem = |field, rule| Err(InputProblem { field, rule });
     let Some(entry_type) = request.entry_type else {
@@ -1004,7 +1234,9 @@ fn validate_request(
         (SubmissionEntryType::Key, Some(_)) => {
             return problem("username", "is not part of a key entry");
         }
-        (SubmissionEntryType::Credential, None) if kind == SubmissionKind::New => {
+        (SubmissionEntryType::Credential, None)
+            if kind == SubmissionKind::New && !username_from_output =>
+        {
             return problem("username", "is required for a new credential");
         }
         (_, Some(username))
@@ -1014,6 +1246,20 @@ fn validate_request(
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Contract field rules checked before any request, so a rejection names the offending field.
+fn validate_request(
+    request: &SubmissionRequest<'_>,
+    secret: &SubmissionSecret,
+) -> Result<(), InputProblem> {
+    validate_request_fields(request, false)?;
+    let problem = |field, rule| Err(InputProblem { field, rule });
+    let entry_type = request.entry_type.ok_or(InputProblem {
+        field: "type",
+        rule: "is required",
+    })?;
     if let SubmissionSecret::Provided(secret) = secret {
         let (field, limit, rule) = match entry_type {
             SubmissionEntryType::Credential => {

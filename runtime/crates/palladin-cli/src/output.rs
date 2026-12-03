@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use crate::{CreatedProfile, LegacyCleanupOutcome, LegacyCutoverOutcome};
 use palladin_runtime::{
-    ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionResult,
-    SubmissionStatusItem,
+    AgentSubmissionResult, ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved,
+    SubmissionResult, SubmissionStatusItem,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -362,55 +362,6 @@ pub struct TotpOutput<'a> {
     pub expires_in: u64,
 }
 
-/// The contract's value-free `agentResult`; it has no field that could carry a secret.
-#[derive(Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct AgentSubmissionResult {
-    pub submission_status: &'static str,
-    pub site_status: &'static str,
-    pub submission_id: Option<String>,
-    pub submission_state: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<&'static str>,
-    pub message: String,
-}
-
-impl AgentSubmissionResult {
-    #[must_use]
-    pub fn from_result(result: &SubmissionResult) -> Self {
-        let kind = result.kind.name();
-        match &result.outcome {
-            Ok(saved) => {
-                let id = result.submission_id.as_deref().unwrap_or_default();
-                Self {
-                    submission_status: "saved",
-                    site_status: "not-attempted",
-                    submission_id: result.submission_id.clone(),
-                    submission_state: Some(saved.state.clone()),
-                    code: None,
-                    message: format!(
-                        "Saved to Palladin as a pending {kind} submission ({id}). A reviewer must approve it in Palladin Inbox."
-                    ),
-                }
-            }
-            Err(code) => {
-                let message = format!(
-                    "Not saved to Palladin ({}). Nothing was submitted to any site.",
-                    code.code()
-                );
-                Self {
-                    submission_status: "not-saved",
-                    site_status: "not-attempted",
-                    submission_id: result.submission_id.clone(),
-                    submission_state: None,
-                    code: Some(code.code()),
-                    message,
-                }
-            }
-        }
-    }
-}
-
 #[must_use]
 pub fn render_submission_result(result: &SubmissionResult, json: bool) -> RenderedOutput {
     let agent_result = AgentSubmissionResult::from_result(result);
@@ -448,6 +399,12 @@ pub fn render_submission_result(result: &SubmissionResult, json: bool) -> Render
             SubmissionHint::UsernameNeededForAutofill => output.stderr_line(
                 "Note: this update has no username. Login autofill with this submission needs one; resubmit with --username if the login form asks for it.",
             ),
+            SubmissionHint::CommandOutputNotSaved { program } => {
+                let program = safe_terminal_text(program);
+                output.stderr_line(format_args!(
+                    "{program} completed and may have issued a secret at its provider, but it is not saved in Palladin and its value is gone. Revoke the unused secret at the provider; do not assume it was stored."
+                ));
+            }
         }
     }
     if agent_result.code.is_some() {

@@ -146,6 +146,14 @@ describe('Palladin plugin targets', () => {
       ]);
 
     expect(packagedSkill).toBe(sourceSkill);
+    expect(
+      await readFile(resolve(root, 'skills/palladin-submit-secret/SKILL.md'), 'utf8'),
+    ).toBe(
+      await readFile(
+        resolve(pluginSourceRoot, 'core/skills/palladin-submit-secret/SKILL.md'),
+        'utf8',
+      ),
+    );
     expect(packagedProvider).toBe(sourceProvider);
     expect(hostAdapter.length).toBeGreaterThan(200);
   });
@@ -219,6 +227,9 @@ describe('Palladin plugin targets', () => {
       expect(summary.root).toBe('palladin-agent');
       expect(summary.entries).toContain(
         'palladin-agent/skills/palladin-browser-login/SKILL.md',
+      );
+      expect(summary.entries).toContain(
+        'palladin-agent/skills/palladin-submit-secret/SKILL.md',
       );
       expect(summary.entries).toContain(
         'palladin-agent/.codex-plugin/plugin.json',

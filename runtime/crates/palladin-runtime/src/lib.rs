@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 mod browser_pairing;
+pub mod command_output;
 mod discovery;
 mod form_map_cache;
 mod integrity;
@@ -18,9 +19,10 @@ use browser_pairing::{
     PendingBrowserPairingStateError,
 };
 pub use submission::{
-    ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
-    SubmissionRequestTarget, SubmissionResult, SubmissionSaved, SubmissionSecret,
-    SubmissionStatusItem,
+    AgentSubmissionResult, CommandSubmissionError, ReTrustedApproverKey, RewrapOutcome,
+    SubmissionHint, SubmissionNotSaved, SubmissionRequest, SubmissionRequestTarget,
+    SubmissionResult, SubmissionSaved, SubmissionSecret, SubmissionStatusItem,
+    command_submission_digest, validate_command_submission,
 };
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;

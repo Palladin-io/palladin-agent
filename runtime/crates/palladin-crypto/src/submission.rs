@@ -21,7 +21,7 @@ use zeroize::{Zeroize, Zeroizing};
 mod v2;
 pub use v2::{
     OpenedSubmissionV2, SubmissionContentV2, SubmissionCustomFieldV2, build_agent_submission_v2,
-    open_agent_submission_v2,
+    build_agent_submission_v3, is_valid_secret_source_program, open_agent_submission_v2,
 };
 
 use crate::suite::WrapperOpenError;

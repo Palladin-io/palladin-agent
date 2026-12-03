@@ -92,9 +92,10 @@ use super::{
     AccessResult, ApplicationFuture, BoundedLineReader, ExecInput, ExecToolResult, GetInput,
     InjectInput, InjectToolResult, MAX_BATCH_ITEMS, MAX_FRAME_BYTES, McpApplication,
     PairAgentInput, PalladinMcpServer, ProtocolBridgeState, ReportStaleInput, ScriptExecToolResult,
-    SearchInput, ToolOutcome, access_name, collect_batch_response, load_tools, parse_input,
-    prepare_incoming_message, pretty_result, serve_io, validate_exec, validate_get,
-    validate_inject, validate_pair_agent, validate_search, wait_options,
+    SearchInput, SubmitFromCommandInput, ToolOutcome, access_name, collect_batch_response,
+    load_tools, parse_input, prepare_incoming_message, pretty_result, serve_io, validate_exec,
+    validate_get, validate_inject, validate_pair_agent, validate_search,
+    validate_submit_from_command, wait_options,
 };
 
 #[derive(Clone, Default)]
@@ -196,6 +197,17 @@ impl McpApplication for FakeApplication {
             ToolOutcome::success("synthetic-report")
         })
     }
+
+    fn submit_from_command<'a>(
+        &'a self,
+        input: SubmitFromCommandInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.profiles.lock().await.push(input.profile.clone());
+            ToolOutcome::success("synthetic-submission")
+        })
+    }
 }
 
 #[test]
@@ -214,6 +226,7 @@ fn frozen_contract_exposes_browser_discovery_and_existing_tools() {
             "inject_credential",
             "report_credential_stale",
             "list_browser_sessions",
+            "submit_from_command",
         ]
     );
     for tool in &tools {
@@ -636,7 +649,7 @@ async fn declared_protocol_versions_complete_the_raw_stdio_lifecycle() {
         assert_eq!(listed["id"], 2);
         assert_eq!(
             listed["result"]["tools"].as_array().expect("tools").len(),
-            7
+            8
         );
 
         send(
@@ -1155,6 +1168,14 @@ impl McpApplication for CancelApplication {
     ) -> ApplicationFuture<'a> {
         Box::pin(async { ToolOutcome::success("unused") })
     }
+
+    fn submit_from_command<'a>(
+        &'a self,
+        _input: SubmitFromCommandInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::success("unused") })
+    }
 }
 
 #[tokio::test]
@@ -1332,6 +1353,14 @@ impl McpApplication for LateApplication {
     fn report_stale<'a>(
         &'a self,
         _input: ReportStaleInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::success("unused") })
+    }
+
+    fn submit_from_command<'a>(
+        &'a self,
+        _input: SubmitFromCommandInput,
         _cancellation: CancellationToken,
     ) -> ApplicationFuture<'a> {
         Box::pin(async { ToolOutcome::success("unused") })
@@ -1514,6 +1543,10 @@ async fn assert_connection_profiles(authorized_profile: Option<&str>) {
             "report_credential_stale",
             json!({"vaultId":"vault","entryId":"entry"}),
         ),
+        (
+            "submit_from_command",
+            json!({"kind":"new","type":"key","label":"Key","command":["gh","auth","token"]}),
+        ),
     ];
     let mut id = 2;
     let mut expected = Vec::new();
@@ -1621,5 +1654,48 @@ fn browser_discovery_accepts_only_an_explicit_agent_profile() {
         json!({"profile":"fixture", "token":"synthetic-canary"}),
     ] {
         assert!(parse_input::<BrowserSessionsInput>(invalid).is_err());
+    }
+}
+
+#[test]
+fn submit_from_command_rejects_malformed_arguments_before_any_command_runs() {
+    let valid = json!({
+        "profile": "first",
+        "kind": "new",
+        "type": "credential",
+        "label": "Service account",
+        "command": ["aws", "iam", "create-access-key", "--output", "json"],
+        "outputFields": [
+            {"target": "secret", "pointer": "/AccessKey/SecretAccessKey"},
+            {"target": "username", "pointer": "/AccessKey/AccessKeyId"}
+        ]
+    });
+    let check = |arguments: Value| {
+        parse_input::<SubmitFromCommandInput>(arguments)
+            .and_then(|input| validate_submit_from_command(&input))
+    };
+    assert!(check(valid.clone()).is_ok());
+    for (key, invalid) in [
+        ("command", json!([])),
+        ("command", json!(["gh", ""])),
+        ("command", json!("gh auth token")),
+        ("kind", json!("delete")),
+        ("type", json!("note")),
+        (
+            "outputFields",
+            json!([{"target": "secret", "pointer": "AccessKey"}]),
+        ),
+        ("outputFields", json!([{"target": "password"}])),
+        ("outputFields", json!([{"target": "secret", "extra": 1}])),
+        (
+            "outputFields",
+            json!([{"target": "secret"}, {"target": "notes"}, {"target": "username"}, {"target": "notes"}]),
+        ),
+        ("label", json!(" ")),
+        ("secret", json!("value-must-never-be-an-argument")),
+    ] {
+        let mut arguments = valid.clone();
+        arguments[key] = invalid;
+        assert!(check(arguments).is_err(), "{key}");
     }
 }
