@@ -280,7 +280,7 @@ fn manifest_directories(
 ///
 /// Only browsers that have already created their configuration directory receive a manifest, so
 /// installation never creates a browser profile directory as a side effect.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn linux_default_manifest_directories(home: &Path) -> Result<Vec<PathBuf>, BrowserInstallError> {
     let mut directories = Vec::new();
     for browser in LINUX_BROWSER_CONFIG_DIRECTORIES {
@@ -300,13 +300,13 @@ fn linux_default_manifest_directories(home: &Path) -> Result<Vec<PathBuf>, Brows
     Ok(directories)
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 const LINUX_BROWSER_CONFIG_DIRECTORIES: &[&str] = &["google-chrome", "chromium"];
 #[cfg(target_os = "linux")]
 const LINUX_HOST_LAUNCHER: &str = "chrome-native-host";
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 const POLICY_ENVELOPE_ENVIRONMENT: &str = "PALLADIN_VERSION_POLICY_ENVELOPE_BASE64";
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 const MAX_LAUNCHER_BYTES: usize = 256 * 1024;
 
 /// Chrome starts a Native Messaging host with its own environment and no arguments other than
@@ -409,7 +409,7 @@ fn file_sha256(path: &Path) -> Result<[u8; 32], BrowserInstallError> {
     Ok(hasher.finalize().into())
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn render_linux_host_launcher(
     worker: &Path,
     policy_envelope: Option<&str>,
@@ -693,6 +693,7 @@ mod tests {
         assert!(!redirected.join("NativeMessagingHosts").exists());
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_default_directories_cover_only_existing_owned_browser_profiles() {
         let temporary = tempfile::tempdir().expect("temporary home");
@@ -730,6 +731,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn linux_launcher_execs_the_exact_worker_with_the_installing_selection_and_policy() {
         let worker = Path::new(
