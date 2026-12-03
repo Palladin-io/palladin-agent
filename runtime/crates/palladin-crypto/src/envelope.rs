@@ -956,7 +956,33 @@ struct GrantField {
     id: String,
     kind: String,
     mode: String,
+    #[serde(default, deserialize_with = "present_label")]
+    label: Option<String>,
     value: Value,
+}
+
+fn present_label<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
+}
+
+const GRANT_PAYLOAD_V3: &str = "palladin.grant-payload.v3";
+
+/// GrantPayload v3 carries the Member's label on every custom field and only
+/// there; older schemas carry none. The label selects among granted fields and
+/// is never an identifier or authorization evidence.
+#[must_use]
+pub fn is_valid_grant_field_label(schema: &str, field_id: &str, label: Option<&str>) -> bool {
+    match (
+        schema == GRANT_PAYLOAD_V3 && is_custom_field_id(field_id),
+        label,
+    ) {
+        (true, Some(label)) => {
+            let length = label.encode_utf16().count();
+            (1..=128).contains(&length) && unicode_normalization::is_nfc(label)
+        }
+        (false, None) => true,
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1003,6 +1029,7 @@ impl Drop for GrantField {
         self.id.zeroize();
         self.kind.zeroize();
         self.mode.zeroize();
+        self.label.zeroize();
         zeroize_json(&mut self.value);
     }
 }
@@ -2156,8 +2183,10 @@ fn normalize_grant_payload_with_labels(
     let mut payload: GrantPayload =
         serde_json::from_str(text).map_err(|_| CryptoError::InvalidEncoding)?;
     let runtime_totp = payload.schema == "palladin.grant-payload.v2";
-    if (!runtime_totp && payload.schema != "palladin.grant-payload.v1")
-        || !matches!(payload.entry_type.as_str(), "key" | "credential" | "script")
+    if !matches!(
+        payload.schema.as_str(),
+        "palladin.grant-payload.v1" | "palladin.grant-payload.v2" | GRANT_PAYLOAD_V3
+    ) || !matches!(payload.entry_type.as_str(), "key" | "credential" | "script")
         || payload.fields.is_empty()
         || !matches!(requested_method, 1 | 2 | 4)
         || (payload.entry_type == "script" && requested_method != 2)
@@ -2189,7 +2218,9 @@ fn normalize_grant_payload_with_labels(
     let mut has_inject_origin = false;
     for mut field in payload.fields.drain(..) {
         let expected = expected_field(&payload.entry_type, &field.id, &field.kind)?;
-        if field.mode != expected {
+        if field.mode != expected
+            || !is_valid_grant_field_label(&payload.schema, &field.id, field.label.as_deref())
+        {
             return Err(CryptoError::InvalidDescriptor);
         }
         if field.mode == "runtime" && !(payload.entry_type == "script" && requested_method == 2) {
@@ -2288,6 +2319,10 @@ fn normalize_grant_payload_with_labels(
 #[cfg(test)]
 #[path = "runtime_totp_tests.rs"]
 mod runtime_totp_tests;
+
+#[cfg(test)]
+#[path = "grant_payload_v3_tests.rs"]
+mod grant_payload_v3_tests;
 
 fn normalize_legacy_mobile_grant_payload(
     text: &str,
@@ -2410,9 +2445,14 @@ fn custom_field(
     value: Value,
     custom_labels: &BTreeMap<String, String>,
 ) -> Value {
+    let label = field
+        .label
+        .as_ref()
+        .or_else(|| custom_labels.get(&field.id))
+        .unwrap_or(&field.id);
     serde_json::json!({
         "id": field.id.strip_prefix("custom:").unwrap_or(&field.id),
-        "label": custom_labels.get(&field.id).unwrap_or(&field.id),
+        "label": label,
         "type": field.kind,
         "value": value,
         "agentVisible": true,
@@ -2422,7 +2462,7 @@ fn custom_field(
 fn derived_totp_field(field: &GrantField, code: &str) -> Value {
     serde_json::json!({
         "id": field.id,
-        "label": field.id,
+        "label": field.label.as_ref().unwrap_or(&field.id),
         "type": "text",
         "value": code,
         "agentVisible": true,
