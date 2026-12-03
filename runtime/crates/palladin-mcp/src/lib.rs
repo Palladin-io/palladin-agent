@@ -1984,7 +1984,7 @@ fn inject_failure(error: &InjectServiceError) -> ToolOutcome {
         InjectServiceError::Runtime(runtime) | InjectServiceError::StaleMapRefresh(runtime) => {
             return runtime_failure(runtime);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         InjectServiceError::Transport(error) => return ToolOutcome::error(error.to_string()),
         InjectServiceError::Randomness | InjectServiceError::InvalidProviderOutcome => {
             "Palladin could not complete Inject safely."
