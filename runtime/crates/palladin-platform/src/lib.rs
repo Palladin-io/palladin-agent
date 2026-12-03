@@ -29,7 +29,7 @@ mod macos_browser;
 #[cfg(target_os = "macos")]
 pub use macos_browser::authenticate_chrome_native_messaging_parent;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 mod linux_browser;
 
 #[cfg(target_os = "linux")]

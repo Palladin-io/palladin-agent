@@ -64,7 +64,7 @@ describe('public npm package boundary', () => {
     const readme = readFileSync('README.md', 'utf8');
     expect(readme).toContain('npm install --global @palladin/cli@<exact-version>');
     expect(readme).toContain('npm exec -- palladin doctor');
-    expect(readme).toContain('npx --yes @palladin/cli@<exact-version> -- doctor');
+    expect(readme).toContain('npx --yes @palladin/cli@<exact-version> doctor');
     expect(readme).toContain('`--omit=optional` is unsupported');
     expect(readme).toContain('npm cache or proxy');
   });
