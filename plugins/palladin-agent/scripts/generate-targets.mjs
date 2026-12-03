@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 const pluginSourceRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const checkOnly = process.argv.includes('--check');
 const version = '0.1.0-preview.2';
-const codexVersion = `${version}+codex.20261002120000`;
+const codexVersion = `${version}+codex.20261203120000`;
 
 const canonicalSkill = await readFile(
   resolve(pluginSourceRoot, 'core/skills/palladin-browser-login/SKILL.md'),
@@ -24,6 +24,34 @@ const providerContract = await readFile(
   'utf8',
 );
 const icon = await readFile(resolve(pluginSourceRoot, 'core/assets/icon.png'));
+
+const defaultAuthorizationMarkers = [
+  '<!-- palladin-default-authorization:start -->\n',
+  '<!-- palladin-default-authorization:end -->\n',
+];
+const [defaultAuthorizationStart, defaultAuthorizationEnd] = defaultAuthorizationMarkers.map(
+  (marker) => canonicalSkill.indexOf(marker),
+);
+if (defaultAuthorizationStart < 0 || defaultAuthorizationEnd <= defaultAuthorizationStart) {
+  throw new Error('Canonical skill is missing the default authorization section markers');
+}
+const genericRules = [
+  '# Palladin default authorization',
+  '',
+  '<!-- Generated from plugins/palladin-agent/core/skills/palladin-browser-login/SKILL.md; do not edit. -->',
+  '',
+  'Add these rules to the persistent instructions of an Agent runtime without a Palladin plugin.',
+  'The Agent needs the `palladin` CLI paired with a saved profile, or the Palladin MCP server',
+  'started with `palladin mcp serve`.',
+  '',
+  canonicalSkill
+    .slice(
+      defaultAuthorizationStart + defaultAuthorizationMarkers[0].length,
+      defaultAuthorizationEnd,
+    )
+    .trimEnd(),
+  '',
+].join('\n');
 
 const metadata = {
   version,
@@ -108,7 +136,7 @@ const targets = [
       'skills/palladin-browser-login/agents/openai.yaml': [
         'interface:',
         '  display_name: "Palladin Browser Login"',
-        '  short_description: "Sign in without exposing credential values"',
+        '  short_description: "Sign in and use credentials without exposing their values"',
         '  default_prompt: "Use $palladin-browser-login to sign in on the exact browser tab through Palladin."',
         '',
       ].join('\n'),
@@ -141,6 +169,14 @@ const targets = [
 ];
 
 const mismatches = [];
+
+async function reportUnexpectedArtifacts(root, expectedPaths) {
+  for (const artifact of await listTargetArtifacts(root)) {
+    if (!artifact.regularFile || !expectedPaths.has(artifact.relativePath)) {
+      mismatches.push(`${artifact.path} (unexpected generated artifact)`);
+    }
+  }
+}
 
 async function listTargetArtifacts(root) {
   const artifacts = [];
@@ -198,12 +234,7 @@ for (const target of targets) {
   };
 
   if (checkOnly) {
-    const expectedPaths = new Set(Object.keys(files));
-    for (const artifact of await listTargetArtifacts(root)) {
-      if (!artifact.regularFile || !expectedPaths.has(artifact.relativePath)) {
-        mismatches.push(`${artifact.path} (unexpected generated artifact)`);
-      }
-    }
+    await reportUnexpectedArtifacts(root, new Set(Object.keys(files)));
   } else {
     await rm(root, { recursive: true, force: true });
   }
@@ -212,6 +243,15 @@ for (const target of targets) {
     await materialize(resolve(root, relativePath), content);
   }
 }
+
+const genericRoot = resolve(pluginSourceRoot, 'targets/generic');
+const genericRulesPath = 'palladin-default-authorization.md';
+if (checkOnly) {
+  await reportUnexpectedArtifacts(genericRoot, new Set([genericRulesPath]));
+} else {
+  await rm(genericRoot, { recursive: true, force: true });
+}
+await materialize(resolve(genericRoot, genericRulesPath), genericRules);
 
 if (mismatches.length > 0) {
   throw new Error(`Generated plugin targets are stale:\n${mismatches.join('\n')}`);
