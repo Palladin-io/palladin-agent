@@ -553,6 +553,7 @@ async fn legacy_fixture_completes_fresh_signed_lifecycle_and_purges_without_leak
         ),
         render_status(
             &default_status.profile.name,
+            default_status.profile.agent_type.as_deref(),
             &default_status.config.host,
             &default_status.registration,
             "Convenience",

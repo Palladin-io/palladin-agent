@@ -564,6 +564,7 @@ fn frozen_command_outputs_cover_every_ported_public_surface() {
             "status-active",
             render_status(
                 "build",
+                None,
                 "https://api.example.test",
                 &AgentRegistrationResult::Active {
                     agent_id: "agent-build".to_owned(),
@@ -789,4 +790,22 @@ fn browser_native_host_rejects_a_non_chrome_parent() {
         );
         assert!(output.stderr.is_empty());
     }
+}
+
+#[test]
+fn status_shows_the_known_agent_type_as_safe_terminal_text() {
+    let output = render_status(
+        "build",
+        Some("custom/runtime\nforged"),
+        "https://api.example.test",
+        &AgentRegistrationResult::Pending {
+            agent_id: "agent-build".to_owned(),
+        },
+        "OS secure storage",
+    );
+    assert!(
+        output
+            .stdout
+            .starts_with("Profile: build\nType: custom/runtime�forged\n")
+    );
 }

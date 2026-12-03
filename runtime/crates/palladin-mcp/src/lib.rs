@@ -198,6 +198,7 @@ where
                 Ok(outcome) => pretty_result(&PairAgentResult {
                     status: "active",
                     agent_id: outcome.agent_id,
+                    key_hint: outcome.key_hint,
                     display_name: outcome.display_name,
                     r#type: outcome.agent_type,
                 }),
@@ -2012,6 +2013,7 @@ fn access_name(access: &CredentialAccess) -> &'static str {
 struct PairAgentResult {
     status: &'static str,
     agent_id: String,
+    key_hint: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
