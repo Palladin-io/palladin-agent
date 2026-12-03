@@ -35,7 +35,7 @@ describe('macOS npm platform packages', () => {
         };
         expect(manifest).toMatchObject({
           name: `@palladin/runtime-darwin-${architecture}`,
-          version: '0.0.21',
+          version: '0.0.22',
           os: ['darwin'],
           cpu: [architecture],
           files: [
