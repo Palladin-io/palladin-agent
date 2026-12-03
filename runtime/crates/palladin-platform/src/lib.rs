@@ -29,6 +29,12 @@ mod macos_browser;
 #[cfg(target_os = "macos")]
 pub use macos_browser::authenticate_chrome_native_messaging_parent;
 
+#[cfg(any(target_os = "linux", all(test, unix)))]
+mod linux_browser;
+
+#[cfg(target_os = "linux")]
+pub use linux_browser::authenticate_chrome_native_messaging_parent;
+
 #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
 #[allow(unsafe_code)]
 mod macos_protection_migration;
@@ -91,7 +97,7 @@ pub fn palladin_root() -> Result<PathBuf, PlatformError> {
     Ok(account_home()?.join(".palladin"))
 }
 
-/// Owner-only directory of the explicitly requested Convenience file store.
+/// Owner-only directory of the Linux Convenience file store.
 pub fn convenience_secrets_root() -> Result<PathBuf, PlatformError> {
     Ok(account_home()?.join(".palladin-secrets"))
 }

@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use palladin_api::{CredentialAccess, CredentialMethod};
 use palladin_credential::access::access_message;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn ambiguous_browser_connection_is_not_reported_as_an_unavailable_extension() {
     let outcome = super::inject_failure(&palladin_inject::InjectServiceError::Transport(

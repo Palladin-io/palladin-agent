@@ -22,7 +22,7 @@ The approving user chooses which delivery methods a grant allows. Each method ha
 | `exec` | Uses approved fields in a child process. | The child receives the values; MCP withholds child stdout and stderr from the model. |
 | `inject` | Sends approved fields to the authenticated browser integration. | The target page receives the values; the tool returns a value-free outcome to the model. |
 
-Prefer `exec` or `inject` when an agent needs to use a credential without receiving its value. Browser injection is currently implemented for macOS Google Chrome; installed-browser acceptance remains pending. See [credential delivery methods](#credential-delivery-methods) and [browser providers](#browser-providers) for the complete boundaries and limitations.
+Prefer `exec` or `inject` when an agent needs to use a credential without receiving its value. Browser injection is currently implemented for macOS Google Chrome and, with Linux Convenience key protection, for Google Chrome or Chromium on Linux; installed-browser acceptance remains pending. See [credential delivery methods](#credential-delivery-methods) and [browser providers](#browser-providers) for the complete boundaries and limitations.
 
 ## Security boundary
 
@@ -42,14 +42,14 @@ The Windows Hardened tier is under development and is not part of the first publ
 
 The [Code signing policy](CODE_SIGNING_POLICY.md) describes the proposed SignPath Foundation route for a later Windows release. No Windows package is currently released or signed by the Foundation.
 
-Linux Secret Service is Convenience because it cannot distinguish two processes under the same UID. Previously published npm-only Linux releases use that boundary. The official Hardened distribution requires an authenticated DEB/RPM, a non-root broker and a dedicated Agent account; npm alone is insufficient. The updated client and worker refuse secret operations without that boundary, with no automatic Convenience fallback. Where a system package is impossible, for example in a hosted AI sandbox, set `PALLADIN_KEY_PROTECTION=convenience` explicitly: identity is then stored in owner-only files under `~/.palladin-secrets` that any process of the same user can read, and pairing declares `keyProtection: convenience` so the approving user sees it. See [Linux installation and release status](packaging/linux/README.md).
+Linux Secret Service is Convenience because it cannot distinguish two processes under the same UID. Previously published npm-only Linux releases use that boundary. The official Hardened distribution requires an authenticated DEB/RPM, a non-root broker and a dedicated Agent account; npm alone is insufficient. Hardened is the default: when any part of a Hardened installation is present, the client and worker require it and fail closed if it is unusable, never falling back to Convenience. On a host with no Linux Hardened installation at all, for example a hosted AI sandbox without root, the npm client uses Convenience automatically: identity is stored in owner-only files under `~/.palladin-secrets` that any process of the same user can read, `doctor`/`status` report `Convenience - automatic`, and pairing declares `keyProtection: convenience` so the approving user sees it before approving. `PALLADIN_KEY_PROTECTION=convenience` requests Convenience explicitly for a non-Agent account; `PALLADIN_KEY_PROTECTION=hardened` requires Hardened and never uses Convenience. See [Linux installation and release status](packaging/linux/README.md).
 
 For `0.0.9`, the product owner directed publication before the [first-release adversarial matrix](security/adversarial/first-release-manifest.json) and [physical lifecycle workflow](.github/workflows/first-release-lifecycle.yml). These checks are pending and are not claimed as passed. Publication still requires signed and notarized macOS, exact native and npm artifact checks, KMS-signed policy, provenance, CI, and clean registry smoke tests. Physical lifecycle QA after publication covers installation, Agent enrollment, MCP use, concurrent use, repair, reinstall, purge, and uninstall; any fixes require a new version. Upgrade, downgrade, and forward rollback require a prior functional release and remain in the [later-version lifecycle gate](.github/workflows/platform-lifecycle.yml).
 
 | Linux target | Official Hardened path |
 |---|---|
 | Supported glibc/systemd x64/ARM64 host or VM | Verified system package and dedicated Agent UID; see the exact distro matrix and acceptance/publication status in the Linux runbook |
-| musl/Alpine, OpenRC, application containers | Unsupported; no automatic fallback |
+| musl/Alpine, OpenRC, application containers | No Hardened path; without a Hardened installation the npm client uses Convenience automatically |
 
 ## Installation
 
@@ -72,7 +72,7 @@ No package uses `preinstall`, `install`, `postinstall`, `preprepare`, `prepare`,
 
 - A global install is the recommended stable CLI setup: `npm install --global @palladin/cli@<exact-version>`.
 - A project-local exact dependency is supported; invoke it with `npm exec -- palladin doctor` or the project script runner.
-- `npx` is supported only with an explicit immutable version, for example `npx --yes @palladin/cli@<exact-version> -- doctor`. Do not use an unpinned tag for a credential-handling tool.
+- `npx` is supported only with an explicit immutable version, for example `npx --yes @palladin/cli@<exact-version> doctor`. Do not use an unpinned tag for a credential-handling tool.
 - `--omit=optional` is unsupported because the native runtime is an optional platform dependency. Offline installs require the launcher and its matching platform tarball to exist in the configured npm cache or proxy.
 
 All three modes run the same script-free launcher and exact platform package. They do not change where native public state or OS-protected secrets live.
@@ -187,7 +187,7 @@ API keys in argv or environment variables are rejected. Connecting a second prof
 | `palladin search <query>` | Search metadata visible to the Agent. |
 | `palladin get <vaultId> <entryId>` | Intentionally return a granted credential to the operator. |
 | `palladin exec <vaultId> <entryId> -- <program>` | Run an allowlisted program with delivered values in a sanitized child environment. |
-| `palladin inject <vaultId> <entryId> --provider extension --target-tab-id <id> --page-url <URL> --form-json <JSON>` | Use the code-enabled authenticated Chrome extension route on macOS and bind a framework-prepared operation to one exact WebExtensions tab. Other providers and platforms fail closed before profile, grant, or credential access. Release acceptance remains gated on the signed/notarized package and real Chrome E2E. |
+| `palladin inject <vaultId> <entryId> --provider extension --target-tab-id <id> --page-url <URL> --form-json <JSON>` | Use the code-enabled authenticated Chrome extension route on macOS, or Chrome/Chromium on Linux Convenience, and bind a framework-prepared operation to one exact WebExtensions tab. Other providers and platforms fail closed before profile, grant, or credential access. Release acceptance remains gated on the signed/notarized package and real Chrome E2E. |
 | `palladin mcp serve` | Serve Palladin tools over MCP stdio. |
 | `palladin security upgrade` | Explicitly migrate pre-production schema v2 state and secret slots to integrity-bound schema v3. |
 | `palladin security legacy-status` | Inspect legacy TypeScript state without opening config or private-key contents. |
@@ -321,7 +321,7 @@ remaining-use limit, and records successful delivery in the audit trail. Script 
 
 - Release origins are pinned to exactly `https://api.palladin.io` and `https://api.stage.palladin.io`; development HTTP accepts only literal `127.0.0.1` or `[::1]` with an explicit port.
 - Pairing approval URLs accept exactly `https://panel.palladin.io` for either API origin during the promotion in which both API names alias the same backend. The production API retains legacy `https://palladin.io`, and the staging alias retains legacy `https://stage.palladin.io`; the legacy origins are not interchangeable. The exact pairing path/ID and query, fragment, userinfo and port restrictions remain enforced. Remove the staging-to-panel transition mapping before provisioning an independent staging backend.
-- Native secret storage has no file or environment fallback.
+- Hardened builds and present Hardened installations never fall back to file or environment storage. Only the npm Linux client on a host without any Hardened installation, or with an explicit `PALLADIN_KEY_PROTECTION=convenience`, uses owner-only Convenience files that any process of the same user can read; pairing declares it to the approving user.
 - The organization API key and private keys are never child-process environment variables.
 - `exec` uses no implicit shell, rebuilds the child environment from an allowlist, and supplies null stdin.
 - Browser injection never accepts a caller-controlled CDP endpoint, executable script, arbitrary browser command, or secret-bearing argument. The Rust runtime resolves a verified global Form Discovery Map for MCP; only an explicit CLI `--form-json` caller may supply a bounded, value-free fallback definition. A browser framework passes a WebExtensions `targetTabId` together with its exact HTTPS URL snapshot; these are untrusted routing hints, not authorization. The macOS Chrome extension route authenticates both encrypted transport hops, resolves and pins that exact tab/document after granted delivery so approval waits cannot age its handles, then re-checks the same tab/document, HTTPS and the encrypted Entry domain before delivery.
@@ -354,6 +354,22 @@ Installation and uninstallation also remove the retired `io.palladin.browser_bri
 `io.palladin`; there is no automatic fallback to a second host.
 The extension connects automatically and stores no host key, fingerprint, or pairing state.
 `palladin browser status` reports the manifest and OS-secured host authorization.
+On Linux the host is supported only when the runtime uses Convenience key protection, either
+automatically on a host without any Linux Hardened installation (for example a hosted AI sandbox
+that runs its own browser) or through an explicit `PALLADIN_KEY_PROTECTION=convenience`. Without `--chrome-user-data-dir`, `browser install` writes the manifest to
+`~/.config/google-chrome/NativeMessagingHosts` and `~/.config/chromium/NativeMessagingHosts` for
+each of those browser directories that already exists (home is taken from the account database,
+not `$HOME`); if neither exists, start the browser once or pass the option below. Chrome starts a
+Native Messaging host with its own environment, so the manifest points to an owner-only launcher
+`~/.palladin/chrome-native-host` that passes the public signed release policy and then `exec`s the
+exact npm worker image. The launcher repeats `PALLADIN_KEY_PROTECTION=convenience` only when
+`browser install` itself ran with that explicit request; after an automatic selection it unsets the
+variable, so the Chrome-started worker selects the tier again and still fails closed if a Hardened
+installation appears later. It never writes `hardened`. Run `browser install` again after upgrading
+the CLI or changing the key-protection selection; until then `browser status` reports the host as
+not installed. Under Linux Hardened every
+`browser` command fails closed because the dedicated Agent account does not run the user's browser.
+Windows, Firefox, Safari, and other Chromium browsers remain unsupported.
 Chrome started with `--user-data-dir`, such as an OpenClaw-managed browser, reads Native Messaging
 manifests only from that directory. Run `palladin browser install --chrome-user-data-dir <absolute path>`
 (and pass the same option to `status` or `uninstall`) to install the identical manifest there; the
@@ -361,7 +377,11 @@ directory must already exist, be owned by the current user, and contain no symli
 allowlist, host identity, exact tab/URL probe and grant approval are unchanged. Restart that browser
 after installing so the extension reconnects. This connects the extension only: Inject still needs the
 exact WebExtensions tab ID, which OpenClaw's managed `openclaw` profile does not report, so Agent Inject
-from that profile remains unsupported. `uninstall` with this option still revokes the shared
+from that profile remains unsupported. Tab routing is identical on Linux: a browser framework that
+knows the WebExtensions tab ID passes `--target-tab-id`/`--page-url` (MCP `targetTabId`/`targetUrl`),
+and a Chrome DevTools target ID is not a WebExtensions tab ID. A sandbox Chrome such as
+`--user-data-dir=/home/box/chrome-profile/Fork-2` needs `browser install --chrome-user-data-dir`
+with that directory. `uninstall` with this option still revokes the shared
 host authorization for every Chrome profile.
 The authenticated channel is verified when Inject begins; no Palladin account or profile in the
 extension participates in that decision.
@@ -386,12 +406,21 @@ does not change extension host-name routing or the selected runtime secure-stora
 
 The local socket is only a rendezvous point. The CLI signs a fresh ephemeral handshake with the
 OS-secured host identity, the host signs its response, and both derive independent directional
-XChaCha20-Poly1305 keys. The host also dynamically validates that Google-signed Chrome launched it
-and that Chrome supplied exactly one allowlisted origin before loading the identity. That
+XChaCha20-Poly1305 keys. On macOS the host also dynamically validates that Google-signed Chrome
+launched it and that Chrome supplied exactly one allowlisted origin before loading the identity.
+On Linux it requires the same single allowlisted origin and checks that its direct parent runs
+as the same user (all `/proc` UIDs) from an executable named `chrome`, `chromium`,
+`chromium-browser`, `google-chrome`, or `google-chrome-stable`. Linux has no equivalent of the
+macOS code-signing attestation, so this is a consistency check, not a security boundary: any
+process of the same user can rename a binary and, in the Convenience tier, can read the host
+identity files directly. The boundary there remains grant approval in the Palladin app, the
+extension's exact tab/URL/origin checks, value-free outcomes, and the encrypted hops; the product
+owner accepted this for Linux Convenience on 2026-12-03. The local socket uses the same
+owner-only path and same-UID peer check (`SO_PEERCRED`) on Linux. That
 specific browser-supplied origin binds the session handshake; another allowed extension's origin
 cannot verify the same session. The existing single-host rendezvous remains unchanged. A
 strict value-free `session.offer` announces the public host key only for the current port; the
-extension keeps it in memory to verify the signed transcript. Windows, Linux, other Chromium browsers, Firefox, and Safari fail
+extension keeps it in memory to verify the signed transcript. Windows, Linux Hardened, other Chromium browsers, Firefox, and Safari fail
 closed until their platform-specific launch attestation and installation paths are implemented.
 The reviewed Chrome/macOS trust boundary, accepted by the product owner on 2026-09-24,
 is Google-signed Chrome plus its exact compiled extension origin, in both debug and release.

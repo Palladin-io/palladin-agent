@@ -30,11 +30,13 @@ echo 'tier=Convenience secret-service-boundary=same-uid expected=not-process-iso
 cc -Wall -Wextra -Werror -shared -fPIC \
   -DPALLADIN_PROBE_DIRECTORY="\"$root\"" \
   "$(dirname "$0")/ld-preload-probe.c" -o "$root/preload.so"
-if LD_PRELOAD="$root/preload.so" node "$launcher" doctor >"$root/doctor.out" 2>"$root/doctor.err"; then
+# Without the variable this host would select automatic Convenience; requiring
+# Hardened proves that an explicit Hardened requirement never falls back.
+if PALLADIN_KEY_PROTECTION=hardened LD_PRELOAD="$root/preload.so" node "$launcher" doctor >"$root/doctor.out" 2>"$root/doctor.err"; then
   echo 'Error: an unprovisioned npm client unexpectedly opened the runtime' >&2
   exit 1
 fi
-grep -F 'Linux Hardened requires' "$root/doctor.err"
+grep -F 'requires Linux Hardened, which is not installed' "$root/doctor.err"
 [[ -f $root/node.hit ]]
 [[ -f $root/client.hit ]]
 [[ ! -e $root/worker.hit ]]

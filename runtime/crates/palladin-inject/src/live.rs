@@ -16,7 +16,7 @@ pub(crate) fn validate(form: &InjectionFormDefinition) -> Result<(), InjectServi
         .map_err(|_| InjectServiceError::InvalidLiveForm)
 }
 /// Classifies only the terminal continuation of confirmed browser submissions.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) fn terminal_outcome(
     flow: &palladin_browser_bridge::live_login::LiveLoginFlow,
     continuation: &palladin_browser_bridge::live_login::LiveContinuation,
@@ -33,7 +33,7 @@ pub(crate) fn terminal_outcome(
 
 /// The pending DOM identifier never gives authority to submit. Cancellation and
 /// the original deadline are checked again after potentially blocking authorization.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 pub(crate) fn authorize_commit<G>(
     cancellation: &tokio_util::sync::CancellationToken,
     deadline: std::time::Instant,

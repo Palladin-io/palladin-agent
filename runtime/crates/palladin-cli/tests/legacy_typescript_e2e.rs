@@ -155,7 +155,7 @@ impl SecretStore for MemoryStore {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[tokio::test]
 async fn pending_inject_does_not_prepare_expiring_browser_handles() {
     let root = tempfile::tempdir().expect("isolated state");
@@ -553,6 +553,7 @@ async fn legacy_fixture_completes_fresh_signed_lifecycle_and_purges_without_leak
         ),
         render_status(
             &default_status.profile.name,
+            default_status.profile.agent_type.as_deref(),
             &default_status.config.host,
             &default_status.registration,
             "Convenience",

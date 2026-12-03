@@ -37,10 +37,12 @@ failed login. The existing native runtime owns key storage and approval.
 
 ## Current browser providers
 
-Only `extension` is code-enabled. It currently resolves to the authenticated Palladin extension
-transport for Google Chrome on macOS. Windows, Linux, Firefox, Opera, other Chromium browsers, and
-other provider IDs fail closed until their runtime, native-host installation, launch attestation,
-exact-tab mapping, extension packaging, and E2E gates are implemented together.
+Only `extension` is code-enabled. It resolves to the authenticated Palladin extension transport
+for Google Chrome on macOS, and for Google Chrome or Chromium on Linux when the runtime uses
+Convenience key protection (`palladin browser install`, with `--chrome-user-data-dir <path>` for a
+custom profile). Linux Hardened, Windows, Firefox, Opera, other Chromium browsers, and other
+provider IDs fail closed until their runtime, native-host installation, launch checks, exact-tab
+mapping, extension packaging, and E2E gates are implemented together.
 
 The disabled `playwright` and `agent-browser` fixtures are not credential providers. Never use them,
 CDP, remote debugging, a plaintext pipe, or page JavaScript as a fallback.

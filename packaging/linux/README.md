@@ -3,7 +3,7 @@
 The official Linux path consists of an authenticated `palladin-runtime` DEB/RPM,
 its broker and one-shot executor, and one dedicated system account per Agent.
 npm remains an unprivileged launcher: it never runs sudo, installs a service,
-reads keys, or silently falls back to Secret Service.
+reads keys, or falls back from a present Hardened installation.
 
 **Release status:** 0.0.19 is the first release that publishes the signed DEB/RPM
 packages in its public GitHub release. Its manual adversarial and physical
@@ -29,23 +29,44 @@ identity continuity, revocation and cleanup through the broker boundary. Record
 the exact package/source and actual host distribution; no Windows acceptance is
 claimed by this Linux rollout.
 
-## Sandboxes without a system package (Convenience)
+## Hosts without a system package (Convenience)
 
 Hosted AI sandboxes and containers without root cannot install the system
-package. There, and only when explicitly requested, the npm client may run
-Convenience:
+package. When no Linux Hardened installation exists on the host, the npm client
+uses Convenience automatically, without an environment variable:
 
 ```bash
-export PALLADIN_KEY_PROTECTION=convenience
 palladin pair-agent --host https://api.palladin.io
 ```
 
+"No installation" means that none of the package artifacts exists: the
+`palladin-runtime` user, the `palladin-runtime` or `palladin-executor` group,
+`/usr/lib/palladin`, `/etc/palladin`, `/var/lib/palladin-runtime`,
+`/run/palladin-runtime`, or the package's systemd, sysusers, tmpfiles and polkit
+files. Package removal preserves `/etc/palladin` and `/var/lib/palladin-runtime`,
+so a removed installation still counts as present. Any artifact, or a location
+that cannot be inspected, keeps Hardened required: an installed but unusable or
+unsafe installation fails closed and must be repaired by an administrator.
+
 The Agent identity is stored in owner-only files under `~/.palladin-secrets`.
 Any process running as the same user, including the AI agent itself, can read
-it. Pairing declares `keyProtection: convenience`; the web and mobile approval
-screens show it so the approving user decides what to grant. An authorized
-Hardened Agent UID or a broker-group member never uses Convenience, even with
-the variable set. Without the variable, behavior is unchanged.
+it. `doctor` and `status` report `Convenience - automatic: Linux Hardened is not
+installed on this host`. Pairing declares `keyProtection: convenience`; the web
+and mobile approval screens show it, so the approving user consents to it and
+decides what to grant.
+
+`PALLADIN_KEY_PROTECTION` overrides the automatic choice:
+
+| Value | Behavior |
+| --- | --- |
+| unset | Hardened when any installation artifact exists, otherwise Convenience |
+| `convenience` | Convenience for an account that is not a Hardened Agent, even on a Hardened host |
+| `hardened` | Hardened only; never Convenience, fails when Hardened is not installed |
+| anything else | rejected |
+
+The system client, an authorized, revoked or misconfigured Hardened Agent UID,
+and a broker-group member never use Convenience, whatever the variable says.
+Existing Hardened identities are never migrated to or replaced by Convenience.
 
 ## Platform contract
 
@@ -66,8 +87,8 @@ systemd container tests alone are insufficient isolation evidence.
 Alpine/musl, OpenRC, Ubuntu 22.04, other distribution versions and application
 containers are unsupported. The official installer also rejects systemd
 containers: use a supported native host or VM. npm availability on a platform
-does not imply Hardened support. No unsupported target is downgraded to
-Convenience by the official client.
+does not imply Hardened support. A present Hardened installation is never
+downgraded to Convenience; only a host without one uses Convenience.
 
 Hardened protects against ordinary processes outside the dedicated Agent UID.
 Code intentionally running as that Agent UID is in its trust domain. It does not

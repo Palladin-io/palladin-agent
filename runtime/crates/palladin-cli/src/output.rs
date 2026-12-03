@@ -102,12 +102,16 @@ pub fn render_connect(
 #[must_use]
 pub fn render_status(
     profile: &str,
+    agent_type: Option<&str>,
     host: &str,
     registration: &AgentRegistrationResult,
     security: &str,
 ) -> RenderedOutput {
     let mut output = RenderedOutput::default();
     output.stdout_line(format_args!("Profile: {profile}"));
+    if let Some(agent_type) = agent_type {
+        output.stdout_line(format_args!("Type: {}", safe_terminal_text(agent_type)));
+    }
     output.stdout_line(format_args!("Host: {host}"));
     output.stdout_line(format_args!("Security: {security}"));
     match registration {
