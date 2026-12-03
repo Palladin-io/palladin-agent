@@ -65,7 +65,7 @@ pub(crate) fn validate_chrome_parent(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
