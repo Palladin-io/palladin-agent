@@ -2,13 +2,14 @@
 
 Byte-identical vendored copy of `contracts/signature-suite/v1` from the public
 [palladin-protocol](https://github.com/Palladin-io/palladin-protocol) repository
-(pull request #18, commit `1c3de50d822a03e1e5256fe7c4a15010713e2ba0`). Replace the
-files from the merged upstream commit before this runtime is released.
+(commit `d8b947a00afc0822c2c9039a0c9ebd2250cad030`, which registers signing key
+kinds 8 and 9). Replace the files from the merged upstream commit before this
+runtime is released.
 
 | File | SHA-256 |
 | --- | --- |
-| `v1/registry.json` | `4f60fc5aeeb877bf092baba3cb9bb3b702f93583e9aa6a4c8fd3598354675126` |
-| `v1/vectors.json` | `f890dc345f922ca57c34f37fea0bd8559a9e3c3825e6bdd8b751cfbc28767b26` |
+| `v1/registry.json` | `8509233f9aa0d445ff78529e1715b99309cd5af97c2b3aceef7d0a02dbf7b83d` |
+| `v1/vectors.json` | `082a520bf9b3d1bf3dbba6e8346815844ec0f1435ead38a32e6f90be0ec3ed00` |
 | `v1/suites/palladin-ed25519-mldsa65-v1.json` | `71c9cd02420d6d6adbd6d605df500e8e0e9f3b881b9f092d47fe5ac6dbf6aa11` |
 | `v1/suites/palladin-ed25519-v1.json` | `ce30fd585d5011b204ffaaa8d175a993988ee1333a16faa918d7f8e47a4f4479` |
 

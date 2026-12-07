@@ -131,7 +131,7 @@ impl SignatureSuite {
 }
 
 /// Signing key kinds of `signingKeyKinds` (never key-wrapper recipients).
-pub const SIGNING_KEY_KINDS: [u16; 3] = [2, 3, 7];
+pub const SIGNING_KEY_KINDS: [u16; 5] = [2, 3, 7, 8, 9];
 
 /// A signing public key as published by its owner.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -448,7 +448,7 @@ mod tests {
     fn deterministic_hybrid_signatures_reproduce_the_vectors_byte_for_byte() {
         let vectors: Value = serde_json::from_str(VECTORS).unwrap_or_default();
         let hybrid = hybrid_vectors(&vectors);
-        assert_eq!(hybrid.len(), 3);
+        assert_eq!(hybrid.len(), 5);
         for vector in hybrid {
             assert_eq!(hex(&vector["mldsaRandomnessHex"]), vec![0u8; 32]);
             let private_key = hex(&vector["privateKeyHex"]);

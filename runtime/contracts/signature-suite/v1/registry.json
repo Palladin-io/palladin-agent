@@ -23,7 +23,9 @@
   "signingKeyKinds": [
     { "id": 2, "name": "agent-signing" },
     { "id": 3, "name": "vault-signing" },
-    { "id": 7, "name": "organization-approver-signing" }
+    { "id": 7, "name": "organization-approver-signing" },
+    { "id": 8, "name": "browser-host-signing" },
+    { "id": 9, "name": "shared-unlock-proof-signing" }
   ],
   "context": {
     "encoding": "printable ASCII (0x21-0x7e), 1 to 255 bytes",

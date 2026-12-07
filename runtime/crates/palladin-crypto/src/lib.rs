@@ -100,6 +100,10 @@ pub use vault_v2::{
     SecretBytes, SignatureProfile, decode_base64url, decrypt_envelope, derive_projection_key,
     encode_aad, key_fingerprint, open_sealed_box, verify_domain_signature,
 };
+pub use xwing::{
+    CIPHERTEXT_BYTES as XWING_CIPHERTEXT_BYTES, PUBLIC_KEY_BYTES as XWING_PUBLIC_KEY_BYTES,
+    XWingKeyPair, xwing_encapsulate, xwing_encapsulate_deterministic,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum CryptoError {

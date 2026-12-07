@@ -135,7 +135,7 @@ fn registry_and_suite_specifications_match_the_implementation() {
 #[test]
 fn positive_vectors_derive_their_publication_and_verify() {
     let positive = vectors("positive");
-    assert_eq!(positive.len(), 6);
+    assert_eq!(positive.len(), 10);
     for vector in &positive {
         let envelope = vector.envelope.as_ref().expect("envelope");
         let publication = publication(vector.publication.as_ref().expect("publication"))
@@ -242,11 +242,11 @@ fn vendored_contract_files_match_pinned_digests() {
     let digest = |bytes: &str| hex::encode(Sha256::digest(bytes.as_bytes()));
     assert_eq!(
         digest(REGISTRY),
-        "4f60fc5aeeb877bf092baba3cb9bb3b702f93583e9aa6a4c8fd3598354675126"
+        "8509233f9aa0d445ff78529e1715b99309cd5af97c2b3aceef7d0a02dbf7b83d"
     );
     assert_eq!(
         digest(VECTORS),
-        "f890dc345f922ca57c34f37fea0bd8559a9e3c3825e6bdd8b751cfbc28767b26"
+        "082a520bf9b3d1bf3dbba6e8346815844ec0f1435ead38a32e6f90be0ec3ed00"
     );
     assert_eq!(
         digest(HYBRID_SUITE),

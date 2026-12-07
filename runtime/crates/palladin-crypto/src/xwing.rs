@@ -11,9 +11,11 @@ use shake::{ExtendableOutput, Shake256, Update, XofReader};
 use x25519_dalek::{X25519_BASEPOINT_BYTES, x25519};
 use zeroize::Zeroizing;
 
+use crate::CryptoError;
+
 pub(crate) const SEED_BYTES: usize = 32;
-pub(crate) const PUBLIC_KEY_BYTES: usize = 1216;
-pub(crate) const CIPHERTEXT_BYTES: usize = 1120;
+pub const PUBLIC_KEY_BYTES: usize = 1216;
+pub const CIPHERTEXT_BYTES: usize = 1120;
 pub(crate) const ENCAPSULATION_RANDOMNESS_BYTES: usize = 64;
 const ML_KEM_PUBLIC_KEY_BYTES: usize = 1184;
 const ML_KEM_CIPHERTEXT_BYTES: usize = 1088;
@@ -103,6 +105,68 @@ pub(crate) fn encapsulate(
     ciphertext[..ML_KEM_CIPHERTEXT_BYTES].copy_from_slice(&ml_kem_ciphertext);
     ciphertext[ML_KEM_CIPHERTEXT_BYTES..].copy_from_slice(&x25519_ciphertext);
     Some((ciphertext, shared))
+}
+
+/// Fresh X-Wing key pair for one ephemeral local session. Only the 32-byte seed is held, in a
+/// zeroizing buffer; the expanded decapsulation key exists only during `decapsulate`.
+pub struct XWingKeyPair {
+    seed: Zeroizing<[u8; SEED_BYTES]>,
+    public_key: [u8; PUBLIC_KEY_BYTES],
+}
+
+impl XWingKeyPair {
+    pub fn generate() -> Result<Self, CryptoError> {
+        let mut seed = Zeroizing::new([0_u8; SEED_BYTES]);
+        getrandom::fill(seed.as_mut()).map_err(|_| CryptoError::RandomGenerationFailed)?;
+        Ok(Self::from_zeroizing_seed(seed))
+    }
+
+    /// Reproduces shared protocol vectors from their synthetic seed. Never use for a session.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn from_seed_for_vectors(seed: [u8; SEED_BYTES]) -> Self {
+        Self::from_zeroizing_seed(Zeroizing::new(seed))
+    }
+
+    fn from_zeroizing_seed(seed: Zeroizing<[u8; SEED_BYTES]>) -> Self {
+        let public_key = *ExpandedKey::from_seed(&seed).public_key();
+        Self { seed, public_key }
+    }
+
+    #[must_use]
+    pub fn public_key(&self) -> &[u8; PUBLIC_KEY_BYTES] {
+        &self.public_key
+    }
+
+    #[must_use]
+    pub fn decapsulate(&self, ciphertext: &[u8; CIPHERTEXT_BYTES]) -> Zeroizing<[u8; 32]> {
+        ExpandedKey::from_seed(&self.seed).decapsulate(ciphertext)
+    }
+}
+
+impl std::fmt::Debug for XWingKeyPair {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("XWingKeyPair([REDACTED])")
+    }
+}
+
+/// Encapsulates once to a peer key with fresh randomness. A key that fails the FIPS 203
+/// encapsulation-key modulus check is rejected with `InvalidEncoding`.
+pub fn xwing_encapsulate(
+    public_key: &[u8; PUBLIC_KEY_BYTES],
+) -> Result<([u8; CIPHERTEXT_BYTES], Zeroizing<[u8; 32]>), CryptoError> {
+    let mut randomness = Zeroizing::new([0_u8; ENCAPSULATION_RANDOMNESS_BYTES]);
+    getrandom::fill(randomness.as_mut()).map_err(|_| CryptoError::RandomGenerationFailed)?;
+    encapsulate(public_key, &randomness).ok_or(CryptoError::InvalidEncoding)
+}
+
+/// `xwing_encapsulate` with explicit randomness, only to reproduce shared protocol vectors.
+#[doc(hidden)]
+pub fn xwing_encapsulate_deterministic(
+    public_key: &[u8; PUBLIC_KEY_BYTES],
+    randomness: &[u8; ENCAPSULATION_RANDOMNESS_BYTES],
+) -> Result<([u8; CIPHERTEXT_BYTES], Zeroizing<[u8; 32]>), CryptoError> {
+    encapsulate(public_key, randomness).ok_or(CryptoError::InvalidEncoding)
 }
 
 fn combine(
