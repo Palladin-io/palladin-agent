@@ -48,6 +48,7 @@ keyring = "4.1.4"
 keyring-core = "1.0.0"
 libc = "0.2.180"
 linux-keyutils-keyring-store = "1.0.0"
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "getrandom", "zeroize"] }
 ml-kem = { version = "0.3.4", default-features = false, features = ["zeroize"] }
 nix = { version = "0.31.3", default-features = false, features = ["fs", "process", "socket", "time", "user"] }
 percent-encoding = "2.3.2"

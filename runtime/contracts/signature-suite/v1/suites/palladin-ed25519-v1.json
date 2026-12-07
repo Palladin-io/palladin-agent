@@ -1,0 +1,26 @@
+{
+  "id": "palladin-ed25519-v1",
+  "summary": "Classic Ed25519 signature over the transcript. This is the algorithm of every Palladin signature written today.",
+  "quantumResistant": false,
+  "signature": {
+    "algorithm": "Ed25519",
+    "specification": "RFC 8032 (pure Ed25519, no context, no pre-hash)",
+    "input": "transcript",
+    "signatureBytes": 64,
+    "deterministic": true
+  },
+  "signingKey": {
+    "publicKeyBytes": 32,
+    "publicKeyEncoding": "RFC 8032 Ed25519 public key",
+    "privateKeyBytes": 32,
+    "privateKeyEncoding": "RFC 8032 32-byte Ed25519 seed"
+  },
+  "fingerprint": {
+    "algorithm": "SHA-256",
+    "input": "ASCII(PLDNV2FP) || u16be(protocolVersion) || u16be(keyKind) || rawPublicKey[32]",
+    "bytes": 32,
+    "suiteBound": false,
+    "note": "Frozen vault-v2 signing key fingerprint, so already pinned Ed25519 keys keep their fingerprint."
+  },
+  "verify": "Require a 32-byte public key and a 64-byte signature, require the transcript to begin with ASCII(context), then Ed25519.Verify(publicKey, transcript, signature) with RFC 8032 strict decoding."
+}

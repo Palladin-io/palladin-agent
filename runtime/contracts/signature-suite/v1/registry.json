@@ -1,0 +1,84 @@
+{
+  "contract": "palladin-signature-suite",
+  "contractVersion": 1,
+  "protocolVersion": 2,
+  "summary": "Algorithm-neutral registry of Palladin signature suites. A signature is verified with the suite of the signer's pinned signing key publication; the suite id claimed by the signed object must match it. Algorithm details live only in the suite specifications listed below.",
+  "suiteLifecycle": [
+    { "status": "active", "sign": true, "verify": true },
+    { "status": "read-only", "sign": false, "verify": true },
+    { "status": "retired", "sign": false, "verify": false }
+  ],
+  "suites": [
+    {
+      "id": "palladin-ed25519-v1",
+      "status": "active",
+      "specification": "suites/palladin-ed25519-v1.json"
+    },
+    {
+      "id": "palladin-ed25519-mldsa65-v1",
+      "status": "active",
+      "specification": "suites/palladin-ed25519-mldsa65-v1.json"
+    }
+  ],
+  "signingKeyKinds": [
+    { "id": 2, "name": "agent-signing" },
+    { "id": 3, "name": "vault-signing" },
+    { "id": 7, "name": "organization-approver-signing" }
+  ],
+  "context": {
+    "encoding": "printable ASCII (0x21-0x7e), 1 to 255 bytes",
+    "value": "the signature domain of the owning structure, for example PLDNV2SIG:VAULT-MANIFEST:",
+    "rule": "The signed transcript must begin with ASCII(context). Every suite therefore binds the domain; a suite with a native context parameter also passes the context to it."
+  },
+  "verification": [
+    "1. The envelope signatureSuiteId, the publication signatureSuiteId and the pinned signatureSuiteId must be registered ids, compared byte for byte, whose lifecycle allows verification; otherwise unsupported-suite.",
+    "2. The publication must contain exactly the publication fields, a signing key kind and a strict unpadded base64url public key of exactly the suite publicKeyBytes; otherwise malformed-publication.",
+    "3. The pinned anchor is the independent authority. Its signatureSuiteId, keyKind and keyVersion must equal the publication's and its fingerprint must equal the suite fingerprint of the publication; otherwise signer-mismatch.",
+    "4. The envelope signatureSuiteId must equal the publication's; otherwise suite-mismatch. The verifier never selects an algorithm from the envelope.",
+    "5. The context must follow the context encoding and the transcript must begin with ASCII(context); otherwise invalid-context.",
+    "6. The signature must be strict unpadded base64url of exactly the suite signatureBytes; otherwise malformed-signature.",
+    "7. The suite verification function must accept the signature; a hybrid suite accepts only when every component accepts; otherwise verification-failed."
+  ],
+  "publication": {
+    "fields": [
+      { "name": "signatureSuiteId", "type": "registered suite id" },
+      { "name": "keyKind", "type": "u16", "rule": "listed in signingKeyKinds" },
+      { "name": "keyVersion", "type": "u32", "rule": "positive" },
+      { "name": "publicKey", "type": "base64url-bytes", "rule": "exact suite publicKeyBytes" }
+    ],
+    "unknownFields": "reject"
+  },
+  "pinnedAnchor": {
+    "fields": [
+      { "name": "signatureSuiteId", "type": "registered suite id" },
+      { "name": "keyKind", "type": "u16" },
+      { "name": "keyVersion", "type": "u32" },
+      { "name": "fingerprint", "type": "base64url-bytes", "bytes": 32 }
+    ],
+    "source": "authenticated state the verifier already trusts: a pinned Vault or approver trust record, a local Agent profile anchor or a continuity-signed predecessor; never the object being verified"
+  },
+  "envelope": {
+    "fields": [
+      { "name": "signatureSuiteId", "type": "registered suite id", "rule": "inside the signed transcript of every new structure" },
+      { "name": "signature", "type": "base64url-bytes", "rule": "exact suite signatureBytes" }
+    ]
+  },
+  "rules": [
+    "The verification suite is the suite of the pinned signing key publication, never the signatureSuiteId claimed by the envelope; a mismatch fails as suite-mismatch.",
+    "Every new signed structure contains signatureSuiteId inside its signed transcript.",
+    "There is no algorithm negotiation and no runtime registration. Each release ships a fixed set of suites.",
+    "Changing the suite of a signer is a new key generation (keyVersion + 1) with its own publication and continuity proof. A hybrid key never reuses an existing Ed25519 key as its Ed25519 component.",
+    "Registering a suite migrates no structure. Each structure adopts a suite through its own schema version.",
+    "Every suite other than palladin-ed25519-v1 binds its suite id into the signing key fingerprint. Only the frozen palladin-ed25519-v1 fingerprint omits it, so already pinned Ed25519 fingerprints stay valid."
+  ],
+  "errors": [
+    "unsupported-suite",
+    "suite-not-writable",
+    "malformed-publication",
+    "signer-mismatch",
+    "suite-mismatch",
+    "invalid-context",
+    "malformed-signature",
+    "verification-failed"
+  ]
+}

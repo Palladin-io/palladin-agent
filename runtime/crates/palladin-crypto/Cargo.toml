@@ -16,6 +16,7 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hkdf.workspace = true
+ml-dsa.workspace = true
 ml-kem.workspace = true
 rand_core.workspace = true
 salsa20.workspace = true

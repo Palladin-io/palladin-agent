@@ -16,6 +16,7 @@ paths = [
   '''^runtime/contracts/v1/encrypted-envelope\.json$''',
   '''^runtime/contracts/v2/envelope-xchacha-hkdf\.json$''',
   '''^runtime/contracts/script-execution/v1/wire-fixture\.json$''',
+  '''^runtime/contracts/signature-suite/v1/vectors\.json$''',
   '''^runtime/contracts/vault-v2/fixtures/v2/negative/corruption\.json$''',
   '''^runtime/contracts/vault-v2/fixtures/v2/vectors/envelopes\.json$''',
   '''^runtime/contracts/vault-v2/fixtures/v2/vectors/key-derivation\.json$''',

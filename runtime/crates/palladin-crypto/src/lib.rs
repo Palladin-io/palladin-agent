@@ -10,6 +10,7 @@ mod pairing;
 mod reason;
 mod runtime_totp;
 mod script_execution;
+mod signature_suite;
 mod signing;
 mod submission;
 mod suite;
@@ -63,6 +64,11 @@ pub use script_execution::{
     ScriptExecutionReference, ScriptExecutionScope, ScriptExecutionTransportScope,
     encode_script_execution_parameters, open_script_execution_package,
     validate_script_execution_parameters,
+};
+pub use signature_suite::{
+    PinnedSigningKey, SIGNATURE_SUITE_ED25519_MLDSA65_V1, SIGNATURE_SUITE_ED25519_V1,
+    SIGNING_KEY_KINDS, SignatureSuite, SignatureSuiteError, SigningKeyPublication, sign_with_suite,
+    signing_public_key, verify_with_suite,
 };
 pub use signing::{
     SignatureHeaders, body_sha256_base64, canonical_request, generate_nonce_base64, sign_request,
