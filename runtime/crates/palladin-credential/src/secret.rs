@@ -263,15 +263,9 @@ pub fn resolve_member_secret_field(
         ("creditCard", "creditCard.expiryYear") => content.get("expiryYear"),
         ("creditCard", "creditCard.billingAddress") => content.get("billingAddress"),
         (_, "notes") => content.get("notes"),
-        (_, custom) if custom.starts_with("custom:") => content
-            .get("customFields")
-            .and_then(Value::as_array)
-            .and_then(|fields| {
-                fields
-                    .iter()
-                    .find(|field| field.get("id").and_then(Value::as_str) == Some(custom))
-            })
-            .and_then(|field| field.get("value")),
+        (_, custom) if custom.starts_with("custom:") => {
+            find_custom_field(content, custom).and_then(|field| field.get("value"))
+        }
         _ => None,
     }
     .filter(|value| !value.is_null())
@@ -279,17 +273,7 @@ pub fn resolve_member_secret_field(
 
     let is_totp = field_id == "credential.totp"
         || field_id.starts_with("custom:")
-            && content
-                .get("customFields")
-                .and_then(Value::as_array)
-                .and_then(|fields| {
-                    fields
-                        .iter()
-                        .find(|field| field.get("id").and_then(Value::as_str) == Some(field_id))
-                })
-                .and_then(|field| field.get("type"))
-                .and_then(Value::as_str)
-                == Some("totp");
+            && find_custom_field(content, field_id).and_then(custom_field_type) == Some("totp");
     let value = if is_totp {
         let params = parse_totp_json(value).ok_or(SecretParseError::InvalidTotp)?;
         crate::totp::generate_totp(&params)
@@ -495,6 +479,37 @@ fn expected_grant_field(entry_type: &str, id: &str, kind: &str) -> Option<&'stat
         _ => return None,
     };
     (expected.0 == kind).then_some(expected.1)
+}
+
+// Mobile releases before CVT-684 stored custom fields as `{id: <uuid>, kind, ...}`;
+// immutable Entry history keeps them, so reads accept that shape beside the canonical
+// `{id: "custom:<uuid>", type, ...}` without ever producing it.
+fn find_custom_field<'a>(
+    content: &'a serde_json::Map<String, Value>,
+    field_id: &str,
+) -> Option<&'a Value> {
+    let bare_id = field_id.strip_prefix("custom:")?;
+    content
+        .get("customFields")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|field| {
+            let id = field.get("id").and_then(Value::as_str);
+            id == Some(field_id) || is_legacy_mobile_custom_field(field) && id == Some(bare_id)
+        })
+}
+
+fn is_legacy_mobile_custom_field(field: &Value) -> bool {
+    field.get("type").is_none() && field.get("kind").is_some()
+}
+
+fn custom_field_type(field: &Value) -> Option<&str> {
+    let key = if is_legacy_mobile_custom_field(field) {
+        "kind"
+    } else {
+        "type"
+    };
+    field.get(key).and_then(Value::as_str)
 }
 
 fn parse_member_secret(plaintext: &[u8]) -> Result<SensitiveJson, SecretParseError> {
@@ -1123,6 +1138,32 @@ mod tests {
                 invalid["id"]
             );
         }
+    }
+
+    #[test]
+    fn legacy_mobile_custom_fields_resolve_like_canonical_fields() {
+        let member = br#"{"schema":"palladin.member-secret.v1","entryType":"credential","content":{"username":"u","password":"p","customFields":[{"id":"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","label":"Tenant","kind":"text","value":"Acme","includeInMemberIndex":true},{"id":"bbbbbbbb-cccc-4ddd-8eee-ffffffffffff","label":"OTP","kind":"totp","value":{"secret":"JBSWY3DPEHPK3PXP","digits":6,"period":30},"includeInMemberIndex":false}]},"agentFieldAccess":{"custom:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee":"onGrantValue","custom:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff":"onGrantDerived"}}"#;
+        let tenant = resolve_script_reference_member_field(
+            member,
+            "custom:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        )
+        .expect("legacy text field");
+        let tenant_matches = tenant.value.expose_secret() == "Acme";
+        assert!(tenant_matches, "legacy custom field value diverged");
+        assert!(!tenant.is_totp);
+
+        let code = resolve_script_reference_member_field(
+            member,
+            "custom:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+        )
+        .expect("legacy TOTP field");
+        assert!(code.is_totp);
+        assert!(
+            code.value
+                .expose_secret()
+                .bytes()
+                .all(|byte| byte.is_ascii_digit())
+        );
     }
 
     #[test]
