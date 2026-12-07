@@ -2466,7 +2466,7 @@ fn custom_field(
 fn derived_totp_field(field: &GrantField, code: &str) -> Value {
     serde_json::json!({
         "id": field.id,
-        "label": field.label.as_ref().unwrap_or(&field.id),
+        "label": field.id,
         "type": "text",
         "value": code,
         "agentVisible": true,

@@ -652,10 +652,14 @@ fn grant_payload_field_ids(encoded: &[u8]) -> Result<BTreeSet<String>, CryptoErr
         .get("fields")
         .and_then(Value::as_array)
         .ok_or(CryptoError::InvalidEncoding)?;
+    let schema = object
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or(CryptoError::InvalidProfile)?;
     if object.len() != 3
         || !matches!(
-            object.get("schema").and_then(Value::as_str),
-            Some("palladin.grant-payload.v1" | "palladin.grant-payload.v2")
+            schema,
+            "palladin.grant-payload.v1" | "palladin.grant-payload.v2" | "palladin.grant-payload.v3"
         )
         || !matches!(
             object.get("entryType").and_then(Value::as_str),
@@ -673,7 +677,13 @@ fn grant_payload_field_ids(encoded: &[u8]) -> Result<BTreeSet<String>, CryptoErr
             .get("id")
             .and_then(Value::as_str)
             .ok_or(CryptoError::InvalidEncoding)?;
-        if field.len() != 4
+        let label = match field.get("label") {
+            None => None,
+            Some(Value::String(label)) => Some(label.as_str()),
+            Some(_) => return Err(CryptoError::InvalidProfile),
+        };
+        if field.len() != 4 + usize::from(label.is_some())
+            || !crate::is_valid_grant_field_label(schema, id, label)
             || !field.contains_key("kind")
             || !field.contains_key("mode")
             || !field.contains_key("value")
@@ -1164,6 +1174,34 @@ mod tests {
             }
         ]))
         .expect("parameter definitions")
+    }
+
+    #[test]
+    fn reference_payloads_accept_v3_labels_and_reject_misplaced_ones() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/grant-payload/v3/vectors.json"
+        ))
+        .expect("v3 fixture");
+        let canonical = fixture["vectors"][0]["plaintextCanonical"]
+            .as_str()
+            .expect("canonical");
+        assert!(super::grant_payload_field_ids(canonical.as_bytes()).is_ok());
+        for id in [
+            "custom-label-missing",
+            "custom-label-empty",
+            "custom-label-not-string",
+            "built-in-label",
+            "v2-schema-with-label",
+        ] {
+            let invalid = fixture["invalidPayloads"]
+                .as_array()
+                .expect("invalid")
+                .iter()
+                .find(|invalid| invalid["id"] == id)
+                .expect("named vector");
+            let bytes = super::canonical_json(&invalid["plaintext"]).expect("canonical");
+            assert!(super::grant_payload_field_ids(&bytes).is_err(), "{id}");
+        }
     }
 
     #[test]
