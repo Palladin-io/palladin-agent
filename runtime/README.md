@@ -140,7 +140,7 @@ call its full 32-minute worker window. This does not extend ordinary operation l
 consent, lock/logout revocation, cancellation, output limits or disconnection checks.
 
 - The API key belongs to an organization. Multiple Agent profiles may reference the same organization credential.
-- Every Agent has a separate stable identity ID and separate X25519 and Ed25519 keys.
+- Every Agent has a separate stable identity ID and separate encryption and Ed25519 keys. Browser pairing (`pair-agent`, agent-pairing v2) creates an X-Wing encryption key and uses its fingerprint as `X-Agent-Key`; API-key enrollment starts with X25519 and migrates to X-Wing once active.
 - Profile names are aliases. Renaming an alias never renames or copies a secret slot.
 - Public files contain only the host, opaque credential references, Agent ID, public keys, signatures, and integrity commitments.
 - A cross-process transaction lock serializes recovery, keychain mutation, and public commits for all profiles.
