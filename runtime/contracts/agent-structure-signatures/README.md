@@ -2,7 +2,7 @@
 
 Byte-identical vendored copy of `contracts/agent-structure-signatures/v1` from the public
 [palladin-protocol](https://github.com/Palladin-io/palladin-protocol) repository
-(pull request #18, commit `6747528a4125205d1be7c1748a06e98f354b8ec3`). Replace the files from the merged upstream commit before
+(pull request #18; `v1/fixture.json` from commit `6747528a4125205d1be7c1748a06e98f354b8ec3`, `v1/contract.json` from commit `cc1cd27c076de1214f9a63b9cb13240c36df694a`). Replace the files from the merged upstream commit before
 this runtime is released.
 
 | File | SHA-256 |
