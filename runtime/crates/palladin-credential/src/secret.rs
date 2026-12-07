@@ -370,11 +370,19 @@ fn resolve_grant_payload_field_at(
         .get("fields")
         .and_then(Value::as_array)
         .ok_or(SecretParseError::InvalidGrantPayload)?;
-    let runtime_totp =
-        object.get("schema").and_then(Value::as_str) == Some("palladin.grant-payload.v2");
+    let schema = object
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or(SecretParseError::InvalidGrantPayload)?;
+    let runtime_totp = matches!(
+        schema,
+        "palladin.grant-payload.v2" | "palladin.grant-payload.v3"
+    );
     if object.len() != 3
-        || (!runtime_totp
-            && object.get("schema").and_then(Value::as_str) != Some("palladin.grant-payload.v1"))
+        || !matches!(
+            schema,
+            "palladin.grant-payload.v1" | "palladin.grant-payload.v2" | "palladin.grant-payload.v3"
+        )
         || !matches!(entry_type, "key" | "credential" | "script")
         || fields.is_empty()
     {
@@ -399,8 +407,14 @@ fn resolve_grant_payload_field_at(
             .get("mode")
             .and_then(Value::as_str)
             .ok_or(SecretParseError::InvalidGrantPayload)?;
-        if field.len() != 4
+        let label = match field.get("label") {
+            None => None,
+            Some(Value::String(label)) => Some(label.as_str()),
+            Some(_) => return Err(SecretParseError::InvalidGrantPayload),
+        };
+        if field.len() != 4 + usize::from(label.is_some())
             || !field.contains_key("value")
+            || !palladin_crypto::is_valid_grant_field_label(schema, id, label)
             || previous_id.is_some_and(|previous| previous >= id)
             || expected_grant_field(entry_type, id, kind) != Some(mode)
         {
@@ -1078,6 +1092,37 @@ mod tests {
                 .expect("FULL Script reference may resolve runtime-only fields");
         let card_number_matches = card_number.value.expose_secret() == "4111111111111111";
         assert!(card_number_matches, "runtime-only reference diverged");
+    }
+
+    #[test]
+    fn v3_script_references_accept_custom_labels_and_reject_misplaced_ones() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/grant-payload/v3/vectors.json"
+        ))
+        .expect("v3 fixture");
+        let vector = &fixture["vectors"][0];
+        let bytes = vector["plaintextCanonical"]
+            .as_str()
+            .expect("canonical")
+            .as_bytes();
+        let custom = vector["plaintext"]["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .find(|field| field["label"] == "auth_token")
+            .expect("labelled field");
+        let resolved = resolve_grant_payload_field(bytes, custom["id"].as_str().expect("id"))
+            .expect("v3 custom field");
+        assert!(resolved.value.expose_secret() == "synthetic-auth-token");
+        for invalid in fixture["invalidPayloads"].as_array().expect("invalid") {
+            let bytes = serde_jcs::to_vec(&invalid["plaintext"]).expect("jcs");
+            assert!(
+                resolve_grant_payload_field(&bytes, "custom:11111111-2222-4333-8444-555555555555")
+                    .is_err(),
+                "{}",
+                invalid["id"]
+            );
+        }
     }
 
     #[test]
