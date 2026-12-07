@@ -7649,6 +7649,76 @@ mod tests {
     }
 
     #[test]
+    fn granular_v3_grant_maps_custom_fields_by_member_label() {
+        let encryption = X25519Identity::from_private_bytes(vec![62; 32]).expect("identity");
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/grant-payload/v3/vectors.json"
+        ))
+        .expect("v3 fixture");
+        let vector = &fixture["vectors"][0];
+        let field_ids = vector["plaintext"]["fields"]
+            .as_array()
+            .expect("fields")
+            .iter()
+            .map(|field| field["id"].as_str().expect("id"))
+            .collect::<Vec<_>>();
+        let body = grant_response(
+            &encryption,
+            TEST_ENTRY_ID,
+            vector["plaintextCanonical"].as_str().expect("canonical"),
+            &field_ids,
+            1,
+        );
+        let CredentialAccess::Granted {
+            grant_id,
+            approved_methods,
+            material: CredentialCiphertext::Granular(envelope),
+            ..
+        } = serde_json::from_str(&body).expect("granted response")
+        else {
+            panic!("expected granted response")
+        };
+        let credential = decrypt_credential(
+            &envelope,
+            &encryption,
+            &CredentialEnvelopeContext {
+                organization_id: TEST_ORGANIZATION_ID,
+                vault_id: TEST_VAULT_ID,
+                grant_id: &grant_id,
+                agent_id: TEST_AGENT_ID,
+                entry_id: TEST_ENTRY_ID,
+                approved_methods,
+                requested_vault_id: TEST_VAULT_ID,
+                requested_entry_id: TEST_ENTRY_ID,
+                requested_method: 1,
+            },
+        )
+        .expect("decrypt v3 grant");
+        let parsed = parse_secret(credential.expose_for_authorized_operation()).expect("parse");
+        for (label, expected) in [
+            ("auth_token", "synthetic-auth-token"),
+            ("ct0", "synthetic-csrf-token"),
+        ] {
+            let value = resolve_field(
+                &parsed,
+                &FieldSelector {
+                    field: Some(label.to_owned()),
+                    field_id: None,
+                },
+            )
+            .expect("label selects granted custom field");
+            assert!(value.expose_for_authorized_operation() == expected);
+        }
+        let mut environment = SecretEnvironment::for_credential(&parsed);
+        prepare_explicit_environment(
+            &parsed,
+            &["AUTH_TOKEN=auth_token".to_owned(), "CT0=ct0".to_owned()],
+            &mut environment,
+        )
+        .expect("exec --env maps labels");
+    }
+
+    #[test]
     fn exclusive_lifecycle_lock_cannot_extend_inject_past_authenticated_grant_expiry() {
         let root = tempfile::tempdir().expect("root");
         let state = root.path().join("state");

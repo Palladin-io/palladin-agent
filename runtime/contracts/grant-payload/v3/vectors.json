@@ -1,0 +1,781 @@
+{
+  "contract": "palladin.grant-payload.v3",
+  "vectors": [
+    {
+      "id": "credential-custom-labels",
+      "requestedMethods": 5,
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "auth_token",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      },
+      "plaintextCanonical": "{\"entryType\":\"credential\",\"fields\":[{\"id\":\"credential.totp\",\"kind\":\"totp\",\"mode\":\"derived\",\"value\":{\"algorithm\":\"SHA1\",\"digits\":8,\"period\":30,\"secret\":\"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\",\"source\":\"totp\"}},{\"id\":\"credential.url\",\"kind\":\"url\",\"mode\":\"value\",\"value\":\"https://example.test/login\"},{\"id\":\"credential.username\",\"kind\":\"text\",\"mode\":\"value\",\"value\":\"synthetic-user\"},{\"id\":\"custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60\",\"kind\":\"concealed\",\"label\":\"auth_token\",\"mode\":\"value\",\"value\":\"synthetic-auth-token\"},{\"id\":\"custom:11111111-2222-4333-8444-555555555555\",\"kind\":\"totp\",\"label\":\"Backup TOTP\",\"mode\":\"derived\",\"value\":{\"algorithm\":\"SHA1\",\"digits\":8,\"period\":30,\"secret\":\"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\",\"source\":\"totp\"}},{\"id\":\"custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f\",\"kind\":\"concealed\",\"label\":\"ct0\",\"mode\":\"value\",\"value\":\"synthetic-csrf-token\"}],\"schema\":\"palladin.grant-payload.v3\"}",
+      "plaintextHex": "7b22656e74727954797065223a2263726564656e7469616c222c226669656c6473223a5b7b226964223a2263726564656e7469616c2e746f7470222c226b696e64223a22746f7470222c226d6f6465223a2264657269766564222c2276616c7565223a7b22616c676f726974686d223a2253484131222c22646967697473223a382c22706572696f64223a33302c22736563726574223a2247455a44474e425647593354514f4a5147455a44474e425647593354514f4a51222c22736f75726365223a22746f7470227d7d2c7b226964223a2263726564656e7469616c2e75726c222c226b696e64223a2275726c222c226d6f6465223a2276616c7565222c2276616c7565223a2268747470733a2f2f6578616d706c652e746573742f6c6f67696e227d2c7b226964223a2263726564656e7469616c2e757365726e616d65222c226b696e64223a2274657874222c226d6f6465223a2276616c7565222c2276616c7565223a2273796e7468657469632d75736572227d2c7b226964223a22637573746f6d3a30623563376138652d336631642d346332612d396536622d316432633362346135663630222c226b696e64223a22636f6e6365616c6564222c226c6162656c223a22617574685f746f6b656e222c226d6f6465223a2276616c7565222c2276616c7565223a2273796e7468657469632d617574682d746f6b656e227d2c7b226964223a22637573746f6d3a31313131313131312d323232322d343333332d383434342d353535353535353535353535222c226b696e64223a22746f7470222c226c6162656c223a224261636b757020544f5450222c226d6f6465223a2264657269766564222c2276616c7565223a7b22616c676f726974686d223a2253484131222c22646967697473223a382c22706572696f64223a33302c22736563726574223a2247455a44474e425647593354514f4a5147455a44474e425647593354514f4a51222c22736f75726365223a22746f7470227d7d2c7b226964223a22637573746f6d3a37643965316632302d366134622d346333642d386535662d306131623263336434653566222c226b696e64223a22636f6e6365616c6564222c226c6162656c223a22637430222c226d6f6465223a2276616c7565222c2276616c7565223a2273796e7468657469632d637372662d746f6b656e227d5d2c22736368656d61223a2270616c6c6164696e2e6772616e742d7061796c6f61642e7633227d",
+      "plaintextSha256": "9df74f65a7f228090deeaa2d98c864c202d009e9d37209158fafd337d2e1d054"
+    },
+    {
+      "id": "key-unicode-label",
+      "requestedMethods": 1,
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "key",
+        "fields": [
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "text",
+            "mode": "value",
+            "label": "Kod odzyskiwania ż",
+            "value": "synthetic-recovery"
+          },
+          {
+            "id": "key.value",
+            "kind": "concealed",
+            "mode": "value",
+            "value": "synthetic-key"
+          }
+        ]
+      },
+      "plaintextCanonical": "{\"entryType\":\"key\",\"fields\":[{\"id\":\"custom:11111111-2222-4333-8444-555555555555\",\"kind\":\"text\",\"label\":\"Kod odzyskiwania ż\",\"mode\":\"value\",\"value\":\"synthetic-recovery\"},{\"id\":\"key.value\",\"kind\":\"concealed\",\"mode\":\"value\",\"value\":\"synthetic-key\"}],\"schema\":\"palladin.grant-payload.v3\"}",
+      "plaintextHex": "7b22656e74727954797065223a226b6579222c226669656c6473223a5b7b226964223a22637573746f6d3a31313131313131312d323232322d343333332d383434342d353535353535353535353535222c226b696e64223a2274657874222c226c6162656c223a224b6f64206f647a79736b6977616e696120c5bc222c226d6f6465223a2276616c7565222c2276616c7565223a2273796e7468657469632d7265636f76657279227d2c7b226964223a226b65792e76616c7565222c226b696e64223a22636f6e6365616c6564222c226d6f6465223a2276616c7565222c2276616c7565223a2273796e7468657469632d6b6579227d5d2c22736368656d61223a2270616c6c6164696e2e6772616e742d7061796c6f61642e7633227d",
+      "plaintextSha256": "7bb1c1902152524ebb6fa0c2ba238fab0d8a1e9a0ccab940855f476d40cc3b36"
+    },
+    {
+      "id": "duplicate-labels-are-not-identifiers",
+      "requestedMethods": 1,
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "token",
+            "value": "synthetic-first"
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "text",
+            "mode": "value",
+            "label": "token",
+            "value": "synthetic-second"
+          }
+        ]
+      },
+      "plaintextCanonical": "{\"entryType\":\"credential\",\"fields\":[{\"id\":\"custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60\",\"kind\":\"concealed\",\"label\":\"token\",\"mode\":\"value\",\"value\":\"synthetic-first\"},{\"id\":\"custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f\",\"kind\":\"text\",\"label\":\"token\",\"mode\":\"value\",\"value\":\"synthetic-second\"}],\"schema\":\"palladin.grant-payload.v3\"}",
+      "plaintextHex": "7b22656e74727954797065223a2263726564656e7469616c222c226669656c6473223a5b7b226964223a22637573746f6d3a30623563376138652d336631642d346332612d396536622d316432633362346135663630222c226b696e64223a22636f6e6365616c6564222c226c6162656c223a22746f6b656e222c226d6f6465223a2276616c7565222c2276616c7565223a2273796e7468657469632d6669727374227d2c7b226964223a22637573746f6d3a37643965316632302d366134622d346333642d386535662d306131623263336434653566222c226b696e64223a2274657874222c226c6162656c223a22746f6b656e222c226d6f6465223a2276616c7565222c2276616c7565223a2273796e7468657469632d7365636f6e64227d5d2c22736368656d61223a2270616c6c6164696e2e6772616e742d7061796c6f61642e7633227d",
+      "plaintextSha256": "c7b5dd9f07fa31d13875d97fd84069803a495c91dc50797949cdf5ccce6ef3a0"
+    }
+  ],
+  "invalidPayloads": [
+    {
+      "id": "custom-label-missing",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "custom-totp-label-missing",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "auth_token",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "custom-label-empty",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "custom-label-too-long",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "custom-label-not-nfc",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "é",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "custom-label-not-string",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": null,
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "built-in-label",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login",
+            "label": "Login URL"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "auth_token",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "frozen-v1-totp-code",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "auth_token",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "code": "123456",
+              "expiresIn": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "v1-schema-with-label",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v1",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "auth_token",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "v2-schema-with-label",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v2",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "auth_token",
+            "value": "synthetic-auth-token"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    },
+    {
+      "id": "unknown-field-property",
+      "plaintext": {
+        "schema": "palladin.grant-payload.v3",
+        "entryType": "credential",
+        "fields": [
+          {
+            "id": "credential.totp",
+            "kind": "totp",
+            "mode": "derived",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "credential.url",
+            "kind": "url",
+            "mode": "value",
+            "value": "https://example.test/login"
+          },
+          {
+            "id": "credential.username",
+            "kind": "text",
+            "mode": "value",
+            "value": "synthetic-user"
+          },
+          {
+            "id": "custom:0b5c7a8e-3f1d-4c2a-9e6b-1d2c3b4a5f60",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "auth_token",
+            "value": "synthetic-auth-token",
+            "labelHint": "x"
+          },
+          {
+            "id": "custom:11111111-2222-4333-8444-555555555555",
+            "kind": "totp",
+            "mode": "derived",
+            "label": "Backup TOTP",
+            "value": {
+              "source": "totp",
+              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ",
+              "algorithm": "SHA1",
+              "digits": 8,
+              "period": 30
+            }
+          },
+          {
+            "id": "custom:7d9e1f20-6a4b-4c3d-8e5f-0a1b2c3d4e5f",
+            "kind": "concealed",
+            "mode": "value",
+            "label": "ct0",
+            "value": "synthetic-csrf-token"
+          }
+        ]
+      }
+    }
+  ]
+}
