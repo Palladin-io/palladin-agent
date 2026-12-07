@@ -1,207 +1,152 @@
-//! Interop fixture for X-Agent-Signature v2 and the Agent signing key continuity statement. The
-//! backend verifies the same file (net-backend `tests/Fixtures/AgentRequestSignature`).
-
-use std::path::PathBuf;
+//! palladin-protocol `contracts/agent-request-signature/v2`: the runtime reproduces the hybrid
+//! signing key, both continuity statements and signatures, and every request transcript, and the
+//! hybrid request signatures verify.
 
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use palladin_crypto::{
     Ed25519Identity, HybridSigningIdentity, PinnedSigningKey, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
-    SigningKeyPublication, canonical_request_v2, sign_request_v2, signing_key_continuity_statement,
-    verify_with_suite,
+    SigningKeyPublication, canonical_request, canonical_request_v2,
+    signing_key_continuity_statement, verify_with_suite,
 };
-use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Fixture {
-    note: String,
-    agent_id: String,
-    ed25519_public_key: String,
-    hybrid_signing_key: SigningKeyPublication,
-    continuity_statement_hex: String,
-    continuity_signature: String,
-    request: Request,
+const FIXTURE: &str = include_str!("../../../contracts/agent-request-signature/v2/fixture.json");
+const CONTRACT: &str = include_str!("../../../contracts/agent-request-signature/v2/contract.json");
+const CONTEXT: &str = "PLDNV2SIG:AGENT-REQUEST:";
+
+fn fixture() -> Value {
+    serde_json::from_str(FIXTURE).expect("fixture")
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Request {
-    method: String,
-    path_with_query: String,
-    timestamp: u64,
-    nonce: String,
-    body: String,
-    signature_suite_id: String,
-    transcript: String,
-    signature: String,
+fn text<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().expect(key)
 }
 
-fn fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../contracts/agent-request-signature/v2/fixture.json")
-}
-
-fn identities() -> (Ed25519Identity, HybridSigningIdentity) {
+fn identities(fixture: &Value) -> (Ed25519Identity, HybridSigningIdentity) {
     (
-        Ed25519Identity::from_seed(vec![0x21; 32]).expect("Ed25519"),
-        HybridSigningIdentity::from_secure_storage(vec![0x42; 64]).expect("hybrid"),
+        Ed25519Identity::from_seed(hex::decode(text(fixture, "ed25519SeedHex")).expect("seed"))
+            .expect("Ed25519"),
+        HybridSigningIdentity::from_secure_storage(
+            hex::decode(text(fixture, "hybridPrivateKeyHex")).expect("hybrid"),
+        )
+        .expect("hybrid"),
     )
 }
 
 #[test]
-fn fixture_reproduces_transcripts_and_verifies() {
-    let fixture: Fixture =
-        serde_json::from_slice(&std::fs::read(fixture_path()).expect("fixture")).expect("json");
-    let (ed25519, hybrid) = identities();
-    let agent_id = Uuid::parse_str(&fixture.agent_id).expect("agent id");
+fn vendored_files_match_pinned_digests() {
     assert_eq!(
-        fixture.ed25519_public_key,
+        hex::encode(Sha256::digest(FIXTURE.as_bytes())),
+        "a78682cc646cff71c63c043e38c1fb671f9ece65fdeddb82dc860e4c263e3dd4"
+    );
+    assert_eq!(
+        hex::encode(Sha256::digest(CONTRACT.as_bytes())),
+        "ac34e75be52c115886608f13c37752cb6f27cf25a28b392e7b0740f879c4569a"
+    );
+}
+
+#[test]
+fn runtime_reproduces_the_hybrid_key_and_both_continuity_proofs() {
+    let fixture = fixture();
+    let (ed25519, hybrid) = identities(&fixture);
+    assert_eq!(
+        text(&fixture, "ed25519PublicKey"),
         STANDARD.encode(ed25519.public_key())
     );
-    assert_eq!(fixture.hybrid_signing_key, hybrid.publication());
-
-    let statement = signing_key_continuity_statement(
-        agent_id.as_bytes(),
-        ed25519.public_key(),
-        &fixture.hybrid_signing_key,
-    )
-    .expect("statement");
-    assert_eq!(fixture.continuity_statement_hex, hex::encode(&statement));
-    assert_eq!(
-        fixture.continuity_signature,
-        URL_SAFE_NO_PAD.encode(
-            ed25519
-                .sign_signing_key_continuity(agent_id.as_bytes(), &hybrid)
-                .expect("continuity")
+    let publication: SigningKeyPublication =
+        serde_json::from_value(fixture["hybridSigningKey"].clone()).expect("publication");
+    assert_eq!(publication, hybrid.publication());
+    for case in ["rotation", "pairing"] {
+        let case = &fixture[case];
+        let subject = Uuid::parse_str(text(case, "subjectId")).expect("subject");
+        let statement = signing_key_continuity_statement(
+            subject.as_bytes(),
+            ed25519.public_key(),
+            &publication,
         )
-    );
+        .expect("statement");
+        assert_eq!(hex::encode(&statement), text(case, "statementHex"));
+        let signature = ed25519
+            .sign_signing_key_continuity(subject.as_bytes(), &hybrid)
+            .expect("continuity");
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(signature),
+            text(&case["successor"], "continuitySignature")
+        );
+        assert_eq!(
+            text(&case["successor"], "publicKey"),
+            publication.public_key
+        );
+    }
+}
 
-    let request = &fixture.request;
-    let transcript = canonical_request_v2(
-        &request.signature_suite_id,
-        &agent_id,
-        &request.method,
-        &request.path_with_query,
-        request.timestamp,
-        &request.nonce,
-        request.body.as_bytes(),
-    )
-    .expect("transcript");
-    assert_eq!(request.transcript, transcript);
-    let publication = &fixture.hybrid_signing_key;
+#[test]
+fn runtime_transcripts_match_and_hybrid_request_signatures_verify() {
+    let fixture = fixture();
+    let (ed25519, hybrid) = identities(&fixture);
+    let publication = hybrid.publication();
     let pinned = PinnedSigningKey {
         signature_suite_id: publication.signature_suite_id.clone(),
         key_kind: publication.key_kind,
         key_version: publication.key_version,
         fingerprint: URL_SAFE_NO_PAD.encode(publication.fingerprint().expect("fingerprint")),
     };
-    verify_with_suite(
-        &pinned,
-        publication,
-        &request.signature_suite_id,
-        &request.signature,
-        "PLDNV2SIG:AGENT-REQUEST:",
-        transcript.as_bytes(),
-    )
-    .expect("request signature");
-    assert!(
+    for request in fixture["requests"].as_array().expect("requests") {
+        let timestamp = request["timestamp"].as_u64().expect("timestamp");
+        let (method, path, nonce, body) = (
+            text(request, "method"),
+            text(request, "pathWithQuery"),
+            text(request, "nonce"),
+            text(request, "body").as_bytes(),
+        );
+        let headers = &request["headers"];
+        if headers.get("version").is_none() {
+            let transcript =
+                canonical_request(method, path, timestamp, nonce, body).expect("legacy");
+            assert_eq!(transcript, text(request, "transcript"));
+            VerifyingKey::from_bytes(ed25519.public_key())
+                .expect("key")
+                .verify(
+                    transcript.as_bytes(),
+                    &Signature::from_slice(
+                        &STANDARD.decode(text(headers, "signature")).expect("b64"),
+                    )
+                    .expect("signature"),
+                )
+                .expect("legacy signature");
+            continue;
+        }
+        let subject = Uuid::parse_str(text(request, "subjectId")).expect("subject");
+        let transcript = canonical_request_v2(
+            SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+            &subject,
+            method,
+            path,
+            timestamp,
+            nonce,
+            body,
+        )
+        .expect("transcript");
+        assert_eq!(
+            transcript,
+            text(request, "transcript"),
+            "{}",
+            text(request, "name")
+        );
         verify_with_suite(
             &pinned,
-            publication,
-            &request.signature_suite_id,
-            &request.signature,
-            "PLDNV2SIG:AGENT-REQUEST:",
-            transcript
-                .replace("/api/agent/signing-key", "/api/agent/signing-kez")
-                .as_bytes(),
+            &publication,
+            text(headers, "suite"),
+            text(headers, "signature"),
+            CONTEXT,
+            transcript.as_bytes(),
         )
-        .is_err()
-    );
-}
-
-/// Regenerates the fixture: `cargo test -p palladin-crypto --test agent_request_signature_vectors -- --ignored`.
-#[test]
-#[ignore = "writes the committed fixture"]
-fn write_fixture() {
-    let (ed25519, hybrid) = identities();
-    let agent_id = Uuid::parse_str("0193a1f2-7b5c-7d4e-9f00-5a1b2c3d4e5f").expect("agent id");
-    let publication = hybrid.publication();
-    let statement =
-        signing_key_continuity_statement(agent_id.as_bytes(), ed25519.public_key(), &publication)
-            .expect("statement");
-    let continuity_signature = URL_SAFE_NO_PAD.encode(
-        ed25519
-            .sign_signing_key_continuity(agent_id.as_bytes(), &hybrid)
-            .expect("continuity"),
-    );
-    let body = serde_json::json!({
-        "signingKey": {
-            "signatureSuiteId": publication.signature_suite_id,
-            "keyVersion": publication.key_version,
-            "publicKey": publication.public_key,
-            "continuitySignature": continuity_signature,
-        }
-    })
-    .to_string();
-    let (method, path, timestamp, nonce) = (
-        "POST",
-        "/api/agent/signing-key",
-        1_796_688_000_u64,
-        STANDARD.encode([0x5a; 16]),
-    );
-    let signed = sign_request_v2(
-        &agent_id,
-        &hybrid,
-        method,
-        path,
-        timestamp,
-        &nonce,
-        body.as_bytes(),
-    )
-    .expect("sign");
-    assert_eq!(
-        signed.signature_suite_id,
-        SIGNATURE_SUITE_ED25519_MLDSA65_V1
-    );
-    let fixture = Fixture {
-        note: "Synthetic test data. Keys derive from fixed seeds (Ed25519 0x21*32, hybrid 0x42*64) and must never be used outside tests.".to_owned(),
-        agent_id: agent_id.to_string(),
-        ed25519_public_key: STANDARD.encode(ed25519.public_key()),
-        hybrid_signing_key: publication,
-        continuity_statement_hex: hex::encode(&statement),
-        continuity_signature,
-        request: Request {
-            method: method.to_owned(),
-            path_with_query: path.to_owned(),
-            timestamp,
-            nonce: nonce.clone(),
-            body: body.clone(),
-            signature_suite_id: signed.signature_suite_id.to_owned(),
-            transcript: canonical_request_v2(
-                signed.signature_suite_id,
-                &agent_id,
-                method,
-                path,
-                timestamp,
-                &nonce,
-                body.as_bytes(),
-            )
-            .expect("transcript"),
-            signature: signed.signature_base64url,
-        },
-    };
-    let path = fixture_path();
-    std::fs::create_dir_all(path.parent().expect("parent")).expect("directory");
-    std::fs::write(
-        path,
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&fixture).expect("json")
-        ),
-    )
-    .expect("write");
+        .expect("hybrid request signature");
+    }
 }
