@@ -6617,11 +6617,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/serde_json@1.0.151",
+      "bom-ref": "pkg:cargo/serde_json@1.0.157",
       "type": "library",
       "name": "serde_json",
-      "version": "1.0.151",
-      "purl": "pkg:cargo/serde_json@1.0.151",
+      "version": "1.0.157",
+      "purl": "pkg:cargo/serde_json@1.0.157",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"

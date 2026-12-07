@@ -322,7 +322,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [serde_derive_internals 0.29.1](https://github.com/serde-rs/serde)
 - [serde_derive 1.0.229](https://github.com/serde-rs/serde)
 - [serde_jcs 0.2.0](https://github.com/l1h3r/serde_jcs)
-- [serde_json 1.0.151](https://github.com/serde-rs/json)
+- [serde_json 1.0.157](https://github.com/serde-rs/json)
 - [serde_repr 0.1.21](https://github.com/dtolnay/serde-repr)
 - [serde 1.0.229](https://github.com/serde-rs/serde)
 - [sha1 0.10.7](https://github.com/RustCrypto/hashes)

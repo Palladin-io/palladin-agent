@@ -1548,7 +1548,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         };
 
         let client = BrowserPairingClient::new(host, pending.pairing_id(), &encryption, &signing)?;
-        let key_hint = client.public_key_hint();
+        let key_hint = client.public_key_hint()?;
         let cancellation = lease.cancellation_token();
         let effective_metadata = pending.metadata();
         let mut initial_status = None;
@@ -7465,11 +7465,19 @@ mod tests {
             .find(|request| request.starts_with("POST "))
             .and_then(|request| request.split_once("\r\n\r\n"))
             .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
-            .and_then(|body| body["publicKey"].as_str().map(ToOwned::to_owned))
-            .expect("sent public key");
+            .and_then(|body| body["encryptionPublicKey"].as_str().map(ToOwned::to_owned))
+            .expect("sent X-Wing key");
+        let identifier = palladin_crypto::RecipientPublicKey::new(
+            "palladin-xwing-v1",
+            STANDARD.decode(sent_public_key).expect("X-Wing key"),
+        )
+        .expect("complete X-Wing key")
+        .fingerprint(RecipientKeyKind::AgentEncryption);
         assert_eq!(
             displayed_key_hint.lock().expect("key hint").as_deref(),
-            Some(palladin_core::terminal::shorten_identifier(&sent_public_key).as_str())
+            Some(
+                palladin_core::terminal::shorten_identifier(&STANDARD.encode(identifier)).as_str()
+            )
         );
         assert!(
             requests

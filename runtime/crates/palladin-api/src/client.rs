@@ -8,7 +8,7 @@ use palladin_core::{
 };
 use palladin_crypto::{
     Ed25519Identity, EncryptedReasonContext, EncryptedReasonEnvelope, EncryptionIdentity,
-    encrypt_reason, generate_nonce_base64, sign_request,
+    browser_pairing_agent_key_identifier, encrypt_reason, generate_nonce_base64, sign_request,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Method, StatusCode, header::HeaderValue};
@@ -28,9 +28,14 @@ pub use submissions::{
     SubmissionDecision, SubmissionRejection, SubmissionTargetResponse,
 };
 
-/// Mirrors the backend `AgentPublicKey.Hint` of the base64 pairing `publicKey`.
-fn pairing_public_key_hint(public_key: &[u8; 32]) -> String {
-    palladin_core::terminal::shorten_identifier(&STANDARD.encode(public_key))
+/// Mirrors the backend `AgentPublicKey.Hint` of the Agent key identifier: the agent-pairing v2
+/// fingerprint of the complete X-Wing key, so the hint commits to the whole key.
+fn pairing_public_key_hint(encryption_identity: &EncryptionIdentity) -> Result<String, ApiError> {
+    let identifier = browser_pairing_agent_key_identifier(encryption_identity)
+        .map_err(|_| ApiError::InvalidInput)?;
+    Ok(palladin_core::terminal::shorten_identifier(
+        &STANDARD.encode(identifier),
+    ))
 }
 
 pub struct BrowserPairingClient<'a> {
@@ -68,9 +73,8 @@ impl<'a> BrowserPairingClient<'a> {
 
     /// Non-secret hint the backend shows on the approval page for the `publicKey`
     /// this client sends, so the human can compare both before approving.
-    #[must_use]
-    pub fn public_key_hint(&self) -> String {
-        pairing_public_key_hint(self.encryption_identity.public_key())
+    pub fn public_key_hint(&self) -> Result<String, ApiError> {
+        pairing_public_key_hint(self.encryption_identity)
     }
 
     pub async fn start(
@@ -1052,10 +1056,33 @@ mod tests {
 
     #[test]
     fn pairing_public_key_hint_matches_the_backend_approval_page() {
-        let public_key: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/agent-pairing/v2/fixtures.json"
+        ))
+        .expect("fixtures");
+        let vector = &fixtures["positive"][0];
+        let mut stored = b"PLDNEK01".to_vec();
+        stored.push(17);
+        stored.extend_from_slice(b"palladin-xwing-v1");
+        stored.extend_from_slice(
+            &STANDARD
+                .decode(vector["synthetic"]["recipientSeed"].as_str().expect("seed"))
+                .expect("seed"),
+        );
+        let identity = EncryptionIdentity::from_secure_storage(&stored).expect("X-Wing");
+        let identifier = vector["agentKeyIdentifier"].as_str().expect("identifier");
         assert_eq!(
-            super::pairing_public_key_hint(&public_key),
-            "AAECAwQF\u{2026}wdHh8="
+            super::pairing_public_key_hint(&identity).expect("hint"),
+            format!(
+                "{}\u{2026}{}",
+                &identifier[..8],
+                &identifier[identifier.len() - 6..]
+            )
+        );
+        let legacy = EncryptionIdentity::from_legacy_storage(vec![7; 32]).expect("X25519");
+        assert_eq!(
+            super::pairing_public_key_hint(&legacy),
+            Err(ApiError::InvalidInput)
         );
     }
 
