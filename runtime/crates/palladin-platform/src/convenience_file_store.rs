@@ -1,9 +1,12 @@
 //! Convenience key storage for sandboxes without an OS secret service.
 //!
 //! Any process running as the same user can read these files. The owner chose
-//! to allow this tier only when explicitly requested and to disclose it to the
-//! approving user; it is never a fallback from a Hardened store.
+//! to allow this tier when explicitly requested, or automatically in the npm
+//! Linux client on a host without any Linux Hardened installation, and to
+//! disclose it to the approving user; it is never a fallback from a present
+//! Hardened installation or store.
 
+use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -14,14 +17,38 @@ use zeroize::Zeroizing;
 
 use crate::secure_store::{SecretSlot, SecretStore, StoreError, valid_opaque_id};
 
-/// Environment value that explicitly selects this tier.
-pub const CONVENIENCE_REQUEST_ENVIRONMENT: &str = "PALLADIN_KEY_PROTECTION";
-const CONVENIENCE_REQUEST_VALUE: &str = "convenience";
+/// Environment variable that selects the Linux key-protection tier.
+pub const KEY_PROTECTION_ENVIRONMENT: &str = "PALLADIN_KEY_PROTECTION";
 const MAX_SECRET_BYTES: u64 = 64 * 1024;
 
-#[must_use]
-pub fn convenience_requested() -> bool {
-    std::env::var(CONVENIENCE_REQUEST_ENVIRONMENT).as_deref() == Ok(CONVENIENCE_REQUEST_VALUE)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyProtectionRequest {
+    /// Unset: Hardened when installed, otherwise Convenience.
+    Automatic,
+    Convenience,
+    /// Require Hardened and never use Convenience.
+    Hardened,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[error(
+    "PALLADIN_KEY_PROTECTION must be unset, convenience, or hardened; unset uses Linux Hardened when it is installed and Convenience when it is not"
+)]
+pub struct InvalidKeyProtectionRequest;
+
+pub fn key_protection_request() -> Result<KeyProtectionRequest, InvalidKeyProtectionRequest> {
+    parse_key_protection_request(std::env::var_os(KEY_PROTECTION_ENVIRONMENT).as_deref())
+}
+
+fn parse_key_protection_request(
+    value: Option<&OsStr>,
+) -> Result<KeyProtectionRequest, InvalidKeyProtectionRequest> {
+    match value.map(OsStr::to_str) {
+        None => Ok(KeyProtectionRequest::Automatic),
+        Some(Some("convenience")) => Ok(KeyProtectionRequest::Convenience),
+        Some(Some("hardened")) => Ok(KeyProtectionRequest::Hardened),
+        Some(_) => Err(InvalidKeyProtectionRequest),
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +180,28 @@ mod tests {
     use secrecy::ExposeSecret;
 
     use super::*;
+
+    #[test]
+    fn key_protection_request_accepts_only_known_values() {
+        assert_eq!(
+            parse_key_protection_request(None),
+            Ok(KeyProtectionRequest::Automatic)
+        );
+        assert_eq!(
+            parse_key_protection_request(Some(OsStr::new("convenience"))),
+            Ok(KeyProtectionRequest::Convenience)
+        );
+        assert_eq!(
+            parse_key_protection_request(Some(OsStr::new("hardened"))),
+            Ok(KeyProtectionRequest::Hardened)
+        );
+        for invalid in ["", "Convenience", "HARDENED", "auto", " convenience"] {
+            assert_eq!(
+                parse_key_protection_request(Some(OsStr::new(invalid))),
+                Err(InvalidKeyProtectionRequest)
+            );
+        }
+    }
 
     const OWNER: &str = "0123456789abcdef0123456789abcdef";
 

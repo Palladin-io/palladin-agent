@@ -1428,7 +1428,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         open_approval_url: F,
     ) -> Result<BrowserPairingOutcome, RuntimeError>
     where
-        F: FnOnce(&str) -> Result<(), RuntimeError>,
+        F: FnOnce(&str, &str) -> Result<(), RuntimeError>,
     {
         let host_string = host.as_url().as_str().trim_end_matches('/').to_owned();
 
@@ -1548,6 +1548,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         };
 
         let client = BrowserPairingClient::new(host, pending.pairing_id(), &encryption, &signing)?;
+        let key_hint = client.public_key_hint();
         let cancellation = lease.cancellation_token();
         let effective_metadata = pending.metadata();
         let mut initial_status = None;
@@ -1602,7 +1603,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 return Err(RuntimeError::InvalidPairingResponse);
             }
             validate_approval_url(&host_string, &start.approval_url, pending.pairing_id())?;
-            open_approval_url(&start.approval_url)?;
+            open_approval_url(&start.approval_url, &key_hint)?;
             interval = std::time::Duration::from_millis(
                 start.poll_interval_milliseconds.clamp(500, 10_000),
             );
@@ -1786,6 +1787,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             profile_name: current_agent.name,
             organization_id: organization_id.to_string(),
             agent_id: agent_id.to_string(),
+            key_hint,
             display_name: active.display_name,
             agent_type: active.r#type,
         })
@@ -4166,6 +4168,7 @@ pub struct BrowserPairingOutcome {
     pub profile_name: String,
     pub organization_id: String,
     pub agent_id: String,
+    pub key_hint: String,
     pub display_name: Option<String>,
     pub agent_type: Option<String>,
 }
@@ -7161,7 +7164,11 @@ fn validate_approval_url(
     }
 }
 
-pub fn open_system_browser(url: &str) -> Result<(), RuntimeError> {
+/// Prints the value-free pairing key hint before the approval page so the human
+/// can compare it with the hint the approval page shows, then opens the page.
+pub fn open_system_browser(url: &str, key_hint: &str) -> Result<(), RuntimeError> {
+    eprintln!("Key: {key_hint}");
+    eprintln!("Compare this key with the Palladin approval page before approving.");
     if let Ok(binding) = std::env::var(palladin_platform::broker_browser::BROKER_BROWSER_OPEN_ENV) {
         let request =
             palladin_platform::broker_browser::encode_broker_browser_open_request(&binding, url)
@@ -7379,7 +7386,7 @@ mod tests {
                     InvocationSurface::Cli,
                     &OperationConnection::new().expect("connection"),
                     &task_cancellation,
-                    move |_| {
+                    move |_, _| {
                         let _ = opened_tx.send(());
                         Ok(())
                     },
@@ -7418,6 +7425,8 @@ mod tests {
         );
         let retry_cancellation = CancellationToken::new();
         let opened_cancellation = retry_cancellation.clone();
+        let displayed_key_hint = Arc::new(std::sync::Mutex::new(None::<String>));
+        let opened_key_hint = Arc::clone(&displayed_key_hint);
         let result = retry
             .browser_pair(
                 Some("codex"),
@@ -7427,7 +7436,8 @@ mod tests {
                 InvocationSurface::Mcp,
                 &OperationConnection::new().expect("connection"),
                 &retry_cancellation,
-                move |_| {
+                move |_, key_hint| {
+                    *opened_key_hint.lock().expect("key hint") = Some(key_hint.to_owned());
                     opened_cancellation.cancel();
                     Ok(())
                 },
@@ -7449,6 +7459,18 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(pairing_ids[0], pairing_ids[1]);
+        let sent_public_key = requests
+            .iter()
+            .rev()
+            .find(|request| request.starts_with("POST "))
+            .and_then(|request| request.split_once("\r\n\r\n"))
+            .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
+            .and_then(|body| body["publicKey"].as_str().map(ToOwned::to_owned))
+            .expect("sent public key");
+        assert_eq!(
+            displayed_key_hint.lock().expect("key hint").as_deref(),
+            Some(palladin_core::terminal::shorten_identifier(&sent_public_key).as_str())
+        );
         assert!(
             requests
                 .iter()
@@ -7483,7 +7505,7 @@ mod tests {
                 InvocationSurface::Cli,
                 &OperationConnection::new().expect("connection"),
                 &CancellationToken::new(),
-                |_| panic!("a collision must not open a browser"),
+                |_, _| panic!("a collision must not open a browser"),
             )
             .await;
         assert!(matches!(

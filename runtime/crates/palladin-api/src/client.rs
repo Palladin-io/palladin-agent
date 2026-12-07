@@ -28,6 +28,11 @@ pub use submissions::{
     SubmissionDecision, SubmissionRejection, SubmissionTargetResponse,
 };
 
+/// Mirrors the backend `AgentPublicKey.Hint` of the base64 pairing `publicKey`.
+fn pairing_public_key_hint(public_key: &[u8; 32]) -> String {
+    palladin_core::terminal::shorten_identifier(&STANDARD.encode(public_key))
+}
+
 pub struct BrowserPairingClient<'a> {
     http: reqwest::Client,
     host: ApiHost,
@@ -59,6 +64,13 @@ impl<'a> BrowserPairingClient<'a> {
             encryption_identity,
             signing_identity,
         })
+    }
+
+    /// Non-secret hint the backend shows on the approval page for the `publicKey`
+    /// this client sends, so the human can compare both before approving.
+    #[must_use]
+    pub fn public_key_hint(&self) -> String {
+        pairing_public_key_hint(self.encryption_identity.public_key())
     }
 
     pub async fn start(
@@ -1037,6 +1049,15 @@ mod tests {
         AgentRegistrationResult, CredentialMethod, GetCredentialOptions,
         ReportCredentialStaleInput, StaleReasonCode,
     };
+
+    #[test]
+    fn pairing_public_key_hint_matches_the_backend_approval_page() {
+        let public_key: [u8; 32] = std::array::from_fn(|index| index as u8);
+        assert_eq!(
+            super::pairing_public_key_hint(&public_key),
+            "AAECAwQF\u{2026}wdHh8="
+        );
+    }
 
     #[test]
     fn path_encoding_matches_javascript_encode_uri_component() {

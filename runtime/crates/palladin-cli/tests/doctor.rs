@@ -16,6 +16,11 @@ fn assert_unbrokered_linux_refused(output: &Output) -> bool {
 fn runtime() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_palladin"));
     command.env_clear();
+    // Without a Hardened installation the Linux worker would select Convenience
+    // automatically; an explicit Hardened requirement must refuse instead.
+    if cfg!(target_os = "linux") {
+        command.env("PALLADIN_KEY_PROTECTION", "hardened");
+    }
     command
 }
 

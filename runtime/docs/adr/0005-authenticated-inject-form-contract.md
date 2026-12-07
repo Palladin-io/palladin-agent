@@ -54,7 +54,8 @@ host also perform a separate mutually signed ephemeral handshake using the OS-se
 before deriving directional AEAD keys for the local socket. This prevents a fake same-user socket
 from receiving a credential and prevents an arbitrary local client from driving the real host.
 Other operating systems and browsers fail closed until they have equivalent platform launch
-attestation and installation support.
+attestation and installation support, except the Linux Convenience path recorded in the
+2026-12-03 amendment to ADR 0003.
 
 Chrome's Native Messaging contract does not distinguish a Web Store installation from an unpacked
 extension carrying the same public manifest key and therefore the same ID. The product owner

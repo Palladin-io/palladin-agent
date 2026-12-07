@@ -80,10 +80,17 @@
       "id": "extension",
       "mcpValue": "extension",
       "cliValue": "extension",
-      "codeEnabled": {
-        "platform": "macos",
-        "browserFamily": "chrome"
-      }
+      "codeEnabled": [
+        {
+          "platform": "macos",
+          "browserFamily": "chrome"
+        },
+        {
+          "platform": "linux",
+          "browserFamily": "chrome-or-chromium",
+          "keyProtection": "convenience"
+        }
+      ]
     }
   ]
 }

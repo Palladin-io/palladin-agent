@@ -15,7 +15,7 @@ use palladin_cli::args::{
     SecurityCommand, StaleCodeArg, SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
 };
 use palladin_cli::browser::{
-    BrowserInstallError, install_manifest, manifest_status, remove_manifest,
+    BrowserInstallError, HostKeyProtection, install_manifest, manifest_status, remove_manifest,
 };
 use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_action,
@@ -49,6 +49,8 @@ use palladin_crypto::ScriptExecutionParameters;
 use palladin_crypto::{SubmissionEntryType, SubmissionKind};
 use palladin_inject::{BrowserTarget, InjectExecution, InjectOperation};
 #[cfg(target_os = "linux")]
+use palladin_linux_broker::client::ConvenienceSelection;
+#[cfg(target_os = "linux")]
 use palladin_linux_broker::store::LinuxBrokerSecretStore;
 use palladin_platform::legacy_typescript_store::{
     LegacyCredentialError, OsLegacyCredentialDeleter, delete_legacy_typescript_credentials,
@@ -75,14 +77,17 @@ const EXIT_UNSAFE_ENVIRONMENT: u8 = 78;
 #[cfg(windows)]
 const WINDOWS_HARDENED_TIER: &str = "Hardened - restricted LocalService service-SID broker with authenticated AppContainer and Windows Hello consent";
 #[cfg(target_os = "linux")]
-const LINUX_CONVENIENCE_FILE_TIER: &str = "Convenience - explicitly requested; owner-only files in ~/.palladin-secrets that any process running as this user can read. The approving user is informed";
+const LINUX_CONVENIENCE_REQUESTED_TIER: &str = "Convenience - explicitly requested; owner-only files in ~/.palladin-secrets that any process running as this user can read. The approving user is informed";
+#[cfg(target_os = "linux")]
+const LINUX_CONVENIENCE_AUTOMATIC_TIER: &str = "Convenience - automatic: Linux Hardened is not installed on this host; owner-only files in ~/.palladin-secrets that any process running as this user can read. The approving user is informed";
+const LINUX_BROWSER_HOST_NOTICE: &str = "Linux launch check: Chrome or Chromium parent process of the same user (consistency check, not code-signing attestation). Grant approval and exact tab, URL and origin checks remain the boundary.";
 #[cfg(target_os = "linux")]
 const LINUX_HARDENED_TIER: &str = "Hardened - dedicated Agent UID, authenticated Unix broker, encrypted broker-owned store, and separate executor UID";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     install_redacted_panic_hook();
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(origin) = palladin_cli::browser::ChromeExtensionOrigin::from_native_arguments(
         std::env::args_os().skip(1),
     ) {
@@ -144,18 +149,38 @@ async fn main() -> ExitCode {
     }
 
     let hardened_runtime = hardened_worker_root.is_some();
+    if cfg!(target_os = "linux")
+        && browser_command_refused_under_hardened(&cli.command, hardened_runtime)
+    {
+        return fail(&BrowserInstallError::LinuxHardened.to_string());
+    }
     let secret_store = match runtime_secret_store(hardened_worker_root.as_deref()) {
         Ok(store) => store,
         Err(error) => return fail(&error.to_string()),
     };
     #[cfg(target_os = "linux")]
-    let runtime_storage_tier = if matches!(secret_store, RuntimeSecretStore::ConvenienceFile(_)) {
-        LINUX_CONVENIENCE_FILE_TIER
-    } else {
-        hardened_tier_description(hardened_worker_root.is_some())
+    let runtime_storage_tier = match &secret_store {
+        RuntimeSecretStore::ConvenienceFile(_, ConvenienceSelection::Requested) => {
+            LINUX_CONVENIENCE_REQUESTED_TIER
+        }
+        RuntimeSecretStore::ConvenienceFile(_, ConvenienceSelection::HardenedNotInstalled) => {
+            LINUX_CONVENIENCE_AUTOMATIC_TIER
+        }
+        _ => hardened_tier_description(hardened_worker_root.is_some()),
     };
     #[cfg(not(target_os = "linux"))]
     let runtime_storage_tier = hardened_tier_description(hardened_worker_root.is_some());
+    #[cfg(target_os = "linux")]
+    let host_key_protection = if matches!(
+        secret_store,
+        RuntimeSecretStore::ConvenienceFile(_, ConvenienceSelection::Requested)
+    ) {
+        HostKeyProtection::ExplicitConvenience
+    } else {
+        HostKeyProtection::Automatic
+    };
+    #[cfg(not(target_os = "linux"))]
+    let host_key_protection = HostKeyProtection::Automatic;
 
     let root = match hardened_worker_root {
         Some(root) => root,
@@ -206,7 +231,7 @@ async fn main() -> ExitCode {
         Commands::Get(args) => get(&service, cli.id.as_deref(), args).await,
         Commands::Exec(args) => exec(&service, cli.id.as_deref(), args).await,
         Commands::Inject(args) => inject(&service, cli.id.as_deref(), *args).await,
-        Commands::Browser { command } => browser(&service, command).await,
+        Commands::Browser { command } => browser(&service, command, host_key_protection).await,
         Commands::ReportStale(args) => report_stale(&service, cli.id.as_deref(), args).await,
         Commands::Submit { command } => submit(&service, cli.id.as_deref(), command).await,
         Commands::Mcp { command } => mcp(Arc::clone(&service), cli.id.clone(), command).await,
@@ -222,7 +247,7 @@ async fn main() -> ExitCode {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn chrome_native_host_main(
     extension_origin: palladin_cli::browser::ChromeExtensionOrigin,
 ) -> ExitCode {
@@ -275,7 +300,7 @@ async fn chrome_native_host_main(
 
 /// Only a definite revocation may end the host. A busy lock or unavailable secure storage
 /// denies the current request but keeps the browser connection.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn lifecycle_failure(error: &RuntimeError) -> palladin_cli::native_browser::NativeBrowserError {
     use palladin_cli::native_browser::NativeBrowserError;
     match error {
@@ -287,6 +312,7 @@ fn lifecycle_failure(error: &RuntimeError) -> palladin_cli::native_browser::Nati
 async fn browser(
     service: &RuntimeService<RuntimeSecretStore>,
     command: BrowserCommand,
+    host_key_protection: HostKeyProtection,
 ) -> ExitCode {
     match command {
         BrowserCommand::Sessions { json } => {
@@ -336,17 +362,26 @@ async fn browser(
                 Ok(authorization) => authorization,
                 Err(error) => return fail(&error.to_string()),
             };
-            let path = match install_manifest(
+            let paths = match install_manifest(
                 service.repository().root(),
                 profile.chrome_user_data_dir.as_deref(),
+                host_key_protection,
             ) {
-                Ok(path) => path,
+                Ok(paths) => paths,
                 Err(error) => return fail(&error.to_string()),
             };
+            for path in &paths {
+                println!(
+                    "Palladin Chrome host installed at {}.",
+                    safe_terminal_text(&path.to_string_lossy())
+                );
+            }
             println!(
-                "Palladin Chrome host installed at {}.\nA Chrome extension with the compiled Palladin origin allowlist can now receive Agent Inject requests automatically; artifact provenance is not attested.",
-                safe_terminal_text(&path.to_string_lossy())
+                "A Chrome extension with the compiled Palladin origin allowlist can now receive Agent Inject requests automatically; artifact provenance is not attested.\nRestart the browser so the extension reconnects."
             );
+            if cfg!(target_os = "linux") {
+                println!("{LINUX_BROWSER_HOST_NOTICE}");
+            }
             drop(provisioning);
             ExitCode::SUCCESS
         }
@@ -354,6 +389,7 @@ async fn browser(
             let installed = match manifest_status(
                 service.repository().root(),
                 profile.chrome_user_data_dir.as_deref(),
+                host_key_protection,
             ) {
                 Ok(installed) => installed,
                 Err(error) => return fail(&error.to_string()),
@@ -368,6 +404,9 @@ async fn browser(
                             "not installed"
                         }
                     );
+                    if cfg!(target_os = "linux") {
+                        println!("{LINUX_BROWSER_HOST_NOTICE}");
+                    }
                     true
                 }
                 Err(RuntimeError::BrowserHostNotProvisioned) => {
@@ -410,8 +449,14 @@ async fn browser(
     }
 }
 
+/// The Linux Hardened worker runs under a dedicated Agent account that does not run the user's
+/// browser, so it must not install a host or report browser sessions for that account.
+const fn browser_command_refused_under_hardened(command: &Commands, hardened: bool) -> bool {
+    hardened && matches!(command, Commands::Browser { .. })
+}
+
 const fn browser_command_unsupported_on_platform(command: &Commands) -> bool {
-    !cfg!(target_os = "macos")
+    !cfg!(any(target_os = "macos", target_os = "linux"))
         && matches!(
             command,
             Commands::Browser {
@@ -429,7 +474,10 @@ enum RuntimeSecretStore {
     #[cfg(target_os = "linux")]
     LinuxHardened(LinuxBrokerSecretStore),
     #[cfg(target_os = "linux")]
-    ConvenienceFile(palladin_platform::convenience_file_store::ConvenienceFileSecretStore),
+    ConvenienceFile(
+        palladin_platform::convenience_file_store::ConvenienceFileSecretStore,
+        ConvenienceSelection,
+    ),
 }
 
 impl SecretStore for RuntimeSecretStore {
@@ -441,7 +489,7 @@ impl SecretStore for RuntimeSecretStore {
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.key_protection(),
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => store.key_protection(),
+            Self::ConvenienceFile(store, _) => store.key_protection(),
         }
     }
 
@@ -457,7 +505,7 @@ impl SecretStore for RuntimeSecretStore {
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.get(owner_id, slot),
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => store.get(owner_id, slot),
+            Self::ConvenienceFile(store, _) => store.get(owner_id, slot),
         }
     }
 
@@ -469,7 +517,7 @@ impl SecretStore for RuntimeSecretStore {
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.set(owner_id, slot, secret),
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => store.set(owner_id, slot, secret),
+            Self::ConvenienceFile(store, _) => store.set(owner_id, slot, secret),
         }
     }
 
@@ -481,7 +529,7 @@ impl SecretStore for RuntimeSecretStore {
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.delete(owner_id, slot),
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => store.delete(owner_id, slot),
+            Self::ConvenienceFile(store, _) => store.delete(owner_id, slot),
         }
     }
 
@@ -493,7 +541,7 @@ impl SecretStore for RuntimeSecretStore {
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.requires_operation_authorization(),
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => store.requires_operation_authorization(),
+            Self::ConvenienceFile(store, _) => store.requires_operation_authorization(),
         }
     }
 
@@ -505,7 +553,9 @@ impl SecretStore for RuntimeSecretStore {
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.initialize_operation_authorization(identity_id),
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => store.initialize_operation_authorization(identity_id),
+            Self::ConvenienceFile(store, _) => {
+                store.initialize_operation_authorization(identity_id)
+            }
         }
     }
 
@@ -522,7 +572,7 @@ impl SecretStore for RuntimeSecretStore {
             #[cfg(target_os = "linux")]
             Self::LinuxHardened(store) => store.authorize_operation(scope, prompt, binding),
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => store.authorize_operation(scope, prompt, binding),
+            Self::ConvenienceFile(store, _) => store.authorize_operation(scope, prompt, binding),
         }
     }
 
@@ -544,7 +594,7 @@ impl SecretStore for RuntimeSecretStore {
                 store.get_authorized(owner_id, slot, authorization, binding)
             }
             #[cfg(target_os = "linux")]
-            Self::ConvenienceFile(store) => {
+            Self::ConvenienceFile(store, _) => {
                 store.get_authorized(owner_id, slot, authorization, binding)
             }
         }
@@ -572,18 +622,27 @@ fn runtime_secret_store(
 fn runtime_secret_store(
     hardened_root: Option<&std::path::Path>,
 ) -> Result<RuntimeSecretStore, StoreError> {
+    if hardened_root.is_none() && cfg!(feature = "local-development") {
+        return Ok(RuntimeSecretStore::Convenience(NativeSecretStore::default()));
+    }
+    linux_runtime_secret_store(
+        hardened_root,
+        palladin_linux_broker::client::convenience_selection,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn linux_runtime_secret_store(
+    hardened_root: Option<&std::path::Path>,
+    convenience_selection: impl FnOnce() -> Option<ConvenienceSelection>,
+) -> Result<RuntimeSecretStore, StoreError> {
     hardened_root.map_or_else(
         || {
-            if cfg!(feature = "local-development") {
-                Ok(RuntimeSecretStore::Convenience(NativeSecretStore::default()))
-            } else if palladin_linux_broker::client::convenience_eligible() {
-                let root = palladin_platform::convenience_secrets_root()
-                    .map_err(|_| StoreError::Unavailable)?;
-                palladin_platform::convenience_file_store::ConvenienceFileSecretStore::open(&root)
-                    .map(RuntimeSecretStore::ConvenienceFile)
-            } else {
-                Err(StoreError::Unavailable)
-            }
+            let selection = convenience_selection().ok_or(StoreError::Unavailable)?;
+            let root = palladin_platform::convenience_secrets_root()
+                .map_err(|_| StoreError::Unavailable)?;
+            palladin_platform::convenience_file_store::ConvenienceFileSecretStore::open(&root)
+                .map(|store| RuntimeSecretStore::ConvenienceFile(store, selection))
         },
         |root| {
             LinuxBrokerSecretStore::new(
@@ -1119,6 +1178,7 @@ async fn status(
     };
     let exit_code = emit_output(render_status(
         &outcome.profile.name,
+        outcome.profile.agent_type.as_deref(),
         &outcome.config.host,
         &outcome.registration,
         runtime_storage_tier,
@@ -2622,7 +2682,10 @@ fn print_unsafe_environment(environment: &EnvironmentReport, protocol_stdout: bo
 mod version_policy_gate_tests {
     use clap::Parser;
 
-    use super::{Cli, browser_command_unsupported_on_platform, requires_version_policy};
+    use super::{
+        Cli, browser_command_refused_under_hardened, browser_command_unsupported_on_platform,
+        requires_version_policy,
+    };
 
     fn command(arguments: &[&str]) -> Cli {
         Cli::try_parse_from(arguments).expect("valid command")
@@ -2678,11 +2741,36 @@ mod version_policy_gate_tests {
         ] {
             assert_eq!(
                 browser_command_unsupported_on_platform(&command(arguments).command),
-                !cfg!(target_os = "macos"),
+                !cfg!(any(target_os = "macos", target_os = "linux")),
             );
         }
         assert!(!browser_command_unsupported_on_platform(
             &command(&["palladin", "browser", "uninstall", "--confirm"]).command
+        ));
+    }
+
+    #[test]
+    fn hardened_runtime_refuses_every_browser_host_command() {
+        for arguments in [
+            &["palladin", "browser", "install"][..],
+            &["palladin", "browser", "status"][..],
+            &["palladin", "browser", "sessions"][..],
+            &["palladin", "browser", "uninstall", "--confirm"][..],
+            &[
+                "palladin",
+                "browser",
+                "install",
+                "--chrome-user-data-dir",
+                "/home/box/chrome-profile/Fork-2",
+            ][..],
+        ] {
+            let parsed = command(arguments).command;
+            assert!(browser_command_refused_under_hardened(&parsed, true));
+            assert!(!browser_command_refused_under_hardened(&parsed, false));
+        }
+        assert!(!browser_command_refused_under_hardened(
+            &command(&["palladin", "status"]).command,
+            true
         ));
     }
 }
@@ -2727,12 +2815,12 @@ mod mcp_profile_tests {
     }
 }
 
-#[cfg(all(test, target_os = "linux", not(feature = "local-development")))]
+#[cfg(all(test, target_os = "linux"))]
 mod linux_distribution_tests {
     #[test]
-    fn standalone_worker_cannot_open_convenience_storage() {
+    fn standalone_worker_cannot_open_convenience_storage_the_client_refuses() {
         assert!(matches!(
-            super::runtime_secret_store(None),
+            super::linux_runtime_secret_store(None, || None),
             Err(super::StoreError::Unavailable)
         ));
     }

@@ -29,6 +29,8 @@ use nix::sys::memfd::{MFdFlags, memfd_create};
 #[cfg(target_os = "linux")]
 use nix::sys::stat::{Mode, fchmod};
 
+use palladin_platform::convenience_file_store::{KeyProtectionRequest, key_protection_request};
+
 use crate::peer::{PeerError, load_authorized_principal};
 use crate::protocol::{
     ClientFrame, MAX_STREAM_CHUNK_BYTES, OutputStream, PROTOCOL_VERSION, RELEASE_VERSION,
@@ -53,7 +55,7 @@ const SAFE_CLIENT_ENVIRONMENT: &[&str] = &[
 ];
 #[cfg(target_os = "linux")]
 const SAFE_CONVENIENCE_WORKER_ENVIRONMENT: &[&str] = &[
-    palladin_platform::convenience_file_store::CONVENIENCE_REQUEST_ENVIRONMENT,
+    palladin_platform::convenience_file_store::KEY_PROTECTION_ENVIRONMENT,
     "HOME",
     "USER",
     "LOGNAME",
@@ -75,6 +77,22 @@ const SAFE_CONVENIENCE_WORKER_ENVIRONMENT: &[&str] = &[
 ];
 #[cfg(target_os = "linux")]
 const POLICY_ENVELOPE_ENVIRONMENT: &str = "PALLADIN_VERSION_POLICY_ENVELOPE_BASE64";
+/// Every artifact the signed DEB/RPM creates or deliberately preserves after
+/// removal. Any of them, or an unreadable location, means Hardened is present.
+const HARDENED_INSTALLATION_PATHS: &[&str] = &[
+    "/usr/lib/palladin",
+    "/etc/palladin",
+    "/var/lib/palladin-runtime",
+    "/run/palladin-runtime",
+    "/usr/lib/systemd/system/palladin-runtime.service",
+    "/usr/lib/systemd/system/palladin-executor.socket",
+    "/usr/lib/systemd/system/palladin-executor@.service",
+    "/usr/lib/sysusers.d/palladin-runtime.conf",
+    "/usr/lib/tmpfiles.d/palladin-runtime.conf",
+    "/usr/share/polkit-1/actions/io.palladin.runtime.policy",
+];
+const HARDENED_ACCOUNT: &str = "palladin-runtime";
+const HARDENED_GROUPS: &[&str] = &["palladin-runtime", "palladin-executor"];
 
 pub async fn run(arguments: Vec<String>) -> Result<ExitCode, ClientError> {
     validate_arguments(&arguments).map_err(|_| ClientError::InvalidArguments)?;
@@ -82,17 +100,23 @@ pub async fn run(arguments: Vec<String>) -> Result<ExitCode, ClientError> {
         println!("palladin {RELEASE_VERSION}");
         return Ok(ExitCode::SUCCESS);
     }
+    let request = key_protection_request()?;
     let current = current_executable()?;
     let mapping = load_authorized_principal(Path::new("/etc/palladin/agents.d"), current_uid());
+    let installation = hardened_installation();
     let tier = select_tier(
         current == Path::new(SYSTEM_CLIENT),
         &mapping,
         current_process_is_in_broker_group()?,
-        palladin_platform::convenience_file_store::convenience_requested(),
+        request,
+        installation,
     );
     match tier {
+        RuntimeTier::Hardened if installation == HardenedInstallation::Absent => {
+            Err(ClientError::HardenedNotInstalled)
+        }
         RuntimeTier::Hardened => run_hardened(arguments, current).await,
-        RuntimeTier::Convenience => run_convenience(arguments).await,
+        RuntimeTier::Convenience(_) => run_convenience(arguments).await,
     }
 }
 
@@ -449,17 +473,74 @@ fn current_executable() -> Result<PathBuf, ClientError> {
         .map_err(|_| ClientError::Installation)
 }
 
-/// Convenience is allowed only on an explicit request for a UID that was never
-/// designated as a Hardened Agent and is not a broker-group member. The client
-/// and the directly executable worker both enforce it.
+/// Why the npm Linux client runs with Convenience key protection.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConvenienceSelection {
+    /// `PALLADIN_KEY_PROTECTION=convenience`.
+    Requested,
+    /// No Linux Hardened installation exists on this host.
+    HardenedNotInstalled,
+}
+
+/// The client and the directly executable worker both apply the same selection,
+/// so the worker never opens Convenience storage the client would refuse.
 #[must_use]
-pub fn convenience_eligible() -> bool {
-    palladin_platform::convenience_file_store::convenience_requested()
-        && matches!(
-            load_authorized_principal(Path::new("/etc/palladin/agents.d"), current_uid()),
-            Err(PeerError::UnauthorizedUid)
+pub fn convenience_selection() -> Option<ConvenienceSelection> {
+    let request = key_protection_request().ok()?;
+    let broker_group_member = current_process_is_in_broker_group().ok()?;
+    match select_tier(
+        false,
+        &load_authorized_principal(Path::new("/etc/palladin/agents.d"), current_uid()),
+        broker_group_member,
+        request,
+        hardened_installation(),
+    ) {
+        RuntimeTier::Convenience(selection) => Some(selection),
+        RuntimeTier::Hardened => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HardenedInstallation {
+    Absent,
+    Present,
+}
+
+fn hardened_installation() -> HardenedInstallation {
+    installation_state(
+        HARDENED_INSTALLATION_PATHS.iter().map(Path::new),
+        hardened_accounts_exist(),
+    )
+}
+
+/// Only a definite NotFound for every artifact proves absence; any other lookup
+/// failure may hide an installation and fails closed as present.
+fn installation_state<'a>(
+    paths: impl IntoIterator<Item = &'a Path>,
+    accounts_exist: Result<bool, ()>,
+) -> HardenedInstallation {
+    let path_present = |path: &Path| {
+        !matches!(
+            fs::symlink_metadata(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
-        && matches!(current_process_is_in_broker_group(), Ok(false))
+    };
+    if accounts_exist != Ok(false) || paths.into_iter().any(path_present) {
+        HardenedInstallation::Present
+    } else {
+        HardenedInstallation::Absent
+    }
+}
+
+fn hardened_accounts_exist() -> Result<bool, ()> {
+    let user = nix::unistd::User::from_name(HARDENED_ACCOUNT).map_err(|_| ())?;
+    let mut exists = user.is_some();
+    for group in HARDENED_GROUPS {
+        exists |= nix::unistd::Group::from_name(group)
+            .map_err(|_| ())?
+            .is_some();
+    }
+    Ok(exists)
 }
 
 fn current_process_is_in_broker_group() -> Result<bool, ClientError> {
@@ -487,20 +568,31 @@ fn select_tier<T>(
     is_system_client: bool,
     mapping: &Result<T, PeerError>,
     broker_group_member: bool,
-    convenience_requested: bool,
+    request: KeyProtectionRequest,
+    installation: HardenedInstallation,
 ) -> RuntimeTier {
-    if is_system_client || mapping.is_ok() {
+    // Never downgrade the system client, an authorized, revoked or misconfigured
+    // Hardened UID, a broker-group member, or an explicit Hardened requirement.
+    if is_system_client
+        || !matches!(mapping, Err(PeerError::UnauthorizedUid))
+        || broker_group_member
+        || request == KeyProtectionRequest::Hardened
+    {
         return RuntimeTier::Hardened;
     }
-    // Convenience is an explicit per-invocation request, never a downgrade of an
-    // authorized Hardened UID or a broker-group member.
-    if (cfg!(feature = "local-development") || convenience_requested)
-        && matches!(mapping, Err(PeerError::UnauthorizedUid))
-        && !broker_group_member
-    {
-        RuntimeTier::Convenience
-    } else {
-        RuntimeTier::Hardened
+    match request {
+        KeyProtectionRequest::Convenience => {
+            RuntimeTier::Convenience(ConvenienceSelection::Requested)
+        }
+        // An installed but unusable Hardened runtime must be repaired, not
+        // silently replaced by weaker storage.
+        KeyProtectionRequest::Automatic if installation == HardenedInstallation::Absent => {
+            RuntimeTier::Convenience(ConvenienceSelection::HardenedNotInstalled)
+        }
+        _ if cfg!(feature = "local-development") => {
+            RuntimeTier::Convenience(ConvenienceSelection::Requested)
+        }
+        _ => RuntimeTier::Hardened,
     }
 }
 
@@ -642,7 +734,7 @@ enum ClientInputMode {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RuntimeTier {
-    Convenience,
+    Convenience(ConvenienceSelection),
     Hardened,
 }
 
@@ -652,10 +744,18 @@ pub enum ClientError {
     InvalidArguments,
     #[error("the dedicated Agent UID authorization is invalid or revoked")]
     AuthorizationConfiguration,
+    #[error("{0}")]
+    InvalidKeyProtection(
+        #[from] palladin_platform::convenience_file_store::InvalidKeyProtectionRequest,
+    ),
     #[error(
-        "Linux Hardened requires the signed palladin-runtime system package and an authorized dedicated Agent account. Install the matching DEB/RPM as an administrator, then authorize the account as described at https://github.com/Palladin-io/palladin-agent/blob/main/packaging/linux/README.md. The installation is missing or has unsafe permissions; npm does not install system services. Where that is impossible, for example in a hosted AI sandbox, set PALLADIN_KEY_PROTECTION=convenience to store the Agent key in owner-only files that any process of this user can read; the approving user is informed"
+        "Linux Hardened is installed on this host but unusable: the signed palladin-runtime system package, its broker, or this account's dedicated Agent authorization is missing, incomplete, or has unsafe permissions. Palladin does not fall back to Convenience while a Hardened installation is present. An administrator must repair or reinstall the matching DEB/RPM and authorize the account as described at https://github.com/Palladin-io/palladin-agent/blob/main/packaging/linux/README.md"
     )]
     Installation,
+    #[error(
+        "PALLADIN_KEY_PROTECTION=hardened requires Linux Hardened, which is not installed on this host. An administrator must install the matching signed DEB/RPM and authorize the account as described at https://github.com/Palladin-io/palladin-agent/blob/main/packaging/linux/README.md; npm does not install system services"
+    )]
+    HardenedNotInstalled,
     #[error(
         "the Linux Hardened broker is unavailable; no Convenience fallback is allowed for this dedicated Agent UID"
     )]
@@ -678,16 +778,18 @@ pub enum ClientError {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
     use std::fs;
     #[cfg(target_os = "linux")]
     use std::os::fd::AsRawFd;
-    #[cfg(target_os = "linux")]
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
 
     #[cfg(target_os = "linux")]
     use super::seal_worker_image;
-    use super::{ClientInputMode, RuntimeTier, prepare_input_mode, proxy, select_tier};
+    use super::{
+        ClientInputMode, ConvenienceSelection, HardenedInstallation, KeyProtectionRequest,
+        RuntimeTier, installation_state, prepare_input_mode, proxy, select_tier,
+    };
     #[cfg(target_os = "linux")]
     use super::{
         POLICY_ENVELOPE_ENVIRONMENT, SAFE_CONVENIENCE_WORKER_ENVIRONMENT, selected_environment,
@@ -699,87 +801,139 @@ mod tests {
     #[cfg(target_os = "linux")]
     use tokio::process::Command;
 
+    const ABSENT: HardenedInstallation = HardenedInstallation::Absent;
+    const PRESENT: HardenedInstallation = HardenedInstallation::Present;
+    const ALL_REQUESTS: [KeyProtectionRequest; 3] = [
+        KeyProtectionRequest::Automatic,
+        KeyProtectionRequest::Convenience,
+        KeyProtectionRequest::Hardened,
+    ];
+
     #[test]
     fn system_client_never_downgrades_when_mapping_is_missing() {
         let mapping: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
-        assert_eq!(
-            select_tier(true, &mapping, false, false),
-            RuntimeTier::Hardened
-        );
+        for request in ALL_REQUESTS {
+            for installation in [ABSENT, PRESENT] {
+                assert_eq!(
+                    select_tier(true, &mapping, false, request, installation),
+                    RuntimeTier::Hardened
+                );
+            }
+        }
     }
 
     #[test]
-    fn designated_or_revoked_uid_never_downgrades() {
+    fn designated_revoked_misconfigured_or_group_member_never_downgrades() {
         let missing: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
+        let authorized: Result<(), PeerError> = Ok(());
         let revoked: Result<(), PeerError> = Err(PeerError::RevokedUid);
-        assert_eq!(
-            select_tier(false, &missing, true, false),
-            RuntimeTier::Hardened
-        );
-        assert_eq!(
-            select_tier(false, &revoked, false, false),
-            RuntimeTier::Hardened
-        );
+        let misconfigured: Result<(), PeerError> = Err(PeerError::AuthorizationConfiguration);
+        for request in ALL_REQUESTS {
+            for installation in [ABSENT, PRESENT] {
+                assert_eq!(
+                    select_tier(false, &missing, true, request, installation),
+                    RuntimeTier::Hardened
+                );
+                for mapping in [&authorized, &revoked, &misconfigured] {
+                    assert_eq!(
+                        select_tier(false, mapping, false, request, installation),
+                        RuntimeTier::Hardened
+                    );
+                }
+            }
+        }
     }
 
-    #[cfg(feature = "local-development")]
     #[test]
-    fn only_never_designated_npm_client_uses_convenience() {
+    fn explicit_hardened_request_never_uses_convenience() {
         let mapping: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
-        assert_eq!(
-            select_tier(false, &mapping, false, false),
-            RuntimeTier::Convenience
-        );
-    }
-
-    #[cfg(not(feature = "local-development"))]
-    #[test]
-    fn npm_client_requires_hardened_even_before_first_system_installation() {
-        let mapping: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
-        assert_eq!(
-            select_tier(false, &mapping, false, false),
-            RuntimeTier::Hardened
-        );
+        for installation in [ABSENT, PRESENT] {
+            assert_eq!(
+                select_tier(
+                    false,
+                    &mapping,
+                    false,
+                    KeyProtectionRequest::Hardened,
+                    installation
+                ),
+                RuntimeTier::Hardened
+            );
+        }
     }
 
     #[test]
     fn explicit_convenience_request_applies_only_to_a_never_designated_uid() {
         let missing: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
-        let revoked: Result<(), PeerError> = Err(PeerError::RevokedUid);
-        let authorized: Result<(), PeerError> = Ok(());
+        for installation in [ABSENT, PRESENT] {
+            assert_eq!(
+                select_tier(
+                    false,
+                    &missing,
+                    false,
+                    KeyProtectionRequest::Convenience,
+                    installation
+                ),
+                RuntimeTier::Convenience(ConvenienceSelection::Requested)
+            );
+        }
+    }
+
+    #[test]
+    fn npm_client_without_hardened_installation_uses_convenience_automatically() {
+        let missing: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
         assert_eq!(
-            select_tier(false, &missing, false, true),
-            RuntimeTier::Convenience
+            select_tier(
+                false,
+                &missing,
+                false,
+                KeyProtectionRequest::Automatic,
+                ABSENT
+            ),
+            RuntimeTier::Convenience(ConvenienceSelection::HardenedNotInstalled)
         );
+    }
+
+    #[cfg(not(feature = "local-development"))]
+    #[test]
+    fn present_hardened_installation_is_never_replaced_automatically() {
+        let missing: Result<(), PeerError> = Err(PeerError::UnauthorizedUid);
         assert_eq!(
-            select_tier(true, &missing, false, true),
-            RuntimeTier::Hardened
-        );
-        assert_eq!(
-            select_tier(false, &missing, true, true),
-            RuntimeTier::Hardened
-        );
-        assert_eq!(
-            select_tier(false, &revoked, false, true),
-            RuntimeTier::Hardened
-        );
-        assert_eq!(
-            select_tier(false, &authorized, false, true),
+            select_tier(
+                false,
+                &missing,
+                false,
+                KeyProtectionRequest::Automatic,
+                PRESENT
+            ),
             RuntimeTier::Hardened
         );
     }
 
     #[test]
-    fn invalid_authorization_never_uses_convenience() {
-        let mapping: Result<(), PeerError> = Err(PeerError::AuthorizationConfiguration);
-        assert_eq!(
-            select_tier(false, &mapping, false, false),
-            RuntimeTier::Hardened
-        );
-        assert_eq!(
-            select_tier(false, &mapping, false, true),
-            RuntimeTier::Hardened
-        );
+    fn any_hardened_artifact_or_unreadable_location_counts_as_installed() {
+        let root = tempfile::tempdir().expect("root");
+        let paths = [
+            root.path().join("etc-palladin"),
+            root.path().join("var-lib"),
+        ];
+        let as_paths = || paths.iter().map(PathBuf::as_path);
+        assert_eq!(installation_state(as_paths(), Ok(false)), ABSENT);
+        assert_eq!(installation_state(as_paths(), Ok(true)), PRESENT);
+        assert_eq!(installation_state(as_paths(), Err(())), PRESENT);
+
+        fs::create_dir(&paths[1]).expect("artifact");
+        assert_eq!(installation_state(as_paths(), Ok(false)), PRESENT);
+
+        let locked = root.path().join("locked");
+        fs::create_dir(&locked).expect("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).expect("permissions");
+        let hidden = locked.join("palladin");
+        let state = installation_state([hidden.as_path()], Ok(false));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("restore");
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        assert_eq!(state, PRESENT);
     }
 
     #[tokio::test]

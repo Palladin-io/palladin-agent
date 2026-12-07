@@ -531,19 +531,21 @@ jobs:
               expected=${{ matrix.musl_target == 'x86_64-unknown-linux-musl' && 'x86_64' || 'aarch64' }}
               test "$(uname -m)" = "$expected"
               node dist/bin/palladin.js --version
-              if node dist/bin/palladin.js doctor >/tmp/doctor.out 2>/tmp/doctor.err; then
+              if PALLADIN_KEY_PROTECTION=hardened node dist/bin/palladin.js doctor >/tmp/doctor.out 2>/tmp/doctor.err; then
                 echo "Alpine unexpectedly accepted a Hardened operation" >&2
                 exit 1
               fi
-              grep -F "Linux Hardened requires" /tmp/doctor.err
+              grep -F "requires Linux Hardened, which is not installed" /tmp/doctor.err
               export HOME=/tmp/palladin-home
               install -d -m 0700 "$HOME"
-              if node dist/bin/palladin.js init >/tmp/init.out 2>/tmp/init.err; then
+              if PALLADIN_KEY_PROTECTION=hardened node dist/bin/palladin.js init >/tmp/init.out 2>/tmp/init.err; then
                 echo "init unexpectedly succeeded without the Hardened broker" >&2
                 exit 1
               fi
               test ! -e "$HOME/.palladin/agent.key"
               test ! -e "$HOME/.palladin/config.json"
+              node dist/bin/palladin.js doctor >/tmp/automatic.out
+              grep -F "Convenience - automatic: Linux Hardened is not installed on this host" /tmp/automatic.out
             '
       - name: Verify native UID, ptrace, loader, and peer boundaries
         working-directory: .

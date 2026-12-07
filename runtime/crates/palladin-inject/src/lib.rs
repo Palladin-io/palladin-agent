@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 mod live;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod transport;
 
 use palladin_api::CredentialAccess;
@@ -15,34 +15,34 @@ use palladin_runtime::{
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use palladin_api::ApiError;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use palladin_browser_bridge::{
     InjectionControl, InjectionCredential, InjectionFormField, InjectionTarget,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use palladin_credential::fields::{FieldSelector, ResolvedField, ResolvedFieldType, resolve_field};
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use palladin_credential::secret::parse_secret;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use palladin_runtime::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialOutputPolicy, OperationDescriptor,
 };
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use secrecy::ExposeSecret;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::collections::BTreeMap;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use zeroize::Zeroize;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use palladin_browser_bridge::secure_transport::INJECT_PROVIDER_PROTOCOL;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use palladin_browser_bridge::validate_https_page_url;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub use transport::NativeBrowserError;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use transport::{
     ExtensionClient, InjectFieldValue, InjectRequest, OPERATION_TIMEOUT, monotonic_not_after_ns,
     monotonic_now_ns,
@@ -74,7 +74,7 @@ pub struct BrowserTarget<'a> {
 pub async fn discover_browser_sessions<S: SecretStore + Sync>(
     service: &RuntimeService<S>,
 ) -> Result<palladin_browser_bridge::discovery::BrowserDiscovery, InjectServiceError> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let authorization = service.browser_host_authorization()?;
         let _lifecycle = service.browser_host_lifecycle_guard_within(
@@ -85,7 +85,7 @@ pub async fn discover_browser_sessions<S: SecretStore + Sync>(
             .await
             .map_err(InjectServiceError::Transport)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = service;
         Err(InjectServiceError::UnsupportedPlatform)
@@ -147,12 +147,12 @@ where
     if operation.provider.as_str() != "extension" {
         return Err(InjectServiceError::UnsupportedProvider);
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (service, operation, cancellation, heartbeat);
         Err(InjectServiceError::UnsupportedPlatform)
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         if let Some(target) = operation.target {
             if target.tab_id == 0
@@ -169,7 +169,7 @@ where
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 async fn inject_extension<S, H>(
     service: &RuntimeService<S>,
     operation: InjectOperation<'_>,
@@ -579,7 +579,7 @@ where
     })
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn parse_provider_rejection(value: &str) -> Result<ProviderRejection, InjectServiceError> {
     match value {
         "rejected" => Ok(ProviderRejection::Rejected),
@@ -594,7 +594,7 @@ fn parse_provider_rejection(value: &str) -> Result<ProviderRejection, InjectServ
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn map_lookup_allows_fallback(error: &RuntimeError) -> bool {
     match error {
         RuntimeError::Api(ApiError::Transport) => true,
@@ -603,7 +603,7 @@ fn map_lookup_allows_fallback(error: &RuntimeError) -> bool {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve_authenticated_injection_target(
     grant_domain: Option<&str>,
     discovery_domain: Option<&str>,
@@ -627,7 +627,7 @@ fn resolve_authenticated_injection_target(
 }
 
 // Resolve dynamic values only inside the final authorized handoff, after any lock wait.
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn acquire_then_resolve_injection<G>(
     acquire: impl FnOnce() -> Result<G, RuntimeError>,
     parsed: &palladin_credential::secret::ParsedSecret,
@@ -639,7 +639,7 @@ fn acquire_then_resolve_injection<G>(
     Ok((forward, credential))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve_injection_credential(
     parsed: &palladin_credential::secret::ParsedSecret,
     authenticated_username: Option<&str>,
@@ -661,11 +661,11 @@ fn resolve_injection_credential(
         .map_err(InjectServiceError::Injection)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Default)]
 struct SensitiveFieldMap(BTreeMap<String, String>);
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl SensitiveFieldMap {
     fn insert(&mut self, entry_field_id: String, value: String) {
         if let Some(mut replaced) = self.0.insert(entry_field_id, value) {
@@ -674,7 +674,7 @@ impl SensitiveFieldMap {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 impl Drop for SensitiveFieldMap {
     fn drop(&mut self) {
         for value in self.0.values_mut() {
@@ -684,7 +684,7 @@ impl Drop for SensitiveFieldMap {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve_injection_field(
     parsed: &palladin_credential::secret::ParsedSecret,
     authenticated_username: Option<&str>,
@@ -740,7 +740,7 @@ fn resolve_injection_field(
     Ok(resolved)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 #[derive(Clone, Copy)]
 enum ResolvedKind {
     Text,
@@ -748,7 +748,7 @@ enum ResolvedKind {
     Otp,
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve_login_totp(
     parsed: &palladin_credential::secret::ParsedSecret,
 ) -> Result<(String, ResolvedKind), InjectServiceError> {
@@ -794,7 +794,7 @@ fn resolve_login_totp(
     resolve_selected_field(parsed, "", Some(&candidate.id))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve_selected_field(
     parsed: &palladin_credential::secret::ParsedSecret,
     label: &str,
@@ -820,7 +820,7 @@ fn resolve_selected_field(
     Ok((selected.expose_for_authorized_operation().to_owned(), kind))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn preparation_failure(outcome: &str, live_forms: bool) -> Option<InjectServiceError> {
     Some(match outcome {
         "ready" => return None,
@@ -940,7 +940,7 @@ pub enum InjectServiceError {
     Runtime(#[from] RuntimeError),
     #[error(transparent)]
     Injection(InjectionError),
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[error(transparent)]
     Transport(NativeBrowserError),
 }
@@ -950,7 +950,7 @@ impl InjectServiceError {
     pub fn is_authorization_expired(&self) -> bool {
         match self {
             Self::AuthorizationExpired => true,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             Self::Transport(NativeBrowserError::AuthorizationExpired) => true,
             _ => false,
         }
@@ -985,7 +985,7 @@ mod tests {
     #[test]
     fn authorization_expiry_classification_includes_the_transport_boundary() {
         assert!(InjectServiceError::AuthorizationExpired.is_authorization_expired());
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             assert!(
                 InjectServiceError::Transport(NativeBrowserError::AuthorizationExpired)
