@@ -5,13 +5,13 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signer, SigningKey};
 use palladin_crypto::{
-    AgentEncryptionKeys, AgentEntrySubmission, Ed25519Identity, EncryptionIdentity, EnvelopeScope,
-    OrganizationApproverManifest, PinnedApproverTrust, RecipientKeyKind, RecipientPublicKey,
-    SubmissionAuthority, SubmissionBuildContext, SubmissionContent, SubmissionEntryType,
-    SubmissionError, SubmissionIdentity, SubmissionRecipient, SubmissionTarget, WrapperContext,
-    WrapperPurpose, X25519Identity, build_agent_submission, compute_key_fingerprint,
-    open_agent_submission, open_sealed_box, rewrap_agent_submission,
-    verify_approver_manifest_chain, verify_rewrap,
+    AgentEncryptionKeys, AgentEntrySubmission, AgentSigningAuthority, AgentSigningIdentity,
+    Ed25519Identity, EncryptionIdentity, EnvelopeScope, OrganizationApproverManifest,
+    PinnedApproverTrust, RecipientKeyKind, RecipientPublicKey, SubmissionAuthority,
+    SubmissionBuildContext, SubmissionContent, SubmissionEntryType, SubmissionError,
+    SubmissionIdentity, SubmissionRecipient, SubmissionTarget, WrapperContext, WrapperPurpose,
+    X25519Identity, build_agent_submission, compute_key_fingerprint, open_agent_submission,
+    open_sealed_box, rewrap_agent_submission, verify_approver_manifest_chain, verify_rewrap,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -162,6 +162,13 @@ fn agent_signing_public_key(fixture: &Value) -> [u8; 32] {
     .expect("32 bytes")
 }
 
+fn frozen(ed25519: &[u8; 32]) -> AgentSigningAuthority<'_> {
+    AgentSigningAuthority {
+        ed25519,
+        hybrid: None,
+    }
+}
+
 fn approver_authority<'a>(
     fixture: &Value,
     agent_key: &'a [u8; 32],
@@ -171,7 +178,7 @@ fn approver_authority<'a>(
     SubmissionAuthority {
         organization_id: organization(fixture),
         agent_id: uuid(&fixture["context"]["agentId"]),
-        agent_signing_public_key: agent_key,
+        agent_signing: frozen(agent_key),
         recipient: SubmissionRecipient::ApproverGroup {
             key_version,
             identity,
@@ -187,7 +194,7 @@ fn agent_authority<'a>(
     SubmissionAuthority {
         organization_id: organization(fixture),
         agent_id: uuid(&fixture["context"]["agentId"]),
-        agent_signing_public_key: agent_key,
+        agent_signing: frozen(agent_key),
         recipient: SubmissionRecipient::Agent {
             key_version: u32::try_from(fixture["context"]["agentKeyVersion"].as_u64().unwrap())
                 .unwrap(),
@@ -425,8 +432,8 @@ fn fixture_submissions_round_trip_and_open_for_agent_and_approver() {
         "transport encoding is canonical"
     );
     assert_eq!(second.to_value(), values[1]);
-    first.verify_agent_signature(&agent_key).unwrap();
-    second.verify_agent_signature(&agent_key).unwrap();
+    first.verify_agent_signature(frozen(&agent_key)).unwrap();
+    second.verify_agent_signature(frozen(&agent_key)).unwrap();
 
     for submission in [&first, &second] {
         let opened = open_agent_submission(
@@ -561,7 +568,7 @@ fn every_contract_negative_submission_case_fails_closed_with_its_code() {
         (
             "unknown transport schema",
             resign(
-                with("schema", json!("palladin.agent-entry-submission.v3")),
+                with("schema", json!("palladin.agent-entry-submission.v4")),
                 &keys,
             ),
             "unsupported-version",
@@ -1278,8 +1285,11 @@ fn every_contract_negative_rewrap_case_fails_closed_with_its_code() {
 fn built_submission_opens_for_agent_and_approver_and_rewraps_without_touching_the_payload() {
     let fixture = fixture();
     let keys = keys(&fixture);
-    let agent_signing = Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec())
-        .expect("Agent signing identity");
+    let agent_signing = AgentSigningIdentity::new(
+        Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec())
+            .expect("Agent signing identity"),
+        None,
+    );
     let agent_key = *agent_signing.public_key();
     let values = fixture["approverManifests"].as_array().unwrap();
     let legacy_pin_v1 = verify_chain(&fixture, &values[..1]).unwrap();
@@ -1481,8 +1491,10 @@ fn built_submission_opens_for_agent_and_approver_and_rewraps_without_touching_th
 fn builder_rejects_invalid_input_before_encryption() {
     let fixture = fixture();
     let keys = keys(&fixture);
-    let agent_signing =
-        Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap();
+    let agent_signing = AgentSigningIdentity::new(
+        Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap(),
+        None,
+    );
     let pin = verify_chain(
         &fixture,
         &fixture["approverManifests"].as_array().unwrap()[..1],
@@ -1615,7 +1627,10 @@ fn v2_sparse_custom_update_roundtrips_and_retains_authenticated_bindings() {
         open_agent_submission_v2,
     };
     let fixture = fixture();
-    let signing = Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap();
+    let signing = AgentSigningIdentity::new(
+        Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap(),
+        None,
+    );
     // New submissions are sealed only to keys published with the active suite.
     let agent_keys =
         AgentEncryptionKeys::new(EncryptionIdentity::generate().unwrap(), None).unwrap();
@@ -1712,7 +1727,10 @@ fn generated_v2_fixture_opens_cross_language_sparse_and_typed_values() {
     ))
     .unwrap();
     let keys = keys(&fixture);
-    let signing = Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap();
+    let signing = AgentSigningIdentity::new(
+        Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap(),
+        None,
+    );
     for value in fixture["submissions"].as_array().unwrap() {
         let submission = AgentEntrySubmission::from_value(value).unwrap();
         let opened = open_agent_submission_v2(
@@ -1748,8 +1766,10 @@ fn generated_v2_fixture_opens_cross_language_sparse_and_typed_values() {
 #[test]
 fn a_pending_v1_submission_opens_with_the_previous_key_and_rewraps_as_v2() {
     let fixture = fixture();
-    let agent_signing =
-        Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap();
+    let agent_signing = AgentSigningIdentity::new(
+        Ed25519Identity::from_seed(seed(&fixture, "agentEd25519Seed").to_vec()).unwrap(),
+        None,
+    );
     let pending = parse(&fixture["submissions"][0]).unwrap();
     let rotated = AgentEncryptionKeys::new(
         EncryptionIdentity::generate().unwrap(),
@@ -1787,7 +1807,7 @@ fn a_pending_v1_submission_opens_with_the_previous_key_and_rewraps_as_v2() {
     let agent = SubmissionAuthority {
         organization_id: organization(&fixture),
         agent_id: pending.identity.agent_id,
-        agent_signing_public_key: agent_signing.public_key(),
+        agent_signing: frozen(agent_signing.public_key()),
         recipient: SubmissionRecipient::Agent {
             key_version: current_version,
             keys: &rotated,

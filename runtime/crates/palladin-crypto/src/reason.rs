@@ -6,12 +6,12 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    CryptoError, Ed25519Identity, EncodedSuitePayload, EnvelopeBinding, EnvelopeDescriptor,
-    EnvelopePurpose, EnvelopeScope, PROTOCOL_VERSION, RecipientKeyKind, RecipientPublicKey,
-    SealedWrappedKey, VAULT_XCHACHA_V1, WrapperContext, WrapperPurpose, XChaChaVaultSuite,
+    AgentSigningIdentity, CryptoError, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose,
+    EnvelopeScope, PROTOCOL_VERSION, RecipientKeyKind, RecipientPublicKey, VAULT_XCHACHA_V1,
+    WrapperContext, WrapperPurpose, XChaChaVaultSuite,
 };
 
-const ENCRYPTED_REASON_SIGNATURE_PREFIX: &[u8] = b"PLDNV2SIG:ENCRYPTED-REASON:";
+const ENCRYPTED_REASON_CONTEXT: &str = "PLDNV2SIG:ENCRYPTED-REASON:";
 const MAXIMUM_REASON_PAYLOAD_BYTES: usize = 4_096;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -20,6 +20,11 @@ pub struct EncryptedReasonEnvelope {
     pub descriptor: EncryptedReasonDescriptor,
     pub encoded_suite_payload: String,
     pub wrapped_reason_dek: WrappedReasonDek,
+    /// The hybrid signing key that signed the reason; both absent in the frozen Ed25519 format.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_suite_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_signing_key_version: Option<u32>,
     pub agent_signature: String,
 }
 
@@ -108,7 +113,7 @@ struct ReasonPlaintext<'a> {
 pub fn encrypt_reason(
     reason: &str,
     context: EncryptedReasonContext,
-    signer: &Ed25519Identity,
+    signer: &AgentSigningIdentity,
 ) -> Result<EncryptedReasonEnvelope, CryptoError> {
     let reason = reason.trim();
     if reason.is_empty()
@@ -184,7 +189,15 @@ pub fn encrypt_reason(
     let payload_key = XChaChaVaultSuite::derive_key(dek.expose_secret(), &descriptor)?;
     let payload = XChaChaVaultSuite::seal(&payload_key, &plaintext, &descriptor_bytes)?;
     let wrapped = wrapper_context.seal(&dek, recipient)?;
-    let transcript = signature_transcript(&descriptor_bytes, &payload, wrapper_suite_id, &wrapped)?;
+    let signing_key = signer.structure_signing_key();
+    let transcript = encrypted_reason_signature_transcript(
+        signing_key,
+        &descriptor_bytes,
+        payload.as_bytes(),
+        wrapper_suite_id,
+        wrapped.as_bytes(),
+    )?;
+    let agent_signature = signer.sign_structure(ENCRYPTED_REASON_CONTEXT, &transcript)?;
 
     let serialized_scope = EncryptedReasonScope {
         organization_id: context.organization_id.to_string(),
@@ -230,34 +243,49 @@ pub fn encrypt_reason(
             },
             encoded_sealed_key_package: URL_SAFE_NO_PAD.encode(wrapped.as_bytes()),
         },
-        agent_signature: URL_SAFE_NO_PAD.encode(signer.sign(&transcript)),
+        signature_suite_id: signing_key.map(|(suite, _)| suite.to_owned()),
+        agent_signing_key_version: signing_key.map(|(_, key_version)| key_version),
+        agent_signature: URL_SAFE_NO_PAD.encode(agent_signature),
     })
 }
 
-fn signature_transcript(
+/// `context || u16be(2) || [u16be(len) || suite || u32be(keyVersion)] || descriptorAad ||
+/// payload || u16be(len) || wrapperSuiteId || wrapper`; the bracketed signing key is present only
+/// in the hybrid format (agent-structure-signatures v1).
+pub fn encrypted_reason_signature_transcript(
+    signing_key: Option<(&str, u32)>,
     descriptor: &[u8],
-    payload: &EncodedSuitePayload,
+    payload: &[u8],
     wrapper_suite_id: &str,
-    wrapper: &SealedWrappedKey,
+    wrapper: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let suite = wrapper_suite_id.as_bytes();
     let suite_length = u16::try_from(suite.len()).map_err(|_| CryptoError::InvalidLength)?;
     let mut transcript = Vec::with_capacity(
-        ENCRYPTED_REASON_SIGNATURE_PREFIX.len()
+        ENCRYPTED_REASON_CONTEXT.len()
             + 2
+            + 64
             + descriptor.len()
-            + payload.as_bytes().len()
+            + payload.len()
             + 2
             + suite.len()
-            + wrapper.as_bytes().len(),
+            + wrapper.len(),
     );
-    transcript.extend_from_slice(ENCRYPTED_REASON_SIGNATURE_PREFIX);
+    transcript.extend_from_slice(ENCRYPTED_REASON_CONTEXT.as_bytes());
     transcript.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    if let Some((signature_suite_id, key_version)) = signing_key {
+        let signature_suite = signature_suite_id.as_bytes();
+        let length =
+            u16::try_from(signature_suite.len()).map_err(|_| CryptoError::InvalidLength)?;
+        transcript.extend_from_slice(&length.to_be_bytes());
+        transcript.extend_from_slice(signature_suite);
+        transcript.extend_from_slice(&key_version.to_be_bytes());
+    }
     transcript.extend_from_slice(descriptor);
-    transcript.extend_from_slice(payload.as_bytes());
+    transcript.extend_from_slice(payload);
     transcript.extend_from_slice(&suite_length.to_be_bytes());
     transcript.extend_from_slice(suite);
-    transcript.extend_from_slice(wrapper.as_bytes());
+    transcript.extend_from_slice(wrapper);
     Ok(transcript)
 }
 
@@ -267,7 +295,14 @@ mod tests {
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 
     use super::*;
-    use crate::EncryptionIdentity;
+    use crate::{
+        AgentSigningAuthority, Ed25519Identity, EncodedSuitePayload, EncryptionIdentity,
+        HybridSigningIdentity, hybrid_signing::verify_agent_structure,
+    };
+
+    fn frozen_signer() -> AgentSigningIdentity {
+        AgentSigningIdentity::new(Ed25519Identity::from_seed(vec![9; 32]).unwrap(), None)
+    }
 
     fn context(recipient: &EncryptionIdentity) -> EncryptedReasonContext {
         EncryptedReasonContext {
@@ -289,7 +324,7 @@ mod tests {
 
     #[test]
     fn wire_envelope_omits_absent_scope_fields_instead_of_sending_null() {
-        let signer = Ed25519Identity::from_seed(vec![9; 32]).unwrap();
+        let signer = frozen_signer();
         let recipient = EncryptionIdentity::generate().unwrap();
         let envelope = encrypt_reason("reason", context(&recipient), &signer).unwrap();
         let json = serde_json::to_value(&envelope).unwrap();
@@ -303,7 +338,7 @@ mod tests {
     fn reason_seals_to_the_published_suite_and_never_to_a_legacy_key() {
         assert_reason_round_trips(&EncryptionIdentity::generate().unwrap());
         let legacy = EncryptionIdentity::from_legacy_storage(vec![7; 32]).unwrap();
-        let signer = Ed25519Identity::from_seed(vec![9; 32]).unwrap();
+        let signer = frozen_signer();
         assert_eq!(
             encrypt_reason("reason", context(&legacy), &signer),
             Err(CryptoError::KeyMigrationPending)
@@ -311,7 +346,7 @@ mod tests {
     }
 
     fn assert_reason_round_trips(recipient: &EncryptionIdentity) {
-        let signer = Ed25519Identity::from_seed(vec![9; 32]).unwrap();
+        let signer = frozen_signer();
         let context = context(recipient);
         let canary = "Need access to the synthetic credential";
         let envelope = encrypt_reason(canary, context.clone(), &signer).unwrap();
@@ -379,7 +414,9 @@ mod tests {
         let plaintext_matches = plaintext.expose_secret() == expected_bytes;
         assert!(plaintext_matches, "decrypted reason fixture diverged");
 
-        let mut transcript = ENCRYPTED_REASON_SIGNATURE_PREFIX.to_vec();
+        assert_eq!(envelope.signature_suite_id, None);
+        assert_eq!(envelope.agent_signing_key_version, None);
+        let mut transcript = ENCRYPTED_REASON_CONTEXT.as_bytes().to_vec();
         transcript.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
         transcript.extend_from_slice(&descriptor_bytes);
         transcript.extend_from_slice(payload.as_bytes());
@@ -398,7 +435,7 @@ mod tests {
     #[test]
     fn current_reason_contract_rejects_wrong_recipient_and_oversize_reason() {
         let recipient = EncryptionIdentity::generate().unwrap();
-        let signer = Ed25519Identity::from_seed(vec![9; 32]).unwrap();
+        let signer = frozen_signer();
         let mut invalid = context(&recipient);
         invalid.recipient_agent_message_key_fingerprint = [1; 32];
         assert_eq!(
@@ -409,5 +446,118 @@ mod tests {
             encrypt_reason(&"x".repeat(4_096), context(&recipient), &signer),
             Err(CryptoError::InvalidLength)
         );
+    }
+
+    #[test]
+    fn hybrid_agent_signs_the_reason_with_its_registered_hybrid_key() {
+        let recipient = EncryptionIdentity::generate().unwrap();
+        let ed25519 = Ed25519Identity::from_seed(vec![9; 32]).unwrap();
+        let ed25519_public_key = *ed25519.public_key();
+        let signer =
+            AgentSigningIdentity::new(ed25519, Some(HybridSigningIdentity::generate().unwrap()));
+        let envelope = encrypt_reason("reason", context(&recipient), &signer).unwrap();
+        let json = serde_json::to_value(&envelope).unwrap();
+        assert_eq!(json["signatureSuiteId"], "palladin-ed25519-mldsa65-v1");
+        assert_eq!(json["agentSigningKeyVersion"], 2);
+        let signature = URL_SAFE_NO_PAD.decode(&envelope.agent_signature).unwrap();
+        assert_eq!(signature.len(), 3373);
+
+        let descriptor_bytes = reason_descriptor_bytes(&envelope);
+        let payload = URL_SAFE_NO_PAD
+            .decode(&envelope.encoded_suite_payload)
+            .unwrap();
+        let wrapper = URL_SAFE_NO_PAD
+            .decode(&envelope.wrapped_reason_dek.encoded_sealed_key_package)
+            .unwrap();
+        let transcript = |signing_key| {
+            encrypted_reason_signature_transcript(
+                signing_key,
+                &descriptor_bytes,
+                &payload,
+                recipient.suite_id(),
+                &wrapper,
+            )
+            .unwrap()
+        };
+        let publication = signer.hybrid().unwrap().publication();
+        let authority = AgentSigningAuthority {
+            ed25519: &ed25519_public_key,
+            hybrid: Some(&publication),
+        };
+        let versioned = Some(("palladin-ed25519-mldsa65-v1", 2));
+        verify_agent_structure(
+            authority,
+            versioned,
+            &signature,
+            ENCRYPTED_REASON_CONTEXT,
+            &transcript(versioned),
+        )
+        .expect("hybrid reason");
+        // The signing key is bound: the frozen layout, another version or no hybrid key fail.
+        for (authority, versioned, transcript) in [
+            (authority, None, transcript(None)),
+            (
+                authority,
+                Some(("palladin-ed25519-mldsa65-v1", 1)),
+                transcript(Some(("palladin-ed25519-mldsa65-v1", 1))),
+            ),
+            (
+                authority,
+                Some(("palladin-ed25519-v1", 2)),
+                transcript(Some(("palladin-ed25519-v1", 2))),
+            ),
+            (
+                AgentSigningAuthority {
+                    ed25519: &ed25519_public_key,
+                    hybrid: None,
+                },
+                versioned,
+                transcript(versioned),
+            ),
+        ] {
+            assert!(
+                verify_agent_structure(
+                    authority,
+                    versioned,
+                    &signature,
+                    ENCRYPTED_REASON_CONTEXT,
+                    &transcript
+                )
+                .is_err()
+            );
+        }
+    }
+
+    fn reason_descriptor_bytes(envelope: &EncryptedReasonEnvelope) -> Vec<u8> {
+        let fingerprint: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&envelope.descriptor.binding.recipient_key_fingerprint)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let context = context(&EncryptionIdentity::generate().unwrap());
+        EnvelopeDescriptor {
+            protocol_version: PROTOCOL_VERSION,
+            crypto_suite_id: VAULT_XCHACHA_V1.to_owned(),
+            purpose: EnvelopePurpose::EncryptedReason,
+            scope: EnvelopeScope {
+                organization_id: *context.organization_id.as_bytes(),
+                vault_id: *context.vault_id.as_bytes(),
+                entry_id: Some(*context.entry_id.as_bytes()),
+                grant_or_request_id: Some(*context.grant_request_id.as_bytes()),
+                agent_id: Some(*context.agent_id.as_bytes()),
+                member_id: None,
+            },
+            resource_revision: 1,
+            key_version: 1,
+            member_key_generation: Some(4),
+            binding: EnvelopeBinding::Reason {
+                wrapper_suite_id: envelope.descriptor.binding.wrapper_suite_id.clone(),
+                agent_message_key_version: 4,
+                recipient_vault_message_key_fingerprint: fingerprint,
+                requested_methods: 1,
+            },
+        }
+        .canonical_aad()
+        .unwrap()
     }
 }

@@ -10,13 +10,13 @@
     "ed25519": {
       "signatureSuiteId": "palladin-ed25519-v1",
       "keyVersion": 1,
-      "role": "Signs only the structures that have not migrated to a hybrid schema (AgentEntrySubmission, EncryptedReason, producer signatures, the encryption key rotation statement) and the continuity statement of its hybrid successor. Never authenticates a versioned request.",
-      "retirement": "Retired together with the hybrid migration of those structures."
+      "role": "Signs the continuity statement of its hybrid successor and, only until the Agent registers that successor, the frozen formats of agent-structure-signatures/v1 (AgentEntrySubmission v1/v2, EncryptedReason without signatureSuiteId, the encryption key rotation statement v1). Never authenticates a versioned request.",
+      "retirement": "Read-only once the hybrid key is registered: it verifies the frozen objects accepted before the rotation and signs nothing new."
     },
     "hybrid": {
       "signatureSuiteId": "palladin-ed25519-mldsa65-v1",
       "keyVersion": 2,
-      "role": "Authenticates every request with format version 2 and signs the Agent's local profile. Never signs a frozen Ed25519 structure.",
+      "role": "Authenticates every request with format version 2, signs the Agent's local profile and every hybrid format of agent-structure-signatures/v1. Never signs a frozen Ed25519 structure.",
       "generation": "A fresh key pair. Its Ed25519 component must differ from the Agent's Ed25519 key (RFC 10073 Section 9.3)."
     }
   },

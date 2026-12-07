@@ -398,7 +398,10 @@ fn approver_password(body: &Value, approver_seed: &str, key_version: u32) -> Str
         &SubmissionAuthority {
             organization_id: Uuid::parse_str(ORGANIZATION_ID).unwrap(),
             agent_id: Uuid::parse_str(AGENT_ID).unwrap(),
-            agent_signing_public_key: signing.public_key(),
+            agent_signing: palladin_crypto::AgentSigningAuthority {
+                ed25519: signing.public_key(),
+                hybrid: None,
+            },
             recipient: SubmissionRecipient::ApproverGroup {
                 key_version,
                 identity: &approver,
@@ -1117,7 +1120,10 @@ fn approver_payload(body: &Value) -> Value {
         &SubmissionAuthority {
             organization_id: Uuid::parse_str(ORGANIZATION_ID).unwrap(),
             agent_id: Uuid::parse_str(AGENT_ID).unwrap(),
-            agent_signing_public_key: signing.public_key(),
+            agent_signing: palladin_crypto::AgentSigningAuthority {
+                ed25519: signing.public_key(),
+                hybrid: None,
+            },
             recipient: SubmissionRecipient::ApproverGroup {
                 key_version: 1,
                 identity: &approver,
@@ -2679,7 +2685,10 @@ fn open_captured_body(body: &Value) -> palladin_crypto::OpenedSubmissionV2 {
         &SubmissionAuthority {
             organization_id: Uuid::parse_str(ORGANIZATION_ID).unwrap(),
             agent_id: Uuid::parse_str(AGENT_ID).unwrap(),
-            agent_signing_public_key: signing.public_key(),
+            agent_signing: palladin_crypto::AgentSigningAuthority {
+                ed25519: signing.public_key(),
+                hybrid: None,
+            },
             recipient: SubmissionRecipient::ApproverGroup {
                 key_version: 1,
                 identity: &approver,

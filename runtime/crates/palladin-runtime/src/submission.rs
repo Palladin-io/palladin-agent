@@ -7,9 +7,10 @@ use palladin_core::public_store::PublicApproverTrustAnchor;
 use palladin_core::terminal::shorten_identifier;
 use palladin_credential::generator::{PasswordPolicy, PasswordPolicyError, generate_password};
 use palladin_crypto::{
-    AgentEntrySubmission, OrganizationApproverManifest, PinnedApproverTrust, RecipientPublicKey,
-    SubmissionAuthority, SubmissionBuildContext, SubmissionContent, SubmissionEntryType,
-    SubmissionError, SubmissionIdentity, SubmissionKind, SubmissionRecipient, SubmissionTarget,
+    AgentEntrySubmission, AgentSigningAuthority, HybridSigningIdentity,
+    OrganizationApproverManifest, PinnedApproverTrust, RecipientPublicKey, SubmissionAuthority,
+    SubmissionBuildContext, SubmissionContent, SubmissionEntryType, SubmissionError,
+    SubmissionIdentity, SubmissionKind, SubmissionRecipient, SubmissionTarget,
     approver_reintroduction_candidate, build_agent_submission, open_agent_submission,
     reintroduce_approver_manifest, rewrap_agent_submission, verify_approver_manifest_chain,
 };
@@ -567,13 +568,20 @@ impl RuntimeSession<'_> {
         if submission.identity.submission_id != requested {
             return Err(RuntimeError::Submission(SubmissionError::ContextMismatch));
         }
-        let signing_public_key = self.agent_signing_public_key()?;
+        let signing = self
+            .profile_signing
+            .as_ref()
+            .ok_or(RuntimeError::IntegrityViolation)?;
+        let hybrid = signing.hybrid().map(HybridSigningIdentity::publication);
         let opened = open_agent_submission(
             &submission,
             &SubmissionAuthority {
                 organization_id: current.pin.organization_id,
                 agent_id: self.agent_uuid()?,
-                agent_signing_public_key: &signing_public_key,
+                agent_signing: AgentSigningAuthority {
+                    ed25519: signing.public_key(),
+                    hybrid: hybrid.as_ref(),
+                },
                 recipient: SubmissionRecipient::Agent {
                     key_version: current.agent_key_version,
                     keys: &self.encryption,
@@ -949,13 +957,6 @@ impl RuntimeSession<'_> {
             .as_deref()
             .ok_or(RuntimeError::MissingAgentId)
             .and_then(parse_uuid)
-    }
-
-    fn agent_signing_public_key(&self) -> Result<[u8; 32], RuntimeError> {
-        self.profile_signing
-            .as_ref()
-            .map(|signing| *signing.public_key())
-            .ok_or(RuntimeError::IntegrityViolation)
     }
 }
 

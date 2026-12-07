@@ -113,7 +113,7 @@ command with no MCP path. The pin is bound into the signed profile and its secur
 a rolled-back or substituted pin fails integrity verification.
 
 Each submission uses a fresh random DEK and nonce, an identity-bound AAD, and DEK
-wraps for this Agent and the pinned approver key, signed with the Agent's Ed25519 key.
+wraps for this Agent and the pinned approver key, signed with the Agent's hybrid key (schema v3) or, before it is registered, its Ed25519 key.
 A POST is sent once; an ambiguous result is reconciled by the Agent-chosen submission
 ID, never by resending different bytes. `palladin submit update --type credential|key` reads the
 expected revision only from the side-effect-free `submission-target` endpoint, never from
@@ -145,7 +145,7 @@ consent, lock/logout revocation, cancellation, output limits or disconnection ch
 - Public files contain only the host, opaque credential references, Agent ID, public keys, signatures, and integrity commitments.
 - A cross-process transaction lock serializes recovery, keychain mutation, and public commits for all profiles.
 - The secure store holds a small registry trust root. Registry and config digests plus the Agent's profile binding signature (Ed25519 for profile schema 3, the hybrid signing key for schema 4) are verified before any private identity or organization credential is read.
-- Request signing (CVT-690): browser pairing creates a hybrid `palladin-ed25519-mldsa65-v1` signing key (signing key version 2) next to Ed25519, registers it with an Ed25519 continuity signature and signs every request with X-Agent-Signature v2 (domain, version, suite and Agent or pairing id in the signed transcript). An active API-key Agent registers such a key on the next `status` or session (`POST /api/agent/signing-key`); the key is stored before registration so an interrupted rotation retries with it, and the profile moves to schema 4 only after the backend accepted it. The backend then rejects the unversioned format for that Agent. The Ed25519 key keeps signing submissions, encrypted reasons and other structures that have not migrated. `contracts/agent-request-signature/v2/fixture.json` is the shared interop fixture.
+- Request signing (CVT-690): browser pairing creates a hybrid `palladin-ed25519-mldsa65-v1` signing key (signing key version 2) next to Ed25519, registers it with an Ed25519 continuity signature and signs every request with X-Agent-Signature v2 (domain, version, suite and Agent or pairing id in the signed transcript). An active API-key Agent registers such a key on the next `status` or session (`POST /api/agent/signing-key`); the key is stored before registration so an interrupted rotation retries with it, and the profile moves to schema 4 only after the backend accepted it. The backend then rejects the unversioned format for that Agent. Once the hybrid key is registered it also signs submissions (schema v3), encrypted reasons and the encryption key rotation statement (palladin-protocol `agent-structure-signatures/v1`); the Ed25519 key then signs nothing new and only verifies the Agent's own submissions from before the rotation. An Agent without a hybrid key keeps the frozen Ed25519 formats. `contracts/agent-request-signature/v2/fixture.json` and `contracts/agent-structure-signatures/v1/fixture.json` are the shared interop fixtures.
 
 ## Secret input and storage
 

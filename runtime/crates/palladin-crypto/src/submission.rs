@@ -25,20 +25,25 @@ pub use v2::{
 };
 
 use crate::{
-    AgentEncryptionKeys, DecryptedCredential, Ed25519Identity, EncryptionIdentity, EnvelopeScope,
-    PROTOCOL_VERSION, RecipientKeyKind, RecipientPublicKey, SignatureProfile, WrapperContext,
-    WrapperPurpose, WrapperSuite, compute_key_fingerprint, key_wrapper::OpenError,
-    verify_domain_signature,
+    AgentEncryptionKeys, AgentSigningAuthority, AgentSigningIdentity, DecryptedCredential,
+    EncryptionIdentity, EnvelopeScope, PROTOCOL_VERSION, RecipientKeyKind, RecipientPublicKey,
+    SIGNATURE_SUITE_ED25519_V1, SignatureProfile, SignatureSuite, WrapperContext, WrapperPurpose,
+    WrapperSuite, compute_key_fingerprint, hybrid_signing::verify_agent_structure,
+    key_wrapper::OpenError, verify_domain_signature,
 };
 
 const CONTRACT_VERSION: u64 = 1;
 const SUBMISSION_SCHEMA_V1: &str = "palladin.agent-entry-submission.v1";
 /// Successor that names the suite of each wrapped DEK (key-wrapper recipient key publication).
 const SUBMISSION_SCHEMA_V2: &str = "palladin.agent-entry-submission.v2";
+/// Successor signed by the Agent's hybrid key; names the signing key inside the signed bytes.
+const SUBMISSION_SCHEMA_V3: &str = "palladin.agent-entry-submission.v3";
+const SUBMISSION_CONTEXT: &str = "PLDNSUB1SIG:AGENT-SUBMISSION:";
 const PAYLOAD_SCHEMA: &str = "palladin.agent-submission-payload.v1";
 const MANIFEST_SCHEMA_V1: &str = "palladin.organization-approver-manifest.v1";
 const MANIFEST_SCHEMA_V2: &str = "palladin.organization-approver-manifest.v2";
 const SUBMISSION_SUITE_FIELDS: [&str; 2] = ["agentWrappedDekSuiteId", "approverWrappedDekSuiteId"];
+const SUBMISSION_SIGNING_FIELDS: [&str; 2] = ["signatureSuiteId", "agentSigningKeyVersion"];
 const PAYLOAD_AAD_PREFIX: &[u8] = b"PLDNSUB1AAD";
 const IDENTITY_HASH_PREFIX: &[u8] = b"PLDNSUB1ID";
 const NONCE_BYTES: usize = 24;
@@ -350,10 +355,12 @@ pub struct AgentEntrySubmission {
     /// Signed suites of the two wrapped DEKs; absent on v1 submissions, which use the legacy
     /// suite for both.
     wrapped_dek_suites: Option<(WrapperSuite, WrapperSuite)>,
+    /// The signing key a v3 submission names; absent on the frozen Ed25519 schemas.
+    signing_key: Option<(SignatureSuite, u32)>,
     encoded_payload: Vec<u8>,
     agent_wrapped_dek: Vec<u8>,
     approver_wrapped_dek: Vec<u8>,
-    agent_signature: [u8; 64],
+    agent_signature: Vec<u8>,
 }
 
 impl std::fmt::Debug for AgentEntrySubmission {
@@ -373,8 +380,19 @@ impl AgentEntrySubmission {
     /// non-canonical encodings are rejected before any signature or key is used.
     pub fn from_value(value: &Value) -> Result<Self, SubmissionError> {
         let object = value.as_object().ok_or(SubmissionError::InvalidField)?;
-        let successor = object.get("schema").and_then(Value::as_str) == Some(SUBMISSION_SCHEMA_V2);
-        if successor {
+        let schema = object.get("schema").and_then(Value::as_str);
+        let hybrid = schema == Some(SUBMISSION_SCHEMA_V3);
+        let successor = hybrid || schema == Some(SUBMISSION_SCHEMA_V2);
+        if hybrid {
+            let required = [
+                TRANSPORT_FIELDS.as_slice(),
+                &SUBMISSION_SUITE_FIELDS,
+                &SUBMISSION_SIGNING_FIELDS,
+            ]
+            .concat();
+            check_fields(object, &required, &[])?;
+            check_header(object, SUBMISSION_SCHEMA_V3)?;
+        } else if successor {
             let required = [TRANSPORT_FIELDS.as_slice(), &SUBMISSION_SUITE_FIELDS].concat();
             check_fields(object, &required, &[])?;
             check_header(object, SUBMISSION_SCHEMA_V2)?;
@@ -382,6 +400,16 @@ impl AgentEntrySubmission {
             check_fields(object, &TRANSPORT_FIELDS, &[])?;
             check_header(object, SUBMISSION_SCHEMA_V1)?;
         }
+        let signing_key = hybrid
+            .then(|| {
+                // An Ed25519 Agent keeps the frozen schemas; v3 always names a hybrid suite.
+                let suite = SignatureSuite::from_id(text(object, "signatureSuiteId")?)
+                    .ok()
+                    .filter(|suite| suite.id() != SIGNATURE_SUITE_ED25519_V1)
+                    .ok_or(SubmissionError::UnsupportedVersion)?;
+                Ok::<_, SubmissionError>((suite, positive_u32(object, "agentSigningKeyVersion")?))
+            })
+            .transpose()?;
         let wrapped_dek_suites = successor
             .then(|| {
                 Ok::<_, SubmissionError>((
@@ -413,7 +441,11 @@ impl AgentEntrySubmission {
             "encodedApproverWrappedDek",
             approver_suite.package_bytes(),
         )?;
-        let agent_signature = base64_array(object, "agentSignature")?;
+        let agent_signature = base64_exact(
+            object,
+            "agentSignature",
+            signing_key.map_or(64, |(suite, _)| suite.signature_bytes()),
+        )?;
         let encoded_payload =
             base64_bounded(object, "encodedPayload", MAX_TRANSPORT_PAYLOAD_BYTES)?;
         if encoded_payload.len() < NONCE_BYTES + TAG_BYTES {
@@ -482,6 +514,7 @@ impl AgentEntrySubmission {
             approver_message_key_fingerprint,
             approver_manifest_revision,
             wrapped_dek_suites,
+            signing_key,
             encoded_payload,
             agent_wrapped_dek,
             approver_wrapped_dek,
@@ -505,7 +538,7 @@ impl AgentEntrySubmission {
         if let Value::Object(object) = &mut value {
             object.insert(
                 "agentSignature".into(),
-                json!(URL_SAFE_NO_PAD.encode(self.agent_signature)),
+                json!(URL_SAFE_NO_PAD.encode(&self.agent_signature)),
             );
         }
         value
@@ -526,6 +559,11 @@ impl AgentEntrySubmission {
             None => {
                 object.insert("schema".into(), json!(SUBMISSION_SCHEMA_V1));
             }
+        }
+        if let Some((suite, key_version)) = self.signing_key {
+            object.insert("schema".into(), json!(SUBMISSION_SCHEMA_V3));
+            object.insert("signatureSuiteId".into(), json!(suite.id()));
+            object.insert("agentSigningKeyVersion".into(), json!(key_version));
         }
         object.insert(
             "submissionRevision".into(),
@@ -564,19 +602,36 @@ impl AgentEntrySubmission {
         value
     }
 
+    /// Verifies a frozen v1/v2 submission with the Agent's Ed25519 key and a v3 submission only
+    /// with the registered hybrid key it names. Approver clients additionally reject frozen
+    /// schemas once the Agent's hybrid key is registered; the Agent opens its own either way.
     pub fn verify_agent_signature(
         &self,
-        agent_signing_public_key: &[u8; 32],
+        authority: AgentSigningAuthority<'_>,
     ) -> Result<(), SubmissionError> {
-        let canonical = canonical_json(&self.unsigned_value())?;
-        verify_domain_signature(
-            SignatureProfile::AgentSubmission,
-            PROTOCOL_VERSION,
-            &canonical,
-            agent_signing_public_key,
+        verify_agent_structure(
+            authority,
+            self.signing_key
+                .map(|(suite, version)| (suite.id(), version)),
             &self.agent_signature,
+            SUBMISSION_CONTEXT,
+            &self.signature_input()?,
         )
         .map_err(|_| SubmissionError::InvalidAgentSignature)
+    }
+
+    /// Name of the signing key a v3 submission carries; `None` for the frozen schemas.
+    #[must_use]
+    pub fn signing_key(&self) -> Option<(&'static str, u32)> {
+        self.signing_key
+            .map(|(suite, key_version)| (suite.id(), key_version))
+    }
+
+    fn signature_input(&self) -> Result<Vec<u8>, SubmissionError> {
+        let mut input = SUBMISSION_CONTEXT.as_bytes().to_vec();
+        input.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        input.extend_from_slice(&canonical_json(&self.unsigned_value())?);
+        Ok(input)
     }
 
     fn wrapper_context(
@@ -636,8 +691,8 @@ pub enum SubmissionRecipient<'a> {
 pub struct SubmissionAuthority<'a> {
     pub organization_id: Uuid,
     pub agent_id: Uuid,
-    /// The authoring Agent's Ed25519 key from the Agent directory or the Agent's own profile.
-    pub agent_signing_public_key: &'a [u8; 32],
+    /// The authoring Agent's signing keys from the Agent directory or the Agent's own profile.
+    pub agent_signing: AgentSigningAuthority<'a>,
     pub recipient: SubmissionRecipient<'a>,
 }
 
@@ -1079,7 +1134,7 @@ pub struct SubmissionBuildContext<'a> {
     pub agent_access_epoch: u64,
     pub agent_key_version: u32,
     pub agent_encryption_key: &'a RecipientPublicKey,
-    pub agent_signing: &'a Ed25519Identity,
+    pub agent_signing: &'a AgentSigningIdentity,
     pub approver: &'a PinnedApproverTrust,
 }
 
@@ -1129,16 +1184,20 @@ pub fn rewrap_agent_submission(
     current_access_epoch: u64,
     current_agent_key_version: u32,
     agent_keys: &AgentEncryptionKeys,
-    agent_signing: &Ed25519Identity,
+    agent_signing: &AgentSigningIdentity,
     approver: &PinnedApproverTrust,
 ) -> Result<AgentEntrySubmission, SubmissionError> {
     if approver.key_version <= stored.approver_key_version {
         return Err(SubmissionError::RecipientKeyMismatch);
     }
+    let hybrid = agent_signing.hybrid().map(|hybrid| hybrid.publication());
     let authority = SubmissionAuthority {
         organization_id: approver.organization_id,
         agent_id,
-        agent_signing_public_key: agent_signing.public_key(),
+        agent_signing: AgentSigningAuthority {
+            ed25519: agent_signing.public_key(),
+            hybrid: hybrid.as_ref(),
+        },
         recipient: SubmissionRecipient::Agent {
             key_version: current_agent_key_version,
             keys: agent_keys,
@@ -1183,6 +1242,10 @@ pub fn verify_rewrap(
     if candidate.encoded_payload != stored.encoded_payload || candidate.identity != stored.identity
     {
         return Err(SubmissionError::RewrapChangedPayload);
+    }
+    // A re-wrap may move a frozen Ed25519 submission to the hybrid schema, never back.
+    if stored.signing_key.is_some() && candidate.signing_key.is_none() {
+        return Err(SubmissionError::InvalidAgentSignature);
     }
     Ok(())
 }
@@ -1266,7 +1329,7 @@ fn open_dek<'a>(
     submission: &AgentEntrySubmission,
     authority: &SubmissionAuthority<'a>,
 ) -> Result<(SecretBox<[u8; 32]>, &'a EncryptionIdentity), SubmissionError> {
-    submission.verify_agent_signature(authority.agent_signing_public_key)?;
+    submission.verify_agent_signature(authority.agent_signing)?;
     if submission.identity.organization_id != authority.organization_id
         || submission.identity.agent_id != authority.agent_id
     {
@@ -1376,7 +1439,7 @@ fn seal_revision(
     agent_access_epoch: u64,
     agent_key_version: u32,
     agent_encryption_key: &RecipientPublicKey,
-    agent_signing: &Ed25519Identity,
+    agent_signing: &AgentSigningIdentity,
     approver: &PinnedApproverTrust,
 ) -> Result<AgentEntrySubmission, SubmissionError> {
     let approver_key = &approver.message_public_key;
@@ -1400,7 +1463,15 @@ fn seal_revision(
         encoded_payload,
         agent_wrapped_dek: Vec::new(),
         approver_wrapped_dek: Vec::new(),
-        agent_signature: [0; 64],
+        signing_key: agent_signing
+            .structure_signing_key()
+            .map(|(suite, key_version)| {
+                SignatureSuite::from_id(suite)
+                    .map(|suite| (suite, key_version))
+                    .map_err(|_| SubmissionError::InvalidInput)
+            })
+            .transpose()?,
+        agent_signature: Vec::new(),
     };
     let wrap = |kind, recipient: &RecipientPublicKey, submission: &AgentEntrySubmission| {
         submission
@@ -1425,12 +1496,12 @@ fn seal_revision(
 
 fn sign_submission(
     submission: &mut AgentEntrySubmission,
-    agent_signing: &Ed25519Identity,
+    agent_signing: &AgentSigningIdentity,
 ) -> Result<(), SubmissionError> {
-    let mut input = SignatureProfile::AgentSubmission.domain_prefix().to_vec();
-    input.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
-    input.extend_from_slice(&canonical_json(&submission.unsigned_value())?);
-    submission.agent_signature = agent_signing.sign(&input);
+    let input = submission.signature_input()?;
+    submission.agent_signature = agent_signing
+        .sign_structure(SUBMISSION_CONTEXT, &input)
+        .map_err(|_| SubmissionError::InvalidInput)?;
     Ok(())
 }
 
@@ -1701,10 +1772,13 @@ mod builder_vector_tests {
                 .unwrap()
         );
 
-        let signing = Ed25519Identity::from_seed(input(&fixture, "agentEd25519Seed")).unwrap();
+        let signing = AgentSigningIdentity::new(
+            crate::Ed25519Identity::from_seed(input(&fixture, "agentEd25519Seed")).unwrap(),
+            None,
+        );
         for value in fixture["submissions"].as_array().unwrap() {
             let mut resigned = AgentEntrySubmission::from_value(value).unwrap();
-            resigned.agent_signature = [0; 64];
+            resigned.agent_signature = Vec::new();
             sign_submission(&mut resigned, &signing).unwrap();
             assert_eq!(
                 resigned.to_value(),

@@ -2032,9 +2032,16 @@ async fn generated_submission_pins_the_approver_in_signed_profile_and_never_reve
         .expect("base64")
         .try_into()
         .expect("32 bytes");
-    // The active Agent moved its request signing key to the hybrid suite (profile schema 4);
-    // the submission below is still signed by the Ed25519 key its schema names.
+    // The active Agent moved its signing key to the hybrid suite (profile schema 4), so the
+    // submission below is schema v3 signed by that key; its Ed25519 key no longer verifies it.
     assert!(session.config().is_hybrid());
+    let hybrid_key = session.config().signing_key.clone().expect("hybrid key");
+    let hybrid_publication = palladin_crypto::SigningKeyPublication {
+        signature_suite_id: hybrid_key.signature_suite_id,
+        key_kind: palladin_crypto::AGENT_SIGNING_KEY_KIND,
+        key_version: hybrid_key.key_version,
+        public_key: hybrid_key.public_key,
+    };
     let result = session
         .submit_entry(
             request,
@@ -2056,17 +2063,53 @@ async fn generated_submission_pins_the_approver_in_signed_profile_and_never_reve
         post.to_ascii_lowercase()
             .contains("\r\nx-agent-signature-version: 2\r\n")
     );
+    let rotation: serde_json::Value = serde_json::from_str(
+        requests
+            .lock()
+            .expect("requests")
+            .iter()
+            .find(|request| request.starts_with("POST /api/agent/encryption-key "))
+            .expect("encryption key rotation")
+            .split_once("\r\n\r\n")
+            .expect("body")
+            .1,
+    )
+    .expect("rotation JSON");
+    // The session rotated the signing key first, so the rotation statement is hybrid (v2).
+    assert_eq!(rotation["signatureSuiteId"], "palladin-ed25519-mldsa65-v1");
+    assert_eq!(
+        rotation["keyBindingSignature"]
+            .as_str()
+            .expect("signature")
+            .len(),
+        4498
+    );
     let approver = approver_message_key(1);
     let submission = AgentEntrySubmission::from_value(
         &serde_json::from_str(post.split_once("\r\n\r\n").expect("body").1).expect("JSON"),
     )
     .expect("strict transport");
+    assert_eq!(
+        submission.signing_key(),
+        Some(("palladin-ed25519-mldsa65-v1", 2))
+    );
+    assert!(
+        submission
+            .verify_agent_signature(palladin_crypto::AgentSigningAuthority {
+                ed25519: &signing_public_key,
+                hybrid: None,
+            })
+            .is_err()
+    );
     let opened = open_agent_submission(
         &submission,
         &SubmissionAuthority {
             organization_id: submission.identity.organization_id,
             agent_id: submission.identity.agent_id,
-            agent_signing_public_key: &signing_public_key,
+            agent_signing: palladin_crypto::AgentSigningAuthority {
+                ed25519: &signing_public_key,
+                hybrid: Some(&hybrid_publication),
+            },
             recipient: SubmissionRecipient::ApproverGroup {
                 key_version: 1,
                 identity: &approver,

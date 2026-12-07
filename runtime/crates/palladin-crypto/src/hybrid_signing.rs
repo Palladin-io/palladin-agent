@@ -1,15 +1,17 @@
 //! The hybrid Agent signing key (signature-suite v1 key kind 2, keyVersion 2) and the statements
-//! it and the frozen Ed25519 key sign. The Ed25519 key keeps signing every structure that has not
-//! migrated to a hybrid schema; the hybrid key authenticates requests and the local profile.
+//! it and the frozen Ed25519 key sign. Once registered, the hybrid key signs requests, the local
+//! profile and every Agent structure (palladin-protocol agent-structure-signatures/v1); the
+//! Ed25519 key then signs nothing new and only verifies objects accepted before the rotation.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signature, VerifyingKey};
 use secrecy::{ExposeSecret, SecretSlice};
 use zeroize::Zeroize;
 
 use crate::{
-    CryptoError, Ed25519Identity, PinnedSigningKey, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
-    SIGNATURE_SUITE_ED25519_V1, SigningKeyPublication, sign_with_suite, signing_public_key,
-    verify_with_suite,
+    CryptoError, Ed25519Identity, EncryptionIdentity, PinnedSigningKey, RecipientKeyKind,
+    SIGNATURE_SUITE_ED25519_MLDSA65_V1, SIGNATURE_SUITE_ED25519_V1, SigningKeyPublication,
+    encryption_key_rotation_statement, sign_with_suite, signing_public_key, verify_with_suite,
 };
 
 pub const AGENT_SIGNING_KEY_KIND: u16 = 2;
@@ -147,6 +149,167 @@ impl AgentSigningIdentity {
     pub fn set_hybrid(&mut self, hybrid: HybridSigningIdentity) {
         self.hybrid = Some(hybrid);
     }
+
+    /// The suite and key version a new Agent structure names inside its signed bytes: the hybrid
+    /// key once registered, `None` for the frozen Ed25519 formats of an Agent that has not rotated.
+    #[must_use]
+    pub fn structure_signing_key(&self) -> Option<(&'static str, u32)> {
+        self.hybrid.as_ref().map(|_| {
+            (
+                SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+                AGENT_HYBRID_SIGNING_KEY_VERSION,
+            )
+        })
+    }
+
+    /// Signs an Agent structure whose transcript begins with `context` and already names
+    /// [`Self::structure_signing_key`]. Raw signature bytes of the key's suite.
+    pub(crate) fn sign_structure(
+        &self,
+        context: &str,
+        transcript: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        match &self.hybrid {
+            Some(hybrid) => hybrid.sign(context, transcript),
+            None => Ok(self.ed25519.sign(transcript).to_vec()),
+        }
+    }
+}
+
+const ENCRYPTION_KEY_ROTATION_CONTEXT: &str = "PLDNV2SIG:AGENT-ENCRYPTION-KEY-ROTATION:";
+
+/// The hybrid successor of the frozen encryption key rotation statement:
+///
+/// `context || u16be(2) || u16be(len) || signatureSuiteId || u32be(signingKeyVersion) ||
+/// agentId[16] || previousFingerprint[32] || u16be(len) || nextWrapperSuiteId ||
+/// nextFingerprint[32]` with fingerprints of key kind `agent-encryption`.
+pub fn encryption_key_rotation_statement_v2(
+    signature_suite_id: &str,
+    signing_key_version: u32,
+    agent_id: &[u8; 16],
+    previous_fingerprint: &[u8; 32],
+    next_wrapper_suite_id: &str,
+    next_fingerprint: &[u8; 32],
+) -> Result<Vec<u8>, CryptoError> {
+    let signature_suite = signature_suite_id.as_bytes();
+    let next_suite = next_wrapper_suite_id.as_bytes();
+    let length = |bytes: &[u8]| u16::try_from(bytes.len()).map_err(|_| CryptoError::InvalidLength);
+    let mut statement = Vec::with_capacity(
+        ENCRYPTION_KEY_ROTATION_CONTEXT.len() + 96 + signature_suite.len() + next_suite.len(),
+    );
+    statement.extend_from_slice(ENCRYPTION_KEY_ROTATION_CONTEXT.as_bytes());
+    statement.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+    statement.extend_from_slice(&length(signature_suite)?.to_be_bytes());
+    statement.extend_from_slice(signature_suite);
+    statement.extend_from_slice(&signing_key_version.to_be_bytes());
+    statement.extend_from_slice(agent_id);
+    statement.extend_from_slice(previous_fingerprint);
+    statement.extend_from_slice(&length(next_suite)?.to_be_bytes());
+    statement.extend_from_slice(next_suite);
+    statement.extend_from_slice(next_fingerprint);
+    Ok(statement)
+}
+
+/// The key binding of an encryption key rotation request. `signature_suite_id` is absent in the
+/// frozen Ed25519 format.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EncryptionKeyBinding {
+    pub signature_suite_id: Option<&'static str>,
+    pub signature: Vec<u8>,
+}
+
+impl AgentSigningIdentity {
+    /// Signs the replacement of the Agent's encryption key with its current structure key.
+    pub fn sign_encryption_key_rotation(
+        &self,
+        agent_id: &[u8; 16],
+        previous: &EncryptionIdentity,
+        next: &EncryptionIdentity,
+    ) -> Result<EncryptionKeyBinding, CryptoError> {
+        let (previous, next) = (previous.recipient_public_key(), next.recipient_public_key());
+        match self.structure_signing_key() {
+            Some((suite, key_version)) => Ok(EncryptionKeyBinding {
+                signature_suite_id: Some(suite),
+                signature: self.sign_structure(
+                    ENCRYPTION_KEY_ROTATION_CONTEXT,
+                    &encryption_key_rotation_statement_v2(
+                        suite,
+                        key_version,
+                        agent_id,
+                        &previous.fingerprint(RecipientKeyKind::AgentEncryption),
+                        next.suite_id(),
+                        &next.fingerprint(RecipientKeyKind::AgentEncryption),
+                    )?,
+                )?,
+            }),
+            None => Ok(EncryptionKeyBinding {
+                signature_suite_id: None,
+                signature: self
+                    .ed25519
+                    .sign(&encryption_key_rotation_statement(
+                        agent_id, &previous, &next,
+                    ))
+                    .to_vec(),
+            }),
+        }
+    }
+}
+
+/// The authoring Agent's signing keys from an authority other than the structure being verified.
+#[derive(Clone, Copy, Debug)]
+pub struct AgentSigningAuthority<'a> {
+    /// The Ed25519 key (keyVersion 1); verifies only the frozen formats.
+    pub ed25519: &'a [u8; 32],
+    /// The Agent's registered hybrid key; the only key a versioned structure verifies against.
+    pub hybrid: Option<&'a SigningKeyPublication>,
+}
+
+/// Verifies an Agent structure. `versioned` is the suite and key version the structure names,
+/// `None` for a frozen Ed25519 format. The key always comes from `authority`, never from the
+/// structure: a versioned structure must name exactly the registered hybrid key.
+pub(crate) fn verify_agent_structure(
+    authority: AgentSigningAuthority<'_>,
+    versioned: Option<(&str, u32)>,
+    signature: &[u8],
+    context: &str,
+    transcript: &[u8],
+) -> Result<(), CryptoError> {
+    let Some((suite, key_version)) = versioned else {
+        let signature: &[u8; 64] = signature
+            .try_into()
+            .map_err(|_| CryptoError::InvalidLength)?;
+        return VerifyingKey::from_bytes(authority.ed25519)
+            .map_err(|_| CryptoError::InvalidEncoding)?
+            .verify_strict(transcript, &Signature::from_bytes(signature))
+            .map_err(|_| CryptoError::AuthenticationFailed);
+    };
+    let publication = authority.hybrid.ok_or(CryptoError::UnsupportedSuite)?;
+    if suite == SIGNATURE_SUITE_ED25519_V1
+        || suite != publication.signature_suite_id
+        || key_version != publication.key_version
+        || publication.key_kind != AGENT_SIGNING_KEY_KIND
+    {
+        return Err(CryptoError::UnsupportedSuite);
+    }
+    let pinned = PinnedSigningKey {
+        signature_suite_id: publication.signature_suite_id.clone(),
+        key_kind: publication.key_kind,
+        key_version: publication.key_version,
+        fingerprint: URL_SAFE_NO_PAD.encode(
+            publication
+                .fingerprint()
+                .map_err(|_| CryptoError::InvalidEncoding)?,
+        ),
+    };
+    verify_with_suite(
+        &pinned,
+        publication,
+        suite,
+        &URL_SAFE_NO_PAD.encode(signature),
+        context,
+        transcript,
+    )
+    .map_err(|_| CryptoError::AuthenticationFailed)
 }
 
 impl std::ops::Deref for AgentSigningIdentity {

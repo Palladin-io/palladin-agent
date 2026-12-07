@@ -33,7 +33,8 @@ pub use grant::{
 };
 pub use hybrid_signing::{
     AGENT_ED25519_SIGNING_KEY_VERSION, AGENT_HYBRID_SIGNING_KEY_VERSION, AGENT_SIGNING_KEY_KIND,
-    AgentSigningIdentity, HybridSigningIdentity, signing_key_continuity_statement,
+    AgentSigningAuthority, AgentSigningIdentity, EncryptionKeyBinding, HybridSigningIdentity,
+    encryption_key_rotation_statement_v2, signing_key_continuity_statement,
     verify_hybrid_profile_binding,
 };
 pub use identity::{
@@ -59,7 +60,7 @@ pub use pairing::{
 pub use reason::{
     EncryptedReasonBinding, EncryptedReasonContext, EncryptedReasonDescriptor,
     EncryptedReasonEnvelope, EncryptedReasonScope, ReasonWrapperDescriptor, WrappedReasonDek,
-    encrypt_reason,
+    encrypt_reason, encrypted_reason_signature_transcript,
 };
 pub use runtime_totp::validate_runtime_totp_source;
 pub use script_execution::{

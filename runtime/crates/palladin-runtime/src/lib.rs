@@ -2478,9 +2478,9 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 next
             }
         };
-        let signature =
-            signing.sign_encryption_key_rotation(agent_id.as_bytes(), keys.current(), &next);
-        let status = within_lease(lease, client.rotate_encryption_key(&next, &signature)).await??;
+        let binding =
+            signing.sign_encryption_key_rotation(agent_id.as_bytes(), keys.current(), &next)?;
+        let status = within_lease(lease, client.rotate_encryption_key(&next, &binding)).await??;
         expect_key(&status, &next)?;
         config.registration_public_key = config.encryption_public_key.clone();
         config.previous_encryption_public_key = config.encryption_public_key.take();

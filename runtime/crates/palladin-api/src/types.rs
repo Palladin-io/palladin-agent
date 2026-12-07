@@ -762,6 +762,8 @@ pub(crate) struct EncryptionKeyRotationBody<'a> {
     pub wrapper_suite_id: &'a str,
     pub public_key: &'a str,
     pub key_binding_signature: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_suite_id: Option<&'a str>,
 }
 
 /// Backend view of the Agent's registered encryption key. `previous_key_envelope_count` is the

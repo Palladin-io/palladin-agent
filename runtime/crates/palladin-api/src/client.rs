@@ -8,8 +8,9 @@ use palladin_core::{
 };
 use palladin_crypto::{
     AgentSigningIdentity, EncryptedReasonContext, EncryptedReasonEnvelope, EncryptionIdentity,
-    HybridSigningIdentity, REQUEST_SIGNATURE_VERSION, browser_pairing_agent_key_identifier,
-    encrypt_reason, generate_nonce_base64, sign_request, sign_request_v2,
+    EncryptionKeyBinding, HybridSigningIdentity, REQUEST_SIGNATURE_VERSION,
+    browser_pairing_agent_key_identifier, encrypt_reason, generate_nonce_base64, sign_request,
+    sign_request_v2,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Method, StatusCode, header::HeaderValue};
@@ -496,23 +497,23 @@ impl ApiClient {
     }
 
     /// Registers a new encryption key for this Agent. The request is signed like every Agent
-    /// request; `key_binding_signature` additionally signs the explicit rotation statement so
-    /// member clients can verify the new key against the Agent's pinned Ed25519 identity
-    /// before re-wrapping for it.
+    /// request; `binding` additionally signs the explicit rotation statement with the Agent's
+    /// current structure key so the backend verifies it against the Agent's registered key.
     pub async fn rotate_encryption_key(
         &self,
         next: &EncryptionIdentity,
-        key_binding_signature: &[u8; 64],
+        binding: &EncryptionKeyBinding,
     ) -> Result<AgentEncryptionKeyStatus, ApiError> {
         if self.signing.is_none() {
             return Err(ApiError::InvalidInput);
         }
         let public_key = URL_SAFE_NO_PAD.encode(next.public_key());
-        let signature = URL_SAFE_NO_PAD.encode(key_binding_signature);
+        let signature = URL_SAFE_NO_PAD.encode(&binding.signature);
         let body = serde_json::to_vec(&EncryptionKeyRotationBody {
             wrapper_suite_id: next.suite_id(),
             public_key: &public_key,
             key_binding_signature: &signature,
+            signature_suite_id: binding.signature_suite_id,
         })
         .map_err(|_| ApiError::InvalidInput)?;
         let response = self

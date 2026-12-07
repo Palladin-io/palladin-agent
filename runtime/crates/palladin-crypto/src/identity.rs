@@ -3,10 +3,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{
-    CryptoError, EncryptionIdentity, RecipientKeyKind, RecipientPublicKey,
-    key_wrapper::PROTOCOL_VERSION,
-};
+use crate::{CryptoError, RecipientKeyKind, RecipientPublicKey, key_wrapper::PROTOCOL_VERSION};
 
 const PROFILE_BINDING_DOMAIN: &[u8] = b"palladin.profile-trust.v1\0";
 const BROWSER_PAIRING_STATE_DOMAIN: &[u8] = b"palladin.browser-pairing-state.v1\0";
@@ -174,22 +171,6 @@ pub fn encryption_key_rotation_statement(
     statement
 }
 
-impl Ed25519Identity {
-    #[must_use]
-    pub fn sign_encryption_key_rotation(
-        &self,
-        agent_id: &[u8; 16],
-        previous: &EncryptionIdentity,
-        next: &EncryptionIdentity,
-    ) -> [u8; 64] {
-        self.sign(&encryption_key_rotation_statement(
-            agent_id,
-            &previous.recipient_public_key(),
-            &next.recipient_public_key(),
-        ))
-    }
-}
-
 pub fn verify_encryption_key_rotation(
     signing_public_key: &[u8; 32],
     agent_id: &[u8; 16],
@@ -296,7 +277,14 @@ mod tests {
         let statement = encryption_key_rotation_statement(&agent_id, &previous_key, &next_key);
         assert!(statement.starts_with(b"palladin.agent-encryption-key-rotation.v1\0\0\x02"));
         assert_eq!(statement.len(), 42 + 2 + 16 + 32 + 2 + 17 + 32);
-        let signature = signing.sign_encryption_key_rotation(&agent_id, &previous, &next);
+        let binding = crate::AgentSigningIdentity::new(
+            Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519"),
+            None,
+        )
+        .sign_encryption_key_rotation(&agent_id, &previous, &next)
+        .expect("binding");
+        assert_eq!(binding.signature_suite_id, None);
+        let signature: [u8; 64] = binding.signature.try_into().expect("Ed25519 signature");
         verify_encryption_key_rotation(
             signing.public_key(),
             &agent_id,
