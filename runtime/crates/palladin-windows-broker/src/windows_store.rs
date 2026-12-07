@@ -49,6 +49,7 @@ impl BrokerSecretStore {
             SecretSlot::X25519PrivateKey => "x25519-private-key-v3",
             SecretSlot::EncryptionKeyV4 => "encryption-key-v4",
             SecretSlot::Ed25519SecretKey => "ed25519-secret-key-v3",
+            SecretSlot::HybridSigningKeyV1 => "hybrid-signing-key-v1",
             SecretSlot::LegacyOrganizationApiKeyV2 => "organization-api-key",
             SecretSlot::LegacyX25519PrivateKeyV2 => "x25519-private-key",
             SecretSlot::LegacyEd25519SecretKeyV2 => "ed25519-secret-key",

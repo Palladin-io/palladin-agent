@@ -8,7 +8,7 @@ use ml_dsa::{
     SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
 };
 use secrecy::{ExposeSecret, SecretSlice};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
@@ -138,7 +138,7 @@ impl SignatureSuite {
 pub const SIGNING_KEY_KINDS: [u16; 3] = [2, 3, 7];
 
 /// A signing public key as published by its owner.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SigningKeyPublication {
     pub signature_suite_id: String,

@@ -144,7 +144,8 @@ consent, lock/logout revocation, cancellation, output limits or disconnection ch
 - Profile names are aliases. Renaming an alias never renames or copies a secret slot.
 - Public files contain only the host, opaque credential references, Agent ID, public keys, signatures, and integrity commitments.
 - A cross-process transaction lock serializes recovery, keychain mutation, and public commits for all profiles.
-- The secure store holds a small registry trust root. Registry and config digests plus an Agent Ed25519 binding signature are verified before any private identity or organization credential is read.
+- The secure store holds a small registry trust root. Registry and config digests plus the Agent's profile binding signature (Ed25519 for profile schema 3, the hybrid signing key for schema 4) are verified before any private identity or organization credential is read.
+- Request signing (CVT-690): browser pairing creates a hybrid `palladin-ed25519-mldsa65-v1` signing key (signing key version 2) next to Ed25519, registers it with an Ed25519 continuity signature and signs every request with X-Agent-Signature v2 (domain, version, suite and Agent or pairing id in the signed transcript). An active API-key Agent registers such a key on the next `status` or session (`POST /api/agent/signing-key`); the key is stored before registration so an interrupted rotation retries with it, and the profile moves to schema 4 only after the backend accepted it. The backend then rejects the unversioned format for that Agent. The Ed25519 key keeps signing submissions, encrypted reasons and other structures that have not migrated. `contracts/agent-request-signature/v2/fixture.json` is the shared interop fixture.
 
 ## Secret input and storage
 

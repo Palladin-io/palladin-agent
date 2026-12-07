@@ -1893,6 +1893,31 @@ async fn submission_router() -> (String, Arc<Mutex<Vec<String>>>, SharedManifest
                     "manifests": manifests,
                 })
                 .to_string()
+            } else if request.starts_with("POST /api/agent/signing-key ") {
+                let body: serde_json::Value =
+                    serde_json::from_str(request.split_once("\r\n\r\n").expect("body").1)
+                        .expect("signing key JSON");
+                let publication = palladin_crypto::SigningKeyPublication {
+                    signature_suite_id: body["signingKey"]["signatureSuiteId"]
+                        .as_str()
+                        .expect("suite")
+                        .to_owned(),
+                    key_kind: 2,
+                    key_version: 2,
+                    public_key: body["signingKey"]["publicKey"]
+                        .as_str()
+                        .expect("public key")
+                        .to_owned(),
+                };
+                serde_json::json!({
+                    "signatureSuiteId": publication.signature_suite_id,
+                    "keyVersion": 2,
+                    "keyFingerprint": base64::Engine::encode(
+                        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                        publication.fingerprint().expect("fingerprint"),
+                    ),
+                })
+                .to_string()
             } else if request.starts_with("POST /api/agent/encryption-key ") {
                 let body: serde_json::Value =
                     serde_json::from_str(request.split_once("\r\n\r\n").expect("body").1)
@@ -2007,6 +2032,9 @@ async fn generated_submission_pins_the_approver_in_signed_profile_and_never_reve
         .expect("base64")
         .try_into()
         .expect("32 bytes");
+    // The active Agent moved its request signing key to the hybrid suite (profile schema 4);
+    // the submission below is still signed by the Ed25519 key its schema names.
+    assert!(session.config().is_hybrid());
     let result = session
         .submit_entry(
             request,
@@ -2024,6 +2052,10 @@ async fn generated_submission_pins_the_approver_in_signed_profile_and_never_reve
         .find(|request| request.starts_with("POST /api/agent/submissions "))
         .cloned()
         .expect("submission POST");
+    assert!(
+        post.to_ascii_lowercase()
+            .contains("\r\nx-agent-signature-version: 2\r\n")
+    );
     let approver = approver_message_key(1);
     let submission = AgentEntrySubmission::from_value(
         &serde_json::from_str(post.split_once("\r\n\r\n").expect("body").1).expect("JSON"),

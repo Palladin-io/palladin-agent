@@ -1889,6 +1889,7 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "uuid",
  "webpki-roots",
 ]
 

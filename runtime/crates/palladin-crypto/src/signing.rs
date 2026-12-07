@@ -1,7 +1,12 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use sha2::{Digest, Sha256};
 
-use crate::{CryptoError, Ed25519Identity};
+use crate::{
+    CryptoError, Ed25519Identity, HybridSigningIdentity, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SignatureHeaders {
@@ -75,5 +80,62 @@ pub fn sign_request(
         timestamp,
         nonce_base64: nonce_base64.to_owned(),
         signature_base64: STANDARD.encode(signature),
+    })
+}
+
+pub const REQUEST_SIGNATURE_VERSION: &str = "2";
+const REQUEST_CONTEXT: &str = "PLDNV2SIG:AGENT-REQUEST:";
+
+/// X-Agent-Signature v2. Unlike the unversioned format it binds the domain, format version,
+/// signature suite and subject (Agent or pairing id) into the signed transcript.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct VersionedSignatureHeaders {
+    pub timestamp: u64,
+    pub nonce_base64: String,
+    pub signature_suite_id: &'static str,
+    pub signature_base64url: String,
+}
+
+/// `PLDNV2SIG:AGENT-REQUEST:2\n{suite}\n{subject}\n{METHOD}\n{path}\n{timestamp}\n{nonce}\n{bodyHash}`
+pub fn canonical_request_v2(
+    signature_suite_id: &str,
+    subject_id: &uuid::Uuid,
+    method: &str,
+    path_with_query: &str,
+    timestamp: u64,
+    nonce_base64: &str,
+    body: &[u8],
+) -> Result<String, CryptoError> {
+    let unversioned = canonical_request(method, path_with_query, timestamp, nonce_base64, body)?;
+    Ok(format!(
+        "{REQUEST_CONTEXT}{REQUEST_SIGNATURE_VERSION}\n{signature_suite_id}\n{}\n{unversioned}",
+        subject_id.as_hyphenated()
+    ))
+}
+
+pub fn sign_request_v2(
+    subject_id: &uuid::Uuid,
+    identity: &HybridSigningIdentity,
+    method: &str,
+    path_with_query: &str,
+    timestamp: u64,
+    nonce_base64: &str,
+    body: &[u8],
+) -> Result<VersionedSignatureHeaders, CryptoError> {
+    let transcript = canonical_request_v2(
+        SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+        subject_id,
+        method,
+        path_with_query,
+        timestamp,
+        nonce_base64,
+        body,
+    )?;
+    let signature = identity.sign(REQUEST_CONTEXT, transcript.as_bytes())?;
+    Ok(VersionedSignatureHeaders {
+        timestamp,
+        nonce_base64: nonce_base64.to_owned(),
+        signature_suite_id: SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+        signature_base64url: URL_SAFE_NO_PAD.encode(signature),
     })
 }

@@ -2,6 +2,7 @@
 
 mod envelope;
 mod grant;
+mod hybrid_signing;
 mod identity;
 mod key_wrapper;
 mod local_cache;
@@ -29,6 +30,11 @@ pub use envelope::{
 };
 pub use grant::{
     DecryptedGrantPayload, ExpectedGrantContext, GrantEnvelopeV2, decrypt_grant_payload,
+};
+pub use hybrid_signing::{
+    AGENT_ED25519_SIGNING_KEY_VERSION, AGENT_HYBRID_SIGNING_KEY_VERSION, AGENT_SIGNING_KEY_KIND,
+    AgentSigningIdentity, HybridSigningIdentity, signing_key_continuity_statement,
+    verify_hybrid_profile_binding,
 };
 pub use identity::{
     Ed25519Identity, X25519Identity, encryption_key_rotation_statement,
@@ -71,7 +77,8 @@ pub use signature_suite::{
     signing_public_key, verify_with_suite,
 };
 pub use signing::{
-    SignatureHeaders, body_sha256_base64, canonical_request, generate_nonce_base64, sign_request,
+    REQUEST_SIGNATURE_VERSION, SignatureHeaders, VersionedSignatureHeaders, body_sha256_base64,
+    canonical_request, canonical_request_v2, generate_nonce_base64, sign_request, sign_request_v2,
 };
 pub use submission::{
     AgentEntrySubmission, OpenedSubmission, OpenedSubmissionV2, OrganizationApproverManifest,

@@ -30,6 +30,8 @@ pub enum SecretSlot {
     /// Suite-tagged Agent encryption key seed.
     EncryptionKeyV4,
     Ed25519SecretKey,
+    /// Hybrid Ed25519 + ML-DSA-65 Agent signing key seed (signing key version 2).
+    HybridSigningKeyV1,
     /// Random per-identity capability root, private to hardened macOS.
     #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
     InvocationAuthorizationSeedV2,
@@ -52,6 +54,7 @@ impl SecretSlot {
             Self::X25519PrivateKey => "x25519-private-key-v3",
             Self::EncryptionKeyV4 => "encryption-key-v4",
             Self::Ed25519SecretKey => "ed25519-secret-key-v3",
+            Self::HybridSigningKeyV1 => "hybrid-signing-key-v1",
             #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
             Self::InvocationAuthorizationSeedV2 => "invocation-authorization-seed-v2",
             Self::LegacyOrganizationApiKeyV2 => "organization-api-key",
@@ -71,6 +74,7 @@ impl SecretSlot {
             Self::X25519PrivateKey => "Palladin Agent encryption identity",
             Self::EncryptionKeyV4 => "Palladin Agent encryption key",
             Self::Ed25519SecretKey => "Palladin Agent signing identity",
+            Self::HybridSigningKeyV1 => "Palladin Agent hybrid signing key",
             Self::InvocationAuthorizationSeedV2 => "Palladin operation authorization",
             Self::LegacyOrganizationApiKeyV2 => "Legacy Palladin organization credential",
             Self::LegacyX25519PrivateKeyV2 => "Legacy Palladin Agent encryption identity",
@@ -132,7 +136,8 @@ impl OperationScope {
         match slot {
             SecretSlot::X25519PrivateKey
             | SecretSlot::EncryptionKeyV4
-            | SecretSlot::Ed25519SecretKey => owner_id == self.identity_owner,
+            | SecretSlot::Ed25519SecretKey
+            | SecretSlot::HybridSigningKeyV1 => owner_id == self.identity_owner,
             SecretSlot::OrganizationApiKey => self
                 .organization_owners
                 .binary_search_by(|candidate| candidate.as_str().cmp(owner_id))
@@ -637,6 +642,7 @@ pub fn delete_identity<S: SecretStore>(store: &S, identity_id: &str) -> Result<(
     store.delete(identity_id, SecretSlot::X25519PrivateKey)?;
     store.delete(identity_id, SecretSlot::EncryptionKeyV4)?;
     store.delete(identity_id, SecretSlot::Ed25519SecretKey)?;
+    store.delete(identity_id, SecretSlot::HybridSigningKeyV1)?;
     #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
     store.delete(identity_id, SecretSlot::InvocationAuthorizationSeedV2)?;
     Ok(())

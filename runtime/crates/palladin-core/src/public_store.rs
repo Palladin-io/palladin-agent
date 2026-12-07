@@ -14,10 +14,20 @@ use thiserror::Error;
 use crate::host::ApiHost;
 
 pub const PUBLIC_SCHEMA_VERSION: u32 = 3;
+/// Profile config schema of an Agent whose signing key generation 2 is the hybrid
+/// `palladin-ed25519-mldsa65-v1` key. It signs the profile binding; the registry and the
+/// integrity trust state keep `PUBLIC_SCHEMA_VERSION`.
+pub const HYBRID_PROFILE_SCHEMA_VERSION: u32 = 4;
+pub const HYBRID_SIGNATURE_SUITE_ID: &str = "palladin-ed25519-mldsa65-v1";
+pub const HYBRID_SIGNING_KEY_VERSION: u32 = 2;
 
 const REGISTRY_DIGEST_DOMAIN: &[u8] = b"palladin.public-registry.v3\0";
 const PROFILE_CONFIG_DIGEST_DOMAIN: &[u8] = b"palladin.public-profile-config.v3\0";
+const HYBRID_PROFILE_CONFIG_DIGEST_DOMAIN: &[u8] = b"palladin.public-profile-config.v4\0";
 const PROFILE_BINDING_DOMAIN: &[u8] = b"palladin.profile-binding.v1\0";
+const HYBRID_PROFILE_BINDING_DOMAIN: &[u8] = b"palladin.profile-binding.v2\0";
+const HYBRID_SIGNING_PUBLIC_KEY_BYTES: usize = 1984;
+const HYBRID_SIGNATURE_BYTES: usize = 3373;
 const SHA256_HEX_LENGTH: usize = 64;
 const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 const ED25519_SIGNATURE_BYTES: usize = 64;
@@ -135,8 +145,13 @@ pub struct PublicProfileConfig {
     /// the encryption key has been replaced.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_public_key: Option<String>,
+    /// The Ed25519 signing key (generation 1). It keeps signing the structures that have not
+    /// migrated to a hybrid schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_public_key: Option<String>,
+    /// Schema 4 only: the hybrid signing key that signs this profile and every request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<PublicSigningKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vault_trust_anchors: Vec<PublicVaultTrustAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -144,6 +159,24 @@ pub struct PublicProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_trust_anchor: Option<PublicApproverTrustAnchor>,
     pub binding_signature: String,
+}
+
+/// Signature-suite v1 publication of the Agent signing key (key kind 2).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicSigningKey {
+    pub signature_suite_id: String,
+    pub key_version: u32,
+    /// Canonical unpadded base64url of the exact suite public key.
+    pub public_key: String,
+}
+
+impl PublicSigningKey {
+    fn validate(&self) -> bool {
+        self.signature_suite_id == HYBRID_SIGNATURE_SUITE_ID
+            && self.key_version == HYBRID_SIGNING_KEY_VERSION
+            && is_canonical_base64url(&self.public_key, HYBRID_SIGNING_PUBLIC_KEY_BYTES)
+    }
 }
 
 /// Pinned organization approver key for Agent Submissions.
@@ -268,14 +301,33 @@ pub struct LegacyPublicProfileConfigV2 {
 impl PublicProfileConfig {
     fn validate(&self) -> Result<(), PublicStoreError> {
         self.validate_binding_fields()?;
-        if !is_canonical_base64(&self.binding_signature, ED25519_SIGNATURE_BYTES) {
+        let signature_bytes = if self.is_hybrid() {
+            HYBRID_SIGNATURE_BYTES
+        } else {
+            ED25519_SIGNATURE_BYTES
+        };
+        if !is_canonical_base64(&self.binding_signature, signature_bytes) {
             return Err(PublicStoreError::InvalidPublicData);
         }
         Ok(())
     }
 
+    /// Profile schema 4: the binding is signed by the hybrid signing key it names.
+    #[must_use]
+    pub fn is_hybrid(&self) -> bool {
+        self.schema_version == HYBRID_PROFILE_SCHEMA_VERSION
+    }
+
     fn validate_binding_fields(&self) -> Result<(), PublicStoreError> {
-        if self.schema_version != PUBLIC_SCHEMA_VERSION
+        let schema_consistent = match self.schema_version {
+            PUBLIC_SCHEMA_VERSION => self.signing_key.is_none(),
+            HYBRID_PROFILE_SCHEMA_VERSION => self
+                .signing_key
+                .as_ref()
+                .is_some_and(PublicSigningKey::validate),
+            _ => false,
+        };
+        if !schema_consistent
             || !is_opaque_id(&self.identity_id)
             || !is_opaque_id(&self.organization_credential_id)
             || self
@@ -461,7 +513,11 @@ pub fn registry_digest(registry: &PublicRegistry) -> Result<String, PublicStoreE
 /// including its identity binding and Ed25519 binding signature.
 pub fn profile_config_digest(config: &PublicProfileConfig) -> Result<String, PublicStoreError> {
     config.validate()?;
-    let mut digest = CanonicalDigest::new(PROFILE_CONFIG_DIGEST_DOMAIN);
+    let mut digest = CanonicalDigest::new(if config.is_hybrid() {
+        HYBRID_PROFILE_CONFIG_DIGEST_DOMAIN
+    } else {
+        PROFILE_CONFIG_DIGEST_DOMAIN
+    });
     digest.u32(config.schema_version);
     digest.text(&config.identity_id);
     digest.text(&config.host);
@@ -509,17 +565,28 @@ pub fn profile_config_digest(config: &PublicProfileConfig) -> Result<String, Pub
         digest.u32(6);
         digest.text(previous);
     }
+    if let Some(signing_key) = &config.signing_key {
+        digest.u32(9);
+        digest.text(&signing_key.signature_suite_id);
+        digest.u32(signing_key.key_version);
+        digest.text(&signing_key.public_key);
+    }
     digest.text(&config.binding_signature);
     Ok(digest.finish())
 }
 
-/// Canonical bytes signed by the Agent's Ed25519 private identity.
+/// Canonical bytes signed by the Agent's Ed25519 identity (schema 3) or hybrid signing key
+/// (schema 4).
 ///
 /// Every trust-tuple field is included. The signature itself is the sole excluded field, avoiding
 /// a circular signing input.
 pub fn profile_binding_bytes(config: &PublicProfileConfig) -> Result<Vec<u8>, PublicStoreError> {
     config.validate_binding_fields()?;
-    let mut bytes = CanonicalBytes::new(PROFILE_BINDING_DOMAIN);
+    let mut bytes = CanonicalBytes::new(if config.is_hybrid() {
+        HYBRID_PROFILE_BINDING_DOMAIN
+    } else {
+        PROFILE_BINDING_DOMAIN
+    });
     bytes.u32(config.schema_version);
     bytes.text(&config.identity_id);
     bytes.text(&config.host);
@@ -563,6 +630,12 @@ pub fn profile_binding_bytes(config: &PublicProfileConfig) -> Result<Vec<u8>, Pu
     if let Some(previous) = &config.previous_encryption_public_key {
         bytes.u32(6);
         bytes.text(previous);
+    }
+    if let Some(signing_key) = &config.signing_key {
+        bytes.u32(9);
+        bytes.text(&signing_key.signature_suite_id);
+        bytes.u32(signing_key.key_version);
+        bytes.text(&signing_key.public_key);
     }
     Ok(bytes.finish())
 }
@@ -1037,6 +1110,7 @@ mod tests {
             vault_trust_anchors: Vec::new(),
             discovery_cache: None,
             approver_trust_anchor: None,
+            signing_key: None,
             binding_signature: base64::engine::general_purpose::STANDARD.encode([7_u8; 64]),
         }
     }

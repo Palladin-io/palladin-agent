@@ -778,6 +778,31 @@ pub struct AgentEncryptionKeyStatus {
     pub previous_key_envelope_count: Option<u64>,
 }
 
+/// The hybrid signing key (generation 2) with the Ed25519 continuity signature over it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SigningKeyPublicationBody<'a> {
+    pub signature_suite_id: &'a str,
+    pub key_version: u32,
+    pub public_key: &'a str,
+    pub continuity_signature: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SigningKeyRotationBody<'a> {
+    pub signing_key: SigningKeyPublicationBody<'a>,
+}
+
+/// Backend view of the Agent's request signing key.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSigningKeyStatus {
+    pub signature_suite_id: String,
+    pub key_version: u32,
+    pub key_fingerprint: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct StartBrowserPairingBody<'a> {
@@ -785,6 +810,7 @@ pub(crate) struct StartBrowserPairingBody<'a> {
     pub pairing_id: &'a str,
     pub encryption_public_key: &'a str,
     pub signing_public_key: &'a str,
+    pub signing_key: SigningKeyPublicationBody<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -11,8 +11,8 @@ use palladin_core::public_store::{
 use palladin_core::secret::OrganizationApiKey;
 use palladin_credential::generator::{CharacterClass, PasswordPolicy};
 use palladin_crypto::{
-    AgentEncryptionKeys, Ed25519Identity, EncryptionIdentity, compute_key_fingerprint,
-    verify_rewrap,
+    AgentEncryptionKeys, AgentSigningIdentity, Ed25519Identity, EncryptionIdentity,
+    compute_key_fingerprint, verify_rewrap,
 };
 use palladin_platform::secure_store::{OperationAuthorization, OperationLease, OperationScope};
 use serde_json::{Value, json};
@@ -220,7 +220,7 @@ impl ManifestRevisionPersistence for RecordingPersistence {
         _identity_id: &str,
         expected: Option<&PublicApproverTrustAnchor>,
         next: &PublicApproverTrustAnchor,
-        _signing: &Ed25519Identity,
+        _signing: &AgentSigningIdentity,
         _lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         self.anchors
@@ -235,7 +235,7 @@ impl ManifestRevisionPersistence for RecordingPersistence {
         _: &str,
         _: &[PublicVaultTrustAnchor],
         _: &[PublicVaultTrustAnchor],
-        _: &Ed25519Identity,
+        _: &AgentSigningIdentity,
         _: &OperationLease,
     ) -> Result<(), RuntimeError> {
         Err(RuntimeError::IntegrityViolation)
@@ -260,7 +260,7 @@ impl ManifestRevisionPersistence for RecordingPersistence {
         _: Option<&PublicDiscoveryCacheCommitment>,
         _: &PublicDiscoveryCacheCommitment,
         _: &[u8],
-        _: &Ed25519Identity,
+        _: &AgentSigningIdentity,
         _: &OperationLease,
     ) -> Result<(), RuntimeError> {
         Err(RuntimeError::IntegrityViolation)
@@ -313,7 +313,7 @@ fn test_session<'a>(
         "fixture-host",
         Some(SigningContext {
             agent_id: AGENT_ID.to_owned(),
-            identity: agent_signing(),
+            identity: AgentSigningIdentity::new(agent_signing(), None),
         }),
     )
     .unwrap();
@@ -352,6 +352,7 @@ fn test_session<'a>(
                 .collect(),
             discovery_cache: None,
             approver_trust_anchor: approver_anchor,
+            signing_key: None,
             binding_signature: String::new(),
         },
         api,
@@ -362,7 +363,7 @@ fn test_session<'a>(
         pairing_activation_id: None,
         discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
         manifest_persistence: Some(persistence),
-        profile_signing: Some(agent_signing()),
+        profile_signing: Some(AgentSigningIdentity::new(agent_signing(), None)),
         form_map_root: std::path::PathBuf::new(),
         approver_anchor: Mutex::new(None),
     }

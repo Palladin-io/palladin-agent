@@ -236,6 +236,7 @@ fn service_for(slot: SecretSlot) -> &'static str {
         | SecretSlot::X25519PrivateKey
         | SecretSlot::EncryptionKeyV4
         | SecretSlot::Ed25519SecretKey
+        | SecretSlot::HybridSigningKeyV1
         | SecretSlot::InvocationAuthorizationSeedV2 => IDENTITY_SERVICE_V2,
         SecretSlot::IntegrityTrustStateV1
         | SecretSlot::VersionPolicyTrustStateV1
