@@ -1,7 +1,7 @@
 {
   "contract": "palladin-agent-structure-signatures",
   "contractVersion": 1,
-  "status": "candidate",
+  "status": "active",
   "protocolVersion": 2,
   "summary": "Hybrid successors of every structure the Agent signs: AgentEntrySubmission schema v3, EncryptedReason with a signature suite, and the Agent encryption key rotation statement v2. After this migration the Agent's Ed25519 key signs only the continuity statement of its hybrid successor and, until the Agent registers that successor, the frozen formats.",
   "signatureSuiteContract": "signature-suite/v1",
@@ -17,6 +17,25 @@
       "keyVersion": 1
     },
     "authority": "The Agent's current signing key publication {signatureSuiteId, keyKind 2, keyVersion, publicKey} from authenticated Palladin state: the backend's Agent row, the Vault module's Agent replica fed by AgentUpsertedEvent, or the Agent directory fields of an authenticated API response. Never the signed structure."
+  },
+  "publication": {
+    "field": "agentSigningKey",
+    "shape": {
+      "signatureSuiteId": "string, a signature-suite v1 registry id",
+      "keyKind": "JSON integer 2",
+      "keyVersion": "JSON integer, 1 to 4294967295",
+      "publicKey": "canonical unpadded base64url of the exact suite public key (palladin-ed25519-v1: 32 bytes, 43 characters; palladin-ed25519-mldsa65-v1: 1984 bytes, 2646 characters)"
+    },
+    "responses": [
+      "GET api/dashboard/pending-grants (each item)",
+      "GET api/grants (each item)",
+      "GET api/vaults/{vaultId}/grants (each item)",
+      "GET api/vaults/{vaultId}/grants/{grantId}",
+      "GET api/submissions/{submissionId}"
+    ],
+    "meaning": "The Agent's current signing key, read by the backend from the Agent replica fed by AgentUpsertedEvent. Clients pin {signatureSuiteId, keyKind, keyVersion, signature-suite v1 fingerprint of publicKey} from it. It is the only key that verifies a hybrid structure and decides whether a frozen format is still accepted.",
+    "absent": "A grant item has agentSigningKey null only when it has no Agent or the Agent row is unavailable. Approval of a structure without the publication fails closed; it is never treated as an Ed25519 Agent.",
+    "readOnlyEd25519": "Grant items also carry agentSigningPublicKey (standard base64, 32 bytes), agentSigningKeyVersion (1) and agentSigningKeyFingerprint (base64url vault-v2 fingerprint, key kind 2): the Agent's Ed25519 key, used only to display a frozen reason accepted before the rotation. They are never an approval authority once agentSigningKey is not palladin-ed25519-v1."
   },
   "rules": [
     "The verifier pins {signatureSuiteId, keyKind 2, keyVersion, signature-suite fingerprint} of the Agent's current key from its authority and verifies with signature-suite v1. The structure's signatureSuiteId selects nothing: it must equal the pinned suite (suite-mismatch).",
