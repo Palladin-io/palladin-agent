@@ -33,6 +33,7 @@ fn shared_v3_vectors_deliver_custom_field_labels() {
             .as_array()
             .unwrap()
             .iter()
+            .filter(|field| field["id"] != "credential.totp")
             .map(|field| field["label"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         let expected = vector["plaintext"]["fields"]

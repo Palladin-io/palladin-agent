@@ -374,7 +374,10 @@ fn resolve_grant_payload_field_at(
         .get("schema")
         .and_then(Value::as_str)
         .ok_or(SecretParseError::InvalidGrantPayload)?;
-    let runtime_totp = schema == "palladin.grant-payload.v2";
+    let runtime_totp = matches!(
+        schema,
+        "palladin.grant-payload.v2" | "palladin.grant-payload.v3"
+    );
     if object.len() != 3
         || !matches!(
             schema,
@@ -1114,7 +1117,8 @@ mod tests {
         for invalid in fixture["invalidPayloads"].as_array().expect("invalid") {
             let bytes = serde_jcs::to_vec(&invalid["plaintext"]).expect("jcs");
             assert!(
-                resolve_grant_payload_field(&bytes, "credential.username").is_err(),
+                resolve_grant_payload_field(&bytes, "custom:11111111-2222-4333-8444-555555555555")
+                    .is_err(),
                 "{}",
                 invalid["id"]
             );

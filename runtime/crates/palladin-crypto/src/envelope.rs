@@ -2182,7 +2182,11 @@ fn normalize_grant_payload_with_labels(
     }
     let mut payload: GrantPayload =
         serde_json::from_str(text).map_err(|_| CryptoError::InvalidEncoding)?;
-    let runtime_totp = payload.schema == "palladin.grant-payload.v2";
+    // v3 is v2 plus custom field labels, so it keeps operation-time TOTP sources.
+    let runtime_totp = matches!(
+        payload.schema.as_str(),
+        "palladin.grant-payload.v2" | GRANT_PAYLOAD_V3
+    );
     if !matches!(
         payload.schema.as_str(),
         "palladin.grant-payload.v1" | "palladin.grant-payload.v2" | GRANT_PAYLOAD_V3
