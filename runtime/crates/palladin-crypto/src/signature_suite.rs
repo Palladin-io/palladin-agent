@@ -3,10 +3,6 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey, VerifyingKey};
-use ml_dsa::{
-    EncodedSignature, EncodedVerifyingKey, MlDsa65, Signature as MlDsaSignature,
-    SigningKey as MlDsaSigningKey, VerifyingKey as MlDsaVerifyingKey,
-};
 use secrecy::{ExposeSecret, SecretSlice};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
@@ -20,8 +16,8 @@ const PROTOCOL_VERSION: u16 = 2;
 const FINGERPRINT_DOMAIN: &[u8] = b"PLDNV2FP";
 const COMPOSITE_PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
 const COMPOSITE_LABEL: &[u8] = b"COMPSIG-MLDSA65-Ed25519-SHA512";
-const MLDSA_PUBLIC_KEY_BYTES: usize = 1952;
-const MLDSA_SIGNATURE_BYTES: usize = 3309;
+const MLDSA_PUBLIC_KEY_BYTES: usize = palladin_mldsa::PUBLIC_KEY_BYTES;
+const MLDSA_SIGNATURE_BYTES: usize = palladin_mldsa::SIGNATURE_BYTES;
 const ED25519_KEY_BYTES: usize = 32;
 const ED25519_SIGNATURE_BYTES: usize = 64;
 const MAX_CONTEXT_BYTES: usize = 255;
@@ -236,7 +232,7 @@ pub fn verify_with_suite(
 }
 
 /// Signs a transcript that begins with ASCII(`context`) and already contains the suite id.
-/// ML-DSA signing is hedged with fresh operating-system randomness.
+/// ML-DSA signing is hedged with AWS-LC's system randomness.
 pub fn sign_with_suite(
     suite_id: &str,
     private_key: &SecretSlice<u8>,
@@ -251,9 +247,7 @@ pub fn sign_with_suite(
     let context = context_bytes(context, message)?;
     let signature = match suite {
         SignatureSuite::Ed25519V1 => ed25519_sign(private_key, message).to_vec(),
-        SignatureSuite::Ed25519MlDsa65V1 => {
-            composite_sign(private_key, message, context, MlDsaRandomness::Hedged)?
-        }
+        SignatureSuite::Ed25519MlDsa65V1 => composite_sign(private_key, message, context)?,
     };
     Ok(URL_SAFE_NO_PAD.encode(signature))
 }
@@ -273,7 +267,7 @@ pub fn signing_public_key(
             .verifying_key()
             .to_bytes()
             .to_vec(),
-        SignatureSuite::Ed25519MlDsa65V1 => composite_public_key(private_key),
+        SignatureSuite::Ed25519MlDsa65V1 => composite_public_key(private_key)?,
     })
 }
 
@@ -300,10 +294,11 @@ fn ed25519_verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     })
 }
 
-fn mldsa_signing_key(seed: &[u8]) -> MlDsaSigningKey<MlDsa65> {
-    let mut xi = Zeroizing::new(ml_dsa::B32::default());
-    xi.copy_from_slice(&seed[..32]);
-    MlDsaSigningKey::<MlDsa65>::from_seed(&xi)
+fn mldsa_signing_key(
+    private_key: &[u8],
+) -> Result<palladin_mldsa::SigningKey, SignatureSuiteError> {
+    palladin_mldsa::SigningKey::from_seed(&private_key[..palladin_mldsa::SEED_BYTES])
+        .map_err(|_| SignatureSuiteError::MalformedPublication)
 }
 
 pub(crate) fn composite_message_representative(message: &[u8], context: &[u8]) -> Vec<u8> {
@@ -317,50 +312,31 @@ pub(crate) fn composite_message_representative(message: &[u8], context: &[u8]) -
     representative
 }
 
-pub(crate) enum MlDsaRandomness {
-    Hedged,
-    #[cfg(test)]
-    Deterministic,
-}
-
-pub(crate) fn composite_public_key(private_key: &[u8]) -> Vec<u8> {
-    let mut public_key = mldsa_signing_key(private_key)
-        .expanded_key()
-        .verifying_key()
-        .encode()
+pub(crate) fn composite_public_key(private_key: &[u8]) -> Result<Vec<u8>, SignatureSuiteError> {
+    let mut public_key = mldsa_signing_key(private_key)?
+        .public_key()
+        .map_err(|_| SignatureSuiteError::MalformedPublication)?
         .to_vec();
     public_key.extend_from_slice(
         &ed25519_signing_key(&private_key[32..])
             .verifying_key()
             .to_bytes(),
     );
-    public_key
+    Ok(public_key)
 }
 
 pub(crate) fn composite_sign(
     private_key: &[u8],
     message: &[u8],
     context: &[u8],
-    randomness: MlDsaRandomness,
 ) -> Result<Vec<u8>, SignatureSuiteError> {
     if context.len() > MAX_CONTEXT_BYTES {
         return Err(SignatureSuiteError::InvalidContext);
     }
     let representative = composite_message_representative(message, context);
-    let mldsa = mldsa_signing_key(private_key);
-    let mldsa_signature = match randomness {
-        MlDsaRandomness::Hedged => mldsa.expanded_key().sign_randomized(
-            &representative,
-            COMPOSITE_LABEL,
-            &mut ml_dsa::common::getrandom::SysRng,
-        ),
-        #[cfg(test)]
-        MlDsaRandomness::Deterministic => mldsa
-            .expanded_key()
-            .sign_deterministic(&representative, COMPOSITE_LABEL),
-    }
-    .map_err(|_| SignatureSuiteError::VerificationFailed)?;
-    let mut signature = mldsa_signature.encode().to_vec();
+    let mut signature = mldsa_signing_key(private_key)?
+        .sign(&representative, COMPOSITE_LABEL)
+        .map_err(|_| SignatureSuiteError::VerificationFailed)?;
     signature.extend_from_slice(&ed25519_sign(&private_key[32..], &representative));
     Ok(signature)
 }
@@ -380,20 +356,12 @@ pub(crate) fn composite_verify(
     }
     let (mldsa_public_key, ed25519_public_key) = public_key.split_at(MLDSA_PUBLIC_KEY_BYTES);
     let (mldsa_signature, ed25519_signature) = signature.split_at(MLDSA_SIGNATURE_BYTES);
-    let (Ok(encoded_key), Ok(encoded_signature)) = (
-        EncodedVerifyingKey::<MlDsa65>::try_from(mldsa_public_key),
-        EncodedSignature::<MlDsa65>::try_from(mldsa_signature),
-    ) else {
-        return false;
-    };
-    let Some(mldsa_signature) = MlDsaSignature::<MlDsa65>::decode(&encoded_signature) else {
-        return false;
-    };
     let representative = composite_message_representative(message, context);
-    let mldsa_valid = MlDsaVerifyingKey::<MlDsa65>::decode(&encoded_key).verify_with_context(
+    let mldsa_valid = palladin_mldsa::verify(
+        mldsa_public_key,
         &representative,
         COMPOSITE_LABEL,
-        &mldsa_signature,
+        mldsa_signature,
     );
     let ed25519_valid = ed25519_verify(ed25519_public_key, &representative, ed25519_signature);
     mldsa_valid && ed25519_valid
@@ -410,6 +378,40 @@ mod tests {
         hex::decode(value.as_str().unwrap_or_default()).unwrap_or_default()
     }
 
+    fn reference_signing_key(private_key: &[u8]) -> ml_dsa::SigningKey<ml_dsa::MlDsa65> {
+        let mut seed = ml_dsa::B32::default();
+        seed.copy_from_slice(&private_key[..32]);
+        ml_dsa::SigningKey::<ml_dsa::MlDsa65>::from_seed(&seed)
+    }
+
+    fn reference_verify(public_key: &[u8], representative: &[u8], signature: &[u8]) -> bool {
+        let (Ok(key), Ok(signature)) = (
+            ml_dsa::EncodedVerifyingKey::<ml_dsa::MlDsa65>::try_from(public_key),
+            ml_dsa::EncodedSignature::<ml_dsa::MlDsa65>::try_from(signature),
+        ) else {
+            return false;
+        };
+        ml_dsa::Signature::<ml_dsa::MlDsa65>::decode(&signature).is_some_and(|signature| {
+            ml_dsa::VerifyingKey::<ml_dsa::MlDsa65>::decode(&key).verify_with_context(
+                representative,
+                COMPOSITE_LABEL,
+                &signature,
+            )
+        })
+    }
+
+    fn hybrid_vectors(vectors: &Value) -> Vec<&Value> {
+        vectors["positive"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item.get("mldsaRandomnessHex").is_some())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[test]
     fn rfc10073_known_answer_verifies_with_the_raw_composite() {
         let vectors: Value = serde_json::from_str(VECTORS).unwrap_or_default();
@@ -418,7 +420,7 @@ mod tests {
         let message = hex(&kat["messageHex"]);
         assert_eq!(
             composite_public_key(&hex(&kat["privateKeyHex"])),
-            public_key
+            Ok(public_key.clone())
         );
         assert!(composite_verify(
             &public_key,
@@ -440,38 +442,81 @@ mod tests {
         ));
     }
 
+    /// AWS-LC signs only with fresh randomness, so the independent RustCrypto implementation
+    /// reproduces the zero-randomness vectors byte for byte and AWS-LC verifies them.
     #[test]
     fn deterministic_hybrid_signatures_reproduce_the_vectors_byte_for_byte() {
         let vectors: Value = serde_json::from_str(VECTORS).unwrap_or_default();
-        let hybrid: Vec<&Value> = vectors["positive"]
-            .as_array()
-            .map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item.get("mldsaRandomnessHex").is_some())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let hybrid = hybrid_vectors(&vectors);
         assert_eq!(hybrid.len(), 3);
         for vector in hybrid {
             assert_eq!(hex(&vector["mldsaRandomnessHex"]), vec![0u8; 32]);
+            let private_key = hex(&vector["privateKeyHex"]);
             let message = hex(&vector["messageHex"]);
             let context = vector["context"].as_str().unwrap_or_default().as_bytes();
+            let representative = composite_message_representative(&message, context);
+            assert_eq!(representative, hex(&vector["messageRepresentativeHex"]));
+            let mut signature = reference_signing_key(&private_key)
+                .expanded_key()
+                .sign_deterministic(&representative, COMPOSITE_LABEL)
+                .map(|signature| signature.encode().to_vec())
+                .unwrap_or_default();
+            signature.extend_from_slice(&ed25519_sign(&private_key[32..], &representative));
+            let expected = vector["envelope"]["signature"].as_str().unwrap_or_default();
+            assert_eq!(URL_SAFE_NO_PAD.encode(&signature), expected);
+            let public_key = composite_public_key(&private_key).unwrap_or_default();
+            assert!(composite_verify(&public_key, &message, context, &signature));
+        }
+    }
+
+    #[test]
+    fn aws_lc_and_rustcrypto_ml_dsa_agree() {
+        let vectors: Value = serde_json::from_str(VECTORS).unwrap_or_default();
+        for vector in hybrid_vectors(&vectors) {
+            let private_key = hex(&vector["privateKeyHex"]);
+            let message = hex(&vector["messageHex"]);
+            let context = vector["context"].as_str().unwrap_or_default().as_bytes();
+            let representative = composite_message_representative(&message, context);
+            let public_key = composite_public_key(&private_key).unwrap_or_default();
+            let (mldsa_public_key, _) = public_key.split_at(MLDSA_PUBLIC_KEY_BYTES);
             assert_eq!(
-                composite_message_representative(&message, context),
-                hex(&vector["messageRepresentativeHex"])
+                reference_signing_key(&private_key)
+                    .expanded_key()
+                    .verifying_key()
+                    .encode()
+                    .as_slice(),
+                mldsa_public_key
             );
-            let signature = composite_sign(
-                &hex(&vector["privateKeyHex"]),
-                &message,
+
+            let signature = composite_sign(&private_key, &message, context).unwrap_or_default();
+            assert!(composite_verify(&public_key, &message, context, &signature));
+            assert!(reference_verify(
+                mldsa_public_key,
+                &representative,
+                &signature[..MLDSA_SIGNATURE_BYTES]
+            ));
+            assert!(!composite_verify(
+                &public_key,
+                &message[1..],
                 context,
-                MlDsaRandomness::Deterministic,
-            )
-            .unwrap_or_default();
-            assert_eq!(
-                URL_SAFE_NO_PAD.encode(signature),
-                vector["envelope"]["signature"].as_str().unwrap_or_default()
-            );
+                &signature
+            ));
+
+            let reference = reference_signing_key(&private_key)
+                .expanded_key()
+                .sign_randomized(
+                    &representative,
+                    COMPOSITE_LABEL,
+                    &mut ml_dsa::common::getrandom::SysRng,
+                )
+                .map(|signature| signature.encode().to_vec())
+                .unwrap_or_default();
+            assert!(palladin_mldsa::verify(
+                mldsa_public_key,
+                &representative,
+                COMPOSITE_LABEL,
+                &reference
+            ));
         }
     }
 }

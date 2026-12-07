@@ -12,6 +12,7 @@ members = [
     "crates/palladin-linux-executor",
     "crates/palladin-macos-keychain-helper",
     "crates/palladin-mcp",
+    "crates/palladin-mldsa",
     "crates/palladin-platform",
     "crates/palladin-runtime",
     "crates/palladin-windows-broker",
@@ -28,6 +29,8 @@ repository = "https://github.com/Palladin-io/palladin-agent"
 
 [workspace.dependencies]
 futures-util = "0.3.33"
+# Exactly the AWS-LC build aws-lc-rs links, so the binary carries one copy (palladin-mldsa).
+aws-lc-sys = { version = "=0.47.0", default-features = false }
 base64 = "0.22.1"
 blake2 = "0.10.6"
 block2 = "0.6.2"

@@ -2012,6 +2012,7 @@ dependencies = [
  "hkdf",
  "ml-dsa",
  "ml-kem",
+ "palladin-mldsa",
  "rand_core 0.6.4",
  "salsa20",
  "secrecy",
@@ -2145,6 +2146,14 @@ dependencies = [
  "tokio-util",
  "tracing",
  "zeroize",
+]
+
+[[package]]
+name = "palladin-mldsa"
+version = "0.0.22"
+dependencies = [
+ "aws-lc-sys",
+ "thiserror",
 ]
 
 [[package]]

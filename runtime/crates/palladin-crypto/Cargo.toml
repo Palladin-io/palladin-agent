@@ -16,8 +16,8 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hkdf.workspace = true
-ml-dsa.workspace = true
 ml-kem.workspace = true
+palladin-mldsa = { path = "../palladin-mldsa" }
 rand_core.workspace = true
 salsa20.workspace = true
 secrecy.workspace = true
@@ -35,3 +35,7 @@ unicode-normalization.workspace = true
 url.workspace = true
 x25519-dalek.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+# Reproduces the deterministic signature vectors and cross-checks the AWS-LC backend.
+ml-dsa.workspace = true

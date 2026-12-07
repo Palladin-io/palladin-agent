@@ -5073,6 +5073,24 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/palladin-mldsa@0.0.22",
+      "type": "library",
+      "name": "palladin-mldsa",
+      "version": "0.0.22",
+      "purl": "pkg:cargo/palladin-mldsa@0.0.22",
+      "licenses": [
+        {
+          "expression": "Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/Palladin-io/palladin-agent"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/palladin-platform@0.0.22",
       "type": "library",
       "name": "palladin-platform",
