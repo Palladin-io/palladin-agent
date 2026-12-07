@@ -22,6 +22,7 @@ const PRIVATE_KEY_BYTES: usize = 64;
 const CONTINUITY_DOMAIN: &[u8] = b"palladin.agent-signing-key-continuity.v1\0";
 const PROTOCOL_VERSION: u16 = 2;
 pub(crate) const PROFILE_CONTEXT: &str = "PLDNV2SIG:AGENT-PROFILE:";
+const BROWSER_PAIRING_STATE_CONTEXT: &str = "PLDNV2SIG:BROWSER-PAIRING-STATE:";
 
 /// Seed-form `palladin-ed25519-mldsa65-v1` private key: ML-DSA-65 seed ‖ Ed25519 seed.
 pub struct HybridSigningIdentity {
@@ -92,6 +93,18 @@ impl HybridSigningIdentity {
     /// Signs the local profile binding (profile schema 4).
     pub fn sign_profile_binding(&self, canonical_binding: &[u8]) -> Result<Vec<u8>, CryptoError> {
         self.sign(PROFILE_CONTEXT, &profile_transcript(canonical_binding))
+    }
+
+    /// Signs the value-free browser pairing recovery record. Its own domain keeps a pairing record
+    /// from being replayed as any other signed runtime artifact.
+    pub fn sign_browser_pairing_state(
+        &self,
+        canonical_state: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        self.sign(
+            BROWSER_PAIRING_STATE_CONTEXT,
+            &prefixed(BROWSER_PAIRING_STATE_CONTEXT, canonical_state),
+        )
     }
 }
 
@@ -331,9 +344,13 @@ impl std::fmt::Debug for AgentSigningIdentity {
 }
 
 fn profile_transcript(canonical_binding: &[u8]) -> Vec<u8> {
-    let mut transcript = Vec::with_capacity(PROFILE_CONTEXT.len() + canonical_binding.len());
-    transcript.extend_from_slice(PROFILE_CONTEXT.as_bytes());
-    transcript.extend_from_slice(canonical_binding);
+    prefixed(PROFILE_CONTEXT, canonical_binding)
+}
+
+fn prefixed(context: &str, body: &[u8]) -> Vec<u8> {
+    let mut transcript = Vec::with_capacity(context.len() + body.len());
+    transcript.extend_from_slice(context.as_bytes());
+    transcript.extend_from_slice(body);
     transcript
 }
 
@@ -341,6 +358,34 @@ fn profile_transcript(canonical_binding: &[u8]) -> Vec<u8> {
 pub fn verify_hybrid_profile_binding(
     publication: &SigningKeyPublication,
     canonical_binding: &[u8],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    verify_own_hybrid(
+        publication,
+        PROFILE_CONTEXT,
+        &profile_transcript(canonical_binding),
+        signature,
+    )
+}
+
+/// Verifies a browser pairing recovery record by the Agent's own hybrid key.
+pub fn verify_hybrid_browser_pairing_state(
+    publication: &SigningKeyPublication,
+    canonical_state: &[u8],
+    signature: &[u8],
+) -> Result<(), CryptoError> {
+    verify_own_hybrid(
+        publication,
+        BROWSER_PAIRING_STATE_CONTEXT,
+        &prefixed(BROWSER_PAIRING_STATE_CONTEXT, canonical_state),
+        signature,
+    )
+}
+
+fn verify_own_hybrid(
+    publication: &SigningKeyPublication,
+    context: &str,
+    transcript: &[u8],
     signature: &[u8],
 ) -> Result<(), CryptoError> {
     let pinned = PinnedSigningKey {
@@ -364,8 +409,8 @@ pub fn verify_hybrid_profile_binding(
         publication,
         SIGNATURE_SUITE_ED25519_MLDSA65_V1,
         &URL_SAFE_NO_PAD.encode(signature),
-        PROFILE_CONTEXT,
-        &profile_transcript(canonical_binding),
+        context,
+        transcript,
     )
     .map_err(|_| CryptoError::AuthenticationFailed)
 }
@@ -497,6 +542,28 @@ mod tests {
         assert!(verify_hybrid_profile_binding(&hybrid.publication(), b"frozen", &frozen).is_err());
         let stripped: [u8; 64] = hybrid_signature[3309..].try_into().expect("component");
         assert!(crate::verify_profile_binding(&hybrid_ed25519, b"frozen", &stripped).is_err());
+    }
+
+    #[test]
+    fn browser_pairing_state_has_its_own_hybrid_domain() {
+        let hybrid = HybridSigningIdentity::generate().expect("hybrid");
+        let signature = hybrid
+            .sign_browser_pairing_state(b"pairing state")
+            .expect("sign");
+        super::verify_hybrid_browser_pairing_state(
+            &hybrid.publication(),
+            b"pairing state",
+            &signature,
+        )
+        .expect("pairing state");
+        assert!(
+            super::verify_hybrid_browser_pairing_state(&hybrid.publication(), b"other", &signature)
+                .is_err()
+        );
+        assert!(
+            verify_hybrid_profile_binding(&hybrid.publication(), b"pairing state", &signature)
+                .is_err()
+        );
     }
 
     #[test]

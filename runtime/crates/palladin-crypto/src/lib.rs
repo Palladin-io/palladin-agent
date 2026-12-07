@@ -35,11 +35,11 @@ pub use hybrid_signing::{
     AGENT_ED25519_SIGNING_KEY_VERSION, AGENT_HYBRID_SIGNING_KEY_VERSION, AGENT_SIGNING_KEY_KIND,
     AgentSigningAuthority, AgentSigningIdentity, EncryptionKeyBinding, HybridSigningIdentity,
     encryption_key_rotation_statement_v2, signing_key_continuity_statement,
-    verify_hybrid_profile_binding,
+    verify_hybrid_browser_pairing_state, verify_hybrid_profile_binding,
 };
 pub use identity::{
     Ed25519Identity, X25519Identity, encryption_key_rotation_statement,
-    verify_browser_pairing_state, verify_encryption_key_rotation, verify_profile_binding,
+    verify_encryption_key_rotation, verify_profile_binding,
 };
 pub use key_wrapper::{
     AgentEncryptionKeys, EncryptionIdentity, RecipientKeyKind, RecipientPublicKey,
