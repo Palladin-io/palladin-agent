@@ -404,7 +404,14 @@ manifests need `palladin browser install` from the updated CLI again to install 
 attest store review or a signed extension artifact. All other origins remain rejected. This list
 does not change extension host-name routing or the selected runtime secure-storage mode.
 
-The local socket is only a rendezvous point. The CLI signs a fresh ephemeral handshake with the
+The host identity is a hybrid Ed25519 + ML-DSA-65 key and both local channels use an X-Wing
+(ML-KEM-768 + X25519) key exchange (`palladin.inject-provider.v2`, `palladin.browser-host-ipc.v2`).
+The earlier X25519/Ed25519 session was withdrawn without negotiation or fallback: after upgrading,
+run `palladin browser install` again, which replaces the old Ed25519 host key with a fresh hybrid
+key and revokes existing browser sessions, then reload the Palladin extension. A mismatched host,
+CLI or extension fails with a request to update Palladin and reload the extension.
+
+The local socket is only a rendezvous point. The CLI signs a fresh X-Wing handshake with the
 OS-secured host identity, the host signs its response, and both derive independent directional
 XChaCha20-Poly1305 keys. On macOS the host also dynamically validates that Google-signed Chrome
 launched it and that Chrome supplied exactly one allowlisted origin before loading the identity.

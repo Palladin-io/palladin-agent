@@ -86,13 +86,16 @@ async fn run_deferred_cases(cases: &[&'static str], action: &'static str) {
         );
         let deferred_password = case == "continued-deferred";
         let succeeds = case == "completed" || continues;
-        let identity = BrowserHostIdentity::from_secret_bytes([59; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[59; 64]).unwrap();
         let (open, pending) = LocalClientHandshake::start(&identity).unwrap();
-        let (session_ready, mut local_session) = accept_local_client(&identity, &open).unwrap();
+        let (session_ready, mut local_session) =
+            accept_local_client(&identity, &serde_json::to_value(&open).unwrap()).unwrap();
         let (stream, mut local) = UnixStream::pair().unwrap();
         let mut client = ExtensionClient {
             stream,
-            session: pending.finish(&session_ready).unwrap(),
+            session: pending
+                .finish(&serde_json::to_value(&session_ready).unwrap())
+                .unwrap(),
         };
         let (mut extension_session, peer) = ExtensionPeer::start(&identity);
         let (native, mut extension) = tokio::io::duplex(32768);

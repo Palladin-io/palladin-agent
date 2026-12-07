@@ -226,6 +226,7 @@ fn direct_read_allowed(slot: SecretSlot) -> bool {
         SecretSlot::IntegrityTrustStateV1
             | SecretSlot::VersionPolicyTrustStateV1
             | SecretSlot::BrowserHostEd25519SecretKeyV1
+            | SecretSlot::BrowserHostHybridSigningKeyV1
             | SecretSlot::BrowserHostLifecycleTokenV1
     )
 }
@@ -241,6 +242,7 @@ fn service_for(slot: SecretSlot) -> &'static str {
         SecretSlot::IntegrityTrustStateV1
         | SecretSlot::VersionPolicyTrustStateV1
         | SecretSlot::BrowserHostEd25519SecretKeyV1
+        | SecretSlot::BrowserHostHybridSigningKeyV1
         | SecretSlot::BrowserHostLifecycleTokenV1 => STATE_SERVICE_V2,
         SecretSlot::LegacyOrganizationApiKeyV2
         | SecretSlot::LegacyX25519PrivateKeyV2
@@ -432,6 +434,9 @@ mod tests {
         assert!(direct_read_allowed(
             SecretSlot::BrowserHostEd25519SecretKeyV1
         ));
+        assert!(direct_read_allowed(
+            SecretSlot::BrowserHostHybridSigningKeyV1
+        ));
         assert!(direct_read_allowed(SecretSlot::BrowserHostLifecycleTokenV1));
         for slot in [
             SecretSlot::OrganizationApiKey,
@@ -462,6 +467,10 @@ mod tests {
         );
         assert_eq!(
             service_for(SecretSlot::BrowserHostEd25519SecretKeyV1),
+            STATE_SERVICE_V2
+        );
+        assert_eq!(
+            service_for(SecretSlot::BrowserHostHybridSigningKeyV1),
             STATE_SERVICE_V2
         );
         assert_eq!(

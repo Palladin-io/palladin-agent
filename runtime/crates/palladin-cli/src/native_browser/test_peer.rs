@@ -6,14 +6,18 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
+use palladin_crypto::XWingKeyPair;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use x25519_dalek::{PublicKey, StaticSecret};
 
 use super::*;
-use palladin_browser_bridge::secure_transport::HostSecureSession;
+use palladin_browser_bridge::secure_transport::{
+    ExtensionSessionOpen, HostSecureSession, INJECT_PROVIDER_SESSION_PROTOCOL,
+};
 
 const FIXTURE_EXTENSION_ORIGIN: &str = "chrome-extension://hmljnknogdeonphikmeofcbkikmpokba/";
+const SESSION_SUITE: &str = "XWING-HKDF-SHA256-XCHACHA20POLY1305";
+const HOST_SIGNATURE_SUITE: &str = "palladin-ed25519-mldsa65-v1";
 
 pub(super) struct ExtensionPeer {
     material: [u8; 112],
@@ -21,19 +25,25 @@ pub(super) struct ExtensionPeer {
 }
 
 impl ExtensionPeer {
-    pub(super) fn start(identity: &BrowserHostIdentity) -> (HostSecureSession, Self) {
-        let secret = StaticSecret::from([23; 32]);
-        let public = PublicKey::from(&secret);
-        let open = ExtensionSessionOpen {
-            protocol: INJECT_PROVIDER_PROTOCOL.to_owned(),
+    fn open_message(kem: &XWingKeyPair) -> ExtensionSessionOpen {
+        ExtensionSessionOpen {
+            protocol: INJECT_PROVIDER_SESSION_PROTOCOL.to_owned(),
             message_type: "session.open".to_owned(),
             extension_nonce: URL_SAFE_NO_PAD.encode([24; 32]),
-            extension_ephemeral_public_key: URL_SAFE_NO_PAD.encode(public.as_bytes()),
-        };
+            extension_kem_public_key: URL_SAFE_NO_PAD.encode(kem.public_key()),
+        }
+    }
+
+    pub(super) fn start(identity: &BrowserHostIdentity) -> (HostSecureSession, Self) {
+        let kem = XWingKeyPair::from_seed_for_vectors([23; 32]);
+        let open = Self::open_message(&kem);
         let (ready, session) = identity
-            .accept(FIXTURE_EXTENSION_ORIGIN, &open)
+            .accept(
+                FIXTURE_EXTENSION_ORIGIN,
+                &serde_json::to_value(&open).expect("open"),
+            )
             .expect("test handshake");
-        let peer = Self::from_ready(secret, &open, &ready);
+        let peer = Self::from_ready(&kem, &open, &ready, &identity.public_key());
         (session, peer)
     }
 
@@ -42,24 +52,25 @@ impl ExtensionPeer {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     {
         let offer: Value = read_message(stream).await.expect("session offer");
-        let secret = StaticSecret::from([23; 32]);
-        let open = ExtensionSessionOpen {
-            protocol: INJECT_PROVIDER_PROTOCOL.to_owned(),
-            message_type: "session.open".to_owned(),
-            extension_nonce: URL_SAFE_NO_PAD.encode([24; 32]),
-            extension_ephemeral_public_key: URL_SAFE_NO_PAD
-                .encode(PublicKey::from(&secret).as_bytes()),
-        };
+        let kem = XWingKeyPair::from_seed_for_vectors([23; 32]);
+        let open = Self::open_message(&kem);
         write_message(stream, &open).await.expect("session open");
-        let ready: HostSessionReady = read_message(stream).await.expect("session ready");
+        let ready: Value = read_message(stream).await.expect("session ready");
         palladin_browser_bridge::secure_transport::verify_host_ready(
             FIXTURE_EXTENSION_ORIGIN,
+            &offer,
+            &open,
+            &kem,
+            &ready,
+        )
+        .expect("authenticated host");
+        let ready: HostSessionReady = serde_json::from_value(ready).expect("session ready");
+        let peer = Self::from_ready(
+            &kem,
             &open,
             &ready,
             offer["hostSigningPublicKey"].as_str().unwrap(),
-        )
-        .expect("authenticated host");
-        let peer = Self::from_ready(secret, &open, &ready);
+        );
         let hello: SecureFrame = read_message(stream).await.expect("operation negotiation");
         assert_eq!(
             peer.open(&hello, 0),
@@ -69,36 +80,46 @@ impl ExtensionPeer {
         peer
     }
 
+    /// Independent derivation of the contract key schedule, so the host is not tested against
+    /// its own session code.
     fn from_ready(
-        secret: StaticSecret,
+        kem: &XWingKeyPair,
         open: &ExtensionSessionOpen,
         ready: &HostSessionReady,
+        host_signing_public_key: &str,
     ) -> Self {
-        let mut transcript = b"palladin.inject-provider.v1\0extension-session-v1\0".to_vec();
+        let mut transcript = b"PLDNV2SIG:INJECT-PROVIDER-SESSION:".to_vec();
         let mut append = |bytes: &[u8]| {
             transcript.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
             transcript.extend_from_slice(bytes);
         };
-        append(FIXTURE_EXTENSION_ORIGIN.as_bytes());
+        for text in [
+            INJECT_PROVIDER_SESSION_PROTOCOL,
+            SESSION_SUITE,
+            HOST_SIGNATURE_SUITE,
+            FIXTURE_EXTENSION_ORIGIN,
+        ] {
+            append(text.as_bytes());
+        }
         for encoded in [
             &open.extension_nonce,
-            &open.extension_ephemeral_public_key,
+            &open.extension_kem_public_key,
             &ready.host_nonce,
-            &ready.host_ephemeral_public_key,
-            &ready.host_signing_public_key,
+            &ready.kem_ciphertext,
+            &host_signing_public_key.to_owned(),
         ] {
-            append(&URL_SAFE_NO_PAD.decode(encoded).expect("wire key"));
+            append(&URL_SAFE_NO_PAD.decode(encoded).expect("wire value"));
         }
-        let host_key: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(&ready.host_ephemeral_public_key)
-            .expect("host key")
+        let ciphertext = URL_SAFE_NO_PAD
+            .decode(&ready.kem_ciphertext)
+            .expect("ciphertext")
             .try_into()
-            .expect("32 bytes");
-        let shared = secret.diffie_hellman(&PublicKey::from(host_key));
+            .expect("1120 bytes");
+        let shared = kem.decapsulate(&ciphertext);
         let mut material = [0; 112];
-        Hkdf::<Sha256>::new(Some(&Sha256::digest(&transcript)), shared.as_bytes())
+        Hkdf::<Sha256>::new(Some(&Sha256::digest(&transcript)), shared.as_ref())
             .expand(
-                b"palladin.inject-provider.v1\0extension-session-keys-v1\0",
+                b"palladin.inject-provider.v2\0session-keys\0",
                 &mut material,
             )
             .expect("derive");
@@ -109,7 +130,7 @@ impl ExtensionPeer {
     }
 
     fn aad_nonce(&self, incoming: bool, sequence: u64) -> (Vec<u8>, [u8; 24]) {
-        let mut aad = b"palladin.inject-provider.v1\0extension-secure-frame-v1\0".to_vec();
+        let mut aad = b"palladin.inject-provider.v2\0secure-frame\0".to_vec();
         aad.extend_from_slice(self.session_id.as_bytes());
         aad.push(0);
         aad.extend_from_slice(if incoming {
@@ -160,7 +181,7 @@ impl ExtensionPeer {
             )
             .expect("encrypt response");
         SecureFrame {
-            protocol: INJECT_PROVIDER_PROTOCOL.to_owned(),
+            protocol: INJECT_PROVIDER_SESSION_PROTOCOL.to_owned(),
             message_type: "secure".to_owned(),
             session_id: self.session_id.clone(),
             sequence: sequence.to_string(),

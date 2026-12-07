@@ -26,13 +26,16 @@ async fn one_authenticated_host_session_advances_three_steps_and_rechecks_every_
         "repeated-stage",
         "expired",
     ] {
-        let identity = BrowserHostIdentity::from_secret_bytes([51; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[51; 64]).unwrap();
         let (open, pending) = LocalClientHandshake::start(&identity).unwrap();
-        let (ready, mut local_session) = accept_local_client(&identity, &open).unwrap();
+        let (ready, mut local_session) =
+            accept_local_client(&identity, &serde_json::to_value(&open).unwrap()).unwrap();
         let (stream, mut local) = UnixStream::pair().unwrap();
         let mut client = ExtensionClient {
             stream,
-            session: pending.finish(&ready).unwrap(),
+            session: pending
+                .finish(&serde_json::to_value(&ready).unwrap())
+                .unwrap(),
         };
         let (mut extension_session, peer) = ExtensionPeer::start(&identity);
         let (native, mut extension) = tokio::io::duplex(32768);

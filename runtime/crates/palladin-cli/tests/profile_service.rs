@@ -303,8 +303,8 @@ async fn explicit_profile_purge_preserves_shared_organization_key_until_last_age
     store
         .set(
             palladin_platform::secure_store::BROWSER_HOST_IDENTITY_OWNER_ID,
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
-            &[7_u8; 32],
+            SecretSlot::BrowserHostHybridSigningKeyV1,
+            &[7_u8; 64],
         )
         .expect("browser host identity fixture");
 
@@ -320,7 +320,7 @@ async fn explicit_profile_purge_preserves_shared_organization_key_until_last_age
     assert!(store.contains(TRUST_OWNER, SecretSlot::VersionPolicyTrustStateV1));
     assert!(store.contains(
         palladin_platform::secure_store::BROWSER_HOST_IDENTITY_OWNER_ID,
-        SecretSlot::BrowserHostEd25519SecretKeyV1,
+        SecretSlot::BrowserHostHybridSigningKeyV1,
     ));
     let registry = service.registry().expect("remaining registry");
     assert_eq!(registry.default, "second");
@@ -333,7 +333,7 @@ async fn explicit_profile_purge_preserves_shared_organization_key_until_last_age
     assert!(store.contains(TRUST_OWNER, SecretSlot::VersionPolicyTrustStateV1));
     assert!(store.contains(
         palladin_platform::secure_store::BROWSER_HOST_IDENTITY_OWNER_ID,
-        SecretSlot::BrowserHostEd25519SecretKeyV1,
+        SecretSlot::BrowserHostHybridSigningKeyV1,
     ));
     assert!(
         service
@@ -1132,7 +1132,7 @@ async fn explicit_purge_removes_native_shared_and_identity_slots() {
     assert!(!store.contains(TRUST_OWNER, SecretSlot::VersionPolicyTrustStateV1));
     assert!(!store.contains(
         palladin_platform::secure_store::BROWSER_HOST_IDENTITY_OWNER_ID,
-        SecretSlot::BrowserHostEd25519SecretKeyV1,
+        SecretSlot::BrowserHostHybridSigningKeyV1,
     ));
     assert!(!root_path.exists());
 }

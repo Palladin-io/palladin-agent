@@ -54,7 +54,6 @@ crypto_box.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 chacha20poly1305.workspace = true
 hkdf.workspace = true
-x25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 palladin-core = { path = "../palladin-core", features = ["local-development"] }
 tempfile.workspace = true

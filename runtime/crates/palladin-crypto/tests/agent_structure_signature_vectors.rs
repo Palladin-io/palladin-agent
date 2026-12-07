@@ -111,7 +111,7 @@ fn vendored_files_match_pinned_digests() {
     );
     assert_eq!(
         hex::encode(Sha256::digest(CONTRACT.as_bytes())),
-        "f35b8fa05ec371ca6f9f6f9c4cd14d710887202e055fa2e3ece397862da7b14d"
+        "0443b6d75d647556c39fa0dd70335e0fdf42e5b2878f6b6d8529bfa23e214b65"
     );
 }
 

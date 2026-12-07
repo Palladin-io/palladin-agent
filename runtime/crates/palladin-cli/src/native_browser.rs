@@ -14,12 +14,12 @@ use palladin_browser_bridge::discovery::{
 };
 use palladin_browser_bridge::framing::{read_message, write_message};
 use palladin_browser_bridge::local_transport::{
-    LOCAL_TRANSPORT_PROTOCOL, LocalClientHandshake, LocalSecureFrame, LocalSessionOpen,
-    LocalSessionReady, accept_local_client,
+    LOCAL_TRANSPORT_PROTOCOL, LocalClientHandshake, LocalSecureFrame, LocalSessionError,
+    accept_local_client,
 };
 use palladin_browser_bridge::secure_transport::{
-    BrowserHostIdentity, ExtensionSessionOpen, HostSessionReady, INJECT_PROVIDER_PROTOCOL,
-    SecureFrame,
+    BrowserHostIdentity, HostSessionReady, INJECT_PROVIDER_PROTOCOL, SecureFrame,
+    SecureTransportError,
 };
 use palladin_browser_bridge::{InjectionFormDefinition, validate_https_page_url};
 use palladin_credential::wait::MAX_WAIT_MS;
@@ -51,17 +51,6 @@ const APPROVAL_TIMEOUT_MARGIN_MS: u64 = 30_000;
 const GRANT_APPROVAL_TIMEOUT: Duration =
     Duration::from_millis(MAX_WAIT_MS + APPROVAL_TIMEOUT_MARGIN_MS);
 const MAX_LOCAL_INJECT_VALIDITY: Duration = Duration::from_millis(MAX_WAIT_MS);
-
-/// Value-free session-local key announcement. The extension keeps this key only in memory and
-/// uses it to validate the signed secure-session transcript; it is not a pairing or trust record.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SessionOffer {
-    protocol: &'static str,
-    #[serde(rename = "type")]
-    message_type: &'static str,
-    host_signing_public_key: String,
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -267,10 +256,10 @@ impl ExtensionClient {
         timeout(HANDSHAKE_TIMEOUT, write_message(&mut stream, &open))
             .await
             .map_err(|_| NativeBrowserError::Unavailable)??;
-        let ready: LocalSessionReady = timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream))
+        let ready: serde_json::Value = timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream))
             .await
             .map_err(|_| NativeBrowserError::Unavailable)??;
-        let session = pending.finish(&ready)?;
+        let session = pending.finish(&serde_json::to_value(&ready).unwrap())?;
         Ok(Self { stream, session })
     }
 
@@ -353,17 +342,13 @@ where
     W: tokio::io::AsyncWrite + Unpin,
     F: Fn(Duration) -> Result<G, NativeBrowserError>,
 {
-    let offer = SessionOffer {
-        protocol: INJECT_PROVIDER_PROTOCOL,
-        message_type: "session.offer",
-        host_signing_public_key: identity.public_key(),
-    };
+    let offer = identity.offer();
     let _lifecycle = lifecycle_guard(HANDSHAKE_TIMEOUT)?;
     timeout(HANDSHAKE_TIMEOUT, write_message(&mut native_output, &offer))
         .await
         .map_err(|_| NativeBrowserError::Unavailable)??;
     drop(_lifecycle);
-    let open: ExtensionSessionOpen = timeout(HANDSHAKE_TIMEOUT, read_message(&mut native_input))
+    let open: serde_json::Value = timeout(HANDSHAKE_TIMEOUT, read_message(&mut native_input))
         .await
         .map_err(|_| NativeBrowserError::Unavailable)??;
     let (ready, mut extension_session) = identity.accept(extension_origin.as_str(), &open)?;
@@ -560,12 +545,19 @@ where
     F: Fn(Duration) -> Result<G, NativeBrowserError>,
 {
     validate_peer(local)?;
-    let local_open: LocalSessionOpen = timeout(HANDSHAKE_TIMEOUT, read_message(local))
+    let local_open: serde_json::Value = timeout(HANDSHAKE_TIMEOUT, read_message(local))
         .await
         .map_err(|_| NativeBrowserError::Unavailable)??;
     let (local_ready, mut local_session) = match accept_local_client(identity, &local_open) {
         Ok(accepted) => accepted,
         Err(error) => {
+            if error == SecureTransportError::UnsupportedProtocol {
+                let _ = timeout(
+                    HANDSHAKE_TIMEOUT,
+                    write_message(local, &LocalSessionError::unsupported_protocol()),
+                )
+                .await;
+            }
             // A reset replaces the identity, so current clients can no longer authenticate here.
             // Surface the revocation; a wrong client alone must not end a valid host.
             drop(lifecycle_guard(HANDSHAKE_TIMEOUT)?);
@@ -1052,50 +1044,46 @@ mod tests {
 
     use super::*;
 
+    fn host_identity() -> BrowserHostIdentity {
+        BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).expect("host identity")
+    }
+
     #[test]
     fn session_offer_is_exact_and_value_free() {
-        let identity = BrowserHostIdentity::from_secret_bytes([41_u8; 32]);
-        let offer = SessionOffer {
-            protocol: INJECT_PROVIDER_PROTOCOL,
-            message_type: "session.offer",
-            host_signing_public_key: identity.public_key(),
-        };
-        let json = serde_json::to_value(offer).expect("offer json");
-        assert_eq!(json.as_object().expect("object").len(), 3);
-        assert_eq!(json["protocol"], INJECT_PROVIDER_PROTOCOL);
+        let identity = host_identity();
+        let json = serde_json::to_value(identity.offer()).expect("offer json");
+        assert_eq!(json.as_object().expect("object").len(), 4);
+        assert_eq!(json["protocol"], "palladin.inject-provider.v2");
         assert_eq!(json["type"], "session.offer");
+        assert_eq!(json["signatureSuiteId"], "palladin-ed25519-mldsa65-v1");
         assert_eq!(json["hostSigningPublicKey"], identity.public_key());
-
-        let vector: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../contracts/inject-provider/v1/secure-session.json"
-        ))
-        .expect("secure-session vector");
-        assert_eq!(vector["offer"]["protocol"], INJECT_PROVIDER_PROTOCOL);
-        assert_eq!(vector["offer"]["type"], "session.offer");
-        assert_eq!(
-            vector["offer"]["hostSigningPublicKey"],
-            vector["ready"]["hostSigningPublicKey"]
-        );
     }
 
     #[tokio::test]
     async fn native_handshake_is_bound_to_the_selected_browser_argument() {
-        use palladin_browser_bridge::secure_transport::verify_host_ready;
+        use palladin_browser_bridge::secure_transport::{ExtensionSessionOpen, verify_host_ready};
 
-        let vector: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../contracts/inject-provider/v1/secure-session.json"
-        ))
-        .expect("session fixture");
-        let open: ExtensionSessionOpen =
-            serde_json::from_value(vector["open"].clone()).expect("extension open");
+        let extension_kem = palladin_crypto::XWingKeyPair::generate().expect("extension key");
+        let open = ExtensionSessionOpen {
+            protocol: "palladin.inject-provider.v2".to_owned(),
+            message_type: "session.open".to_owned(),
+            extension_nonce: base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                [24_u8; 32],
+            ),
+            extension_kem_public_key: base64::Engine::encode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                extension_kem.public_key(),
+            ),
+        };
         for selected in crate::browser::CHROME_EXTENSION_ORIGINS {
             let root = tempfile::tempdir().expect("temporary root");
-            let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+            let identity = host_identity();
             let origin = ChromeExtensionOrigin::from_native_arguments(
                 [std::ffi::OsString::from(selected)].into_iter(),
             )
             .expect("allowlisted Chrome argument");
-            let (host_io, mut extension_io) = tokio::io::duplex(8192);
+            let (host_io, mut extension_io) = tokio::io::duplex(16 * 1024);
             let host = serve_native_host(
                 root.path(),
                 &identity,
@@ -1108,8 +1096,9 @@ mod tests {
                     read_message(&mut extension_io).await.expect("offer");
                 assert_eq!(offer["hostSigningPublicKey"], identity.public_key());
                 write_message(&mut extension_io, &open).await.expect("open");
-                let ready: HostSessionReady = read_message(&mut extension_io).await.expect("ready");
-                verify_host_ready(selected, &open, &ready, &identity.public_key())
+                let ready: serde_json::Value =
+                    read_message(&mut extension_io).await.expect("ready");
+                verify_host_ready(selected, &offer, &open, &extension_kem, &ready)
                     .expect("signature for invoking extension");
                 for other in [
                     "chrome-extension://ecejlpkceehnckgenjafoppffmbmmagf/",
@@ -1118,7 +1107,7 @@ mod tests {
                 ] {
                     if other != *selected {
                         assert!(
-                            verify_host_ready(other, &open, &ready, &identity.public_key())
+                            verify_host_ready(other, &offer, &open, &extension_kem, &ready)
                                 .is_err()
                         );
                     }
@@ -1133,6 +1122,49 @@ mod tests {
             .await
             .expect("bounded handshake");
         }
+    }
+
+    #[tokio::test]
+    async fn native_host_closes_a_v1_extension_session_without_fallback() {
+        let root = tempfile::tempdir().expect("temporary root");
+        let identity = host_identity();
+        let origin = ChromeExtensionOrigin::from_native_arguments(
+            [std::ffi::OsString::from(
+                crate::browser::CHROME_EXTENSION_ORIGINS[0],
+            )]
+            .into_iter(),
+        )
+        .expect("allowlisted Chrome argument");
+        let (host_io, mut extension_io) = tokio::io::duplex(16 * 1024);
+        let host = serve_native_host(
+            root.path(),
+            &identity,
+            origin,
+            tokio::io::split(host_io),
+            |_| Ok(()),
+        );
+        let extension = async {
+            let _: serde_json::Value = read_message(&mut extension_io).await.expect("offer");
+            write_message(
+                &mut extension_io,
+                &serde_json::json!({"protocol":"palladin.inject-provider.v1","type":"session.open",
+                    "extensionNonce":"ISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhISE",
+                    "extensionEphemeralPublicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk"}),
+            )
+            .await
+            .expect("v1 open");
+        };
+        let (result, ()) = timeout(Duration::from_secs(2), async {
+            tokio::join!(host, extension)
+        })
+        .await
+        .expect("bounded handshake");
+        assert!(matches!(
+            result,
+            Err(NativeBrowserError::Secure(
+                SecureTransportError::UnsupportedProtocol
+            ))
+        ));
     }
 
     #[derive(Default)]
@@ -1346,10 +1378,14 @@ mod tests {
 
     #[tokio::test]
     async fn sealed_inject_has_no_plaintext_owner_lifetime() {
-        let identity = BrowserHostIdentity::from_secret_bytes([31_u8; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[31_u8; 64]).unwrap();
         let (open, pending) = LocalClientHandshake::start(&identity).expect("client open");
-        let (ready, _host_session) = accept_local_client(&identity, &open).expect("host accept");
-        let session = pending.finish(&ready).expect("client session");
+        let (ready, _host_session) =
+            accept_local_client(&identity, &serde_json::to_value(&open).unwrap())
+                .expect("host accept");
+        let session = pending
+            .finish(&serde_json::to_value(&ready).unwrap())
+            .expect("client session");
         let (stream, _peer) = UnixStream::pair().expect("socket pair");
         let mut client = ExtensionClient { stream, session };
         let sealed = {
@@ -1398,10 +1434,14 @@ mod tests {
 
     #[tokio::test]
     async fn fully_queued_local_inject_expires_before_host_forward_and_wipes() {
-        let identity = BrowserHostIdentity::from_secret_bytes([37_u8; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[37_u8; 64]).unwrap();
         let (open, pending) = LocalClientHandshake::start(&identity).expect("client open");
-        let (ready, mut host_session) = accept_local_client(&identity, &open).expect("host accept");
-        let mut client_session = pending.finish(&ready).expect("client session");
+        let (ready, mut host_session) =
+            accept_local_client(&identity, &serde_json::to_value(&open).unwrap())
+                .expect("host accept");
+        let mut client_session = pending
+            .finish(&serde_json::to_value(&ready).unwrap())
+            .expect("client session");
         let (mut sender, mut receiver) = UnixStream::pair().expect("socket pair");
         let form = valid_form();
         let request = InjectRequest {
@@ -1542,12 +1582,12 @@ mod tests {
     #[tokio::test]
     async fn cli_and_host_complete_mutually_authenticated_prepare_over_socket() {
         let root = tempfile::tempdir().expect("root");
-        let identity = BrowserHostIdentity::from_secret_bytes([41_u8; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).unwrap();
         let (listener, _guard) = bind_local_listener(root.path()).await.expect("listener");
-        let host_identity = BrowserHostIdentity::from_secret_bytes([41_u8; 32]);
+        let host_identity = BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).unwrap();
         let host = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
-            let open: LocalSessionOpen = read_message(&mut socket).await.expect("open");
+            let open: serde_json::Value = read_message(&mut socket).await.expect("open");
             let (ready, mut session) =
                 accept_local_client(&host_identity, &open).expect("authenticate client");
             write_message(&mut socket, &ready).await.expect("ready");
@@ -1587,14 +1627,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn host_answers_a_v1_cli_with_session_error_and_the_cli_asks_for_an_update() {
+        let identity = BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).unwrap();
+        let session_info = BrowserSessionInfo {
+            browser_session: "a".repeat(32),
+            concurrent: true,
+        };
+        let (mut host_side, mut cli_side) = UnixStream::pair().expect("socket pair");
+        let host = prepare_local_client(&mut host_side, &identity, &session_info, &|_| Ok(()));
+        let v1_cli = async {
+            write_message(
+                &mut cli_side,
+                &serde_json::json!({"protocol":"palladin.browser-host-ipc.v1","type":"session.open",
+                    "clientNonce":"YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE",
+                    "clientEphemeralPublicKey":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQk",
+                    "clientSignature":"CQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQ"}),
+            )
+            .await
+            .expect("v1 open");
+            let answer: serde_json::Value = read_message(&mut cli_side).await.expect("answer");
+            answer
+        };
+        let (result, answer) = tokio::join!(host, v1_cli);
+        assert!(matches!(
+            result,
+            Err(NativeBrowserError::Secure(
+                SecureTransportError::UnsupportedProtocol
+            ))
+        ));
+        assert_eq!(
+            answer,
+            serde_json::to_value(LocalSessionError::unsupported_protocol()).unwrap()
+        );
+
+        let (_, pending) = LocalClientHandshake::start(&identity).expect("client open");
+        let error = NativeBrowserError::from(pending.finish(&answer).unwrap_err());
+        assert!(
+            error
+                .to_string()
+                .contains("update Palladin and reload the Palladin browser extension")
+        );
+    }
+
+    #[tokio::test]
     async fn fake_socket_with_wrong_host_identity_is_rejected() {
         let root = tempfile::tempdir().expect("root");
-        let identity = BrowserHostIdentity::from_secret_bytes([43_u8; 32]);
-        let attacker = BrowserHostIdentity::from_secret_bytes([47_u8; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[43_u8; 64]).unwrap();
+        let attacker = BrowserHostIdentity::from_secret_slice(&[47_u8; 64]).unwrap();
         let (listener, _guard) = bind_local_listener(root.path()).await.expect("listener");
         let fake_host = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.expect("accept");
-            let open: LocalSessionOpen = read_message(&mut socket).await.expect("open");
+            let open: serde_json::Value = read_message(&mut socket).await.expect("open");
             assert!(accept_local_client(&attacker, &open).is_err());
         });
         assert!(

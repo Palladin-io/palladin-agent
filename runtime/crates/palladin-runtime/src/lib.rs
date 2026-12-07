@@ -853,37 +853,47 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
     ) -> Result<BrowserHostAuthorization, RuntimeError> {
         let stored_identity = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
         )?;
         let stored_token = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
             SecretSlot::BrowserHostLifecycleTokenV1,
         )?;
-        if stored_identity.is_some() && stored_token.is_some() {
-            return self.load_browser_host_authorization();
-        }
-        if stored_identity.is_none() && stored_token.is_some() {
-            return Err(RuntimeError::InvalidStoredSecret);
-        }
-        if let Some(secret) = stored_identity {
-            let identity = BrowserHostIdentity::from_secret_slice(secret.expose_secret())?;
-            let lifecycle_token = new_browser_host_lifecycle_token()?;
-            self.secrets.set(
-                BROWSER_HOST_IDENTITY_OWNER_ID,
-                SecretSlot::BrowserHostLifecycleTokenV1,
-                lifecycle_token.as_bytes(),
-            )?;
-            return Ok(BrowserHostAuthorization {
-                identity,
-                lifecycle_token,
-            });
-        }
+        let authorization = match (stored_identity, stored_token) {
+            (Some(_), Some(_)) => self.load_browser_host_authorization()?,
+            (Some(secret), None) => {
+                let identity = BrowserHostIdentity::from_secret_slice(secret.expose_secret())?;
+                let lifecycle_token = new_browser_host_lifecycle_token()?;
+                self.secrets.set(
+                    BROWSER_HOST_IDENTITY_OWNER_ID,
+                    SecretSlot::BrowserHostLifecycleTokenV1,
+                    lifecycle_token.as_bytes(),
+                )?;
+                BrowserHostAuthorization {
+                    identity,
+                    lifecycle_token,
+                }
+            }
+            // A fresh installation, or one that still holds only the withdrawn Ed25519 host key.
+            // The new identity gets a new lifecycle token, which revokes every older session.
+            (None, _) => self.provision_hybrid_browser_host_identity()?,
+        };
+        self.secrets.delete(
+            BROWSER_HOST_IDENTITY_OWNER_ID,
+            SecretSlot::BrowserHostEd25519SecretKeyV1,
+        )?;
+        Ok(authorization)
+    }
+
+    fn provision_hybrid_browser_host_identity(
+        &self,
+    ) -> Result<BrowserHostAuthorization, RuntimeError> {
         let identity = BrowserHostIdentity::generate()?;
         let lifecycle_token = new_browser_host_lifecycle_token()?;
         let secret = identity.secret_bytes();
         self.secrets.set(
             BROWSER_HOST_IDENTITY_OWNER_ID,
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
             secret.as_ref(),
         )?;
         if let Err(error) = self.secrets.set(
@@ -895,7 +905,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 .secrets
                 .delete(
                     BROWSER_HOST_IDENTITY_OWNER_ID,
-                    SecretSlot::BrowserHostEd25519SecretKeyV1,
+                    SecretSlot::BrowserHostHybridSigningKeyV1,
                 )
                 .is_err()
             {
@@ -968,6 +978,10 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         )?;
         self.secrets.delete(
             BROWSER_HOST_IDENTITY_OWNER_ID,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
+        )?;
+        self.secrets.delete(
+            BROWSER_HOST_IDENTITY_OWNER_ID,
             SecretSlot::BrowserHostEd25519SecretKeyV1,
         )?;
         Ok(BrowserHostRevocationGuard { _lock: lock })
@@ -976,7 +990,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
     fn load_browser_host_authorization(&self) -> Result<BrowserHostAuthorization, RuntimeError> {
         let identity = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
         )?;
         let lifecycle = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
@@ -4146,6 +4160,10 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         self.secrets.delete(
             BROWSER_HOST_IDENTITY_OWNER_ID,
             SecretSlot::BrowserHostLifecycleTokenV1,
+        )?;
+        self.secrets.delete(
+            BROWSER_HOST_IDENTITY_OWNER_ID,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
         )?;
         self.secrets.delete(
             BROWSER_HOST_IDENTITY_OWNER_ID,
@@ -8319,7 +8337,6 @@ mod tests {
             .expect("repeat authorization snapshot");
         assert_eq!(provisioned.public_key(), reopened.public_key());
         assert_eq!(provisioned.public_key(), repeated.public_key());
-        assert_eq!(provisioned.fingerprint(), reopened.fingerprint());
         assert_eq!(
             authorization.lifecycle_token(),
             repeated_authorization.lifecycle_token(),
@@ -8332,10 +8349,10 @@ mod tests {
                 .expect("store")
                 .get(&(
                     BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(),
-                    SecretSlot::BrowserHostEd25519SecretKeyV1,
+                    SecretSlot::BrowserHostHybridSigningKeyV1,
                 ))
                 .map(Vec::len),
-            Some(32)
+            Some(64)
         );
         assert_eq!(
             store
@@ -8359,7 +8376,7 @@ mod tests {
         store
             .set(
                 BROWSER_HOST_IDENTITY_OWNER_ID,
-                SecretSlot::BrowserHostEd25519SecretKeyV1,
+                SecretSlot::BrowserHostHybridSigningKeyV1,
                 &[9_u8; 31],
             )
             .expect("seed malformed identity");
@@ -8385,10 +8402,108 @@ mod tests {
                 .expect("store")
                 .get(&(
                     BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(),
-                    SecretSlot::BrowserHostEd25519SecretKeyV1,
+                    SecretSlot::BrowserHostHybridSigningKeyV1,
                 ))
                 .map(Vec::len),
             Some(31)
+        );
+    }
+
+    #[test]
+    fn upgrade_replaces_the_withdrawn_ed25519_host_key_and_revokes_old_sessions() {
+        let root = tempfile::tempdir().expect("root");
+        let repository = ProfileRepository::new(root.path().join("state")).expect("repository");
+        let store = MemorySecretStore::default();
+        let old_token = [7_u8; BROWSER_HOST_LIFECYCLE_TOKEN_BYTES];
+        for (slot, value) in [
+            (SecretSlot::BrowserHostEd25519SecretKeyV1, &[9_u8; 32][..]),
+            (SecretSlot::BrowserHostLifecycleTokenV1, &old_token[..]),
+        ] {
+            store
+                .set(BROWSER_HOST_IDENTITY_OWNER_ID, slot, value)
+                .expect("seed v1 installation");
+        }
+        let service = RuntimeService::new(repository, store.clone());
+        assert!(matches!(
+            service.browser_host_identity(),
+            Err(RuntimeError::BrowserHostNotProvisioned)
+        ));
+
+        let upgraded = service
+            .provision_browser_host_authorization()
+            .expect("upgrade");
+        assert_ne!(upgraded.lifecycle_token(), &old_token);
+        assert!(matches!(
+            service.browser_host_lifecycle_guard(&old_token),
+            Err(RuntimeError::BrowserHostRevoked)
+        ));
+        let values = store.0.lock().expect("store");
+        let slot = |slot| values.get(&(BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(), slot));
+        assert_eq!(
+            slot(SecretSlot::BrowserHostHybridSigningKeyV1).map(Vec::len),
+            Some(64)
+        );
+        assert!(slot(SecretSlot::BrowserHostEd25519SecretKeyV1).is_none());
+        drop(values);
+        assert_eq!(
+            service
+                .browser_host_identity()
+                .expect("reopen")
+                .public_key(),
+            upgraded.identity().public_key()
+        );
+    }
+
+    #[test]
+    fn failed_upgrade_token_rotation_removes_the_new_identity_and_keeps_the_old_installation() {
+        struct TokenWriteFails(MemorySecretStore);
+        impl SecretStore for TokenWriteFails {
+            fn get(
+                &self,
+                owner_id: &str,
+                slot: SecretSlot,
+            ) -> Result<Option<secrecy::SecretSlice<u8>>, StoreError> {
+                self.0.get(owner_id, slot)
+            }
+            fn set(
+                &self,
+                owner_id: &str,
+                slot: SecretSlot,
+                secret: &[u8],
+            ) -> Result<(), StoreError> {
+                if slot == SecretSlot::BrowserHostLifecycleTokenV1 {
+                    return Err(StoreError::Unavailable);
+                }
+                self.0.set(owner_id, slot, secret)
+            }
+            fn delete(&self, owner_id: &str, slot: SecretSlot) -> Result<(), StoreError> {
+                self.0.delete(owner_id, slot)
+            }
+        }
+
+        let root = tempfile::tempdir().expect("root");
+        let repository = ProfileRepository::new(root.path().join("state")).expect("repository");
+        let store = MemorySecretStore::default();
+        for (slot, value) in [
+            (SecretSlot::BrowserHostEd25519SecretKeyV1, [9_u8; 32]),
+            (SecretSlot::BrowserHostLifecycleTokenV1, [7_u8; 32]),
+        ] {
+            store
+                .set(BROWSER_HOST_IDENTITY_OWNER_ID, slot, &value)
+                .expect("seed v1 installation");
+        }
+        let service = RuntimeService::new(repository, TokenWriteFails(store.clone()));
+        assert!(service.provision_browser_host_authorization().is_err());
+        let values = store.0.lock().expect("store");
+        let slot = |slot| values.get(&(BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(), slot));
+        assert!(slot(SecretSlot::BrowserHostHybridSigningKeyV1).is_none());
+        assert_eq!(
+            slot(SecretSlot::BrowserHostEd25519SecretKeyV1),
+            Some(&vec![9_u8; 32])
+        );
+        assert_eq!(
+            slot(SecretSlot::BrowserHostLifecycleTokenV1),
+            Some(&vec![7_u8; 32])
         );
     }
 
@@ -8453,7 +8568,7 @@ mod tests {
         )));
         assert!(!values.contains_key(&(
             BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(),
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
         )));
     }
 

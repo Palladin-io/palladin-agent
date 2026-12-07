@@ -1,34 +1,39 @@
-//! Mutually authenticated local transport between the CLI and the Native Messaging host.
+//! Mutually authenticated local transport between the CLI and the Native Messaging host
+//! (palladin-protocol `contracts/inject-provider/v2/browser-host-ipc.json`).
 //!
-//! The Unix socket is only a rendezvous point. Both peers must prove possession of the durable
-//! browser-host identity held in OS secure storage before any Inject message is accepted. Fresh
-//! X25519 material derives independent directional XChaCha20-Poly1305 keys for every connection.
+//! The Unix socket is only a rendezvous point. Both peers load the durable hybrid browser-host
+//! key from OS secure storage and prove possession before any Inject message is accepted. A fresh
+//! X-Wing key pair of the client derives independent directional XChaCha20-Poly1305 keys for
+//! every connection. There is no negotiation and no classic fallback.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chacha20poly1305::{
     Key, KeyInit, XChaCha20Poly1305, XNonce,
     aead::{Aead, Payload},
 };
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use hkdf::Hkdf;
+use palladin_crypto::{
+    CryptoError, XWING_CIPHERTEXT_BYTES, XWING_PUBLIC_KEY_BYTES, XWingKeyPair, xwing_encapsulate,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sha2::{Digest, Sha256};
-use x25519_dalek::{PublicKey, StaticSecret};
+use serde_json::Value;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::secure_transport::{BrowserHostIdentity, SecureTransportError};
+use crate::secure_transport::{
+    BrowserHostIdentity, Encapsulation, HOST_SIGNATURE_BYTES, HOST_SIGNATURE_SUITE, KemCiphertext,
+    KemPublicKey, MAX_SECURE_PLAINTEXT_BYTES, MaterialOffset, NONCE_BYTES, SESSION_ID_BYTES,
+    SESSION_MATERIAL_BYTES, SESSION_SUITE, SecureTransportError, append_item, decode_array,
+    decode_frame_ciphertext, decode_message, decode_vec, derive_session_material, directional_keys,
+    frame_aad, frame_nonce, parse_sequence, session_id, verify_host_signature,
+};
 
-pub const LOCAL_TRANSPORT_PROTOCOL: &str = "palladin.browser-host-ipc.v1";
+pub const LOCAL_TRANSPORT_PROTOCOL: &str = "palladin.browser-host-ipc.v2";
 
-const CLIENT_OPEN_DOMAIN: &[u8] = b"palladin.browser-host-ipc.v1\0client-open-v1\0";
-const SESSION_DOMAIN: &[u8] = b"palladin.browser-host-ipc.v1\0session-v1\0";
-const SESSION_ID_DOMAIN: &[u8] = b"palladin.browser-host-ipc.v1\0session-id-v1\0";
-const KEY_DERIVATION_INFO: &[u8] = b"palladin.browser-host-ipc.v1\0session-keys-v1\0";
-const FRAME_AAD_DOMAIN: &[u8] = b"palladin.browser-host-ipc.v1\0secure-frame-v1\0";
-const KEY_BYTES: usize = 32;
-const SIGNATURE_BYTES: usize = 64;
-const MATERIAL_BYTES: usize = 112;
-const MAX_PLAINTEXT_BYTES: usize = 768 * 1024;
+const OPEN_CONTEXT: &str = "PLDNV2SIG:BROWSER-HOST-IPC-OPEN:";
+const SESSION_CONTEXT: &str = "PLDNV2SIG:BROWSER-HOST-IPC-SESSION:";
+const SESSION_ID_DOMAIN: &[u8] = b"palladin.browser-host-ipc.v2\0session-id\0";
+const KEY_DERIVATION_INFO: &[u8] = b"palladin.browser-host-ipc.v2\0session-keys\0";
+const FRAME_AAD_DOMAIN: &[u8] = b"palladin.browser-host-ipc.v2\0secure-frame\0";
+const UNSUPPORTED_PROTOCOL_CODE: &str = "unsupported-protocol";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -37,7 +42,7 @@ pub struct LocalSessionOpen {
     #[serde(rename = "type")]
     pub message_type: String,
     pub client_nonce: String,
-    pub client_ephemeral_public_key: String,
+    pub client_kem_public_key: String,
     pub client_signature: String,
 }
 
@@ -49,9 +54,31 @@ pub struct LocalSessionReady {
     pub message_type: String,
     pub client_nonce: String,
     pub host_nonce: String,
-    pub host_ephemeral_public_key: String,
+    pub kem_ciphertext: String,
     pub host_signature: String,
     pub session_id: String,
+}
+
+/// The host's only answer to a `session.open` of another protocol, sent before any session
+/// exists and followed by closing the connection.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalSessionError {
+    pub protocol: String,
+    #[serde(rename = "type")]
+    pub message_type: String,
+    pub code: String,
+}
+
+impl LocalSessionError {
+    #[must_use]
+    pub fn unsupported_protocol() -> Self {
+        Self {
+            protocol: LOCAL_TRANSPORT_PROTOCOL.to_owned(),
+            message_type: "session.error".to_owned(),
+            code: UNSUPPORTED_PROTOCOL_CODE.to_owned(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -66,164 +93,170 @@ pub struct LocalSecureFrame {
 }
 
 pub struct LocalClientHandshake {
-    client_nonce: [u8; KEY_BYTES],
-    client_ephemeral_secret: Zeroizing<[u8; KEY_BYTES]>,
-    client_ephemeral_public_key: [u8; KEY_BYTES],
-    host_signing_public_key: [u8; KEY_BYTES],
+    client_nonce: [u8; NONCE_BYTES],
+    client_kem: XWingKeyPair,
+    host_signing_public_key: Vec<u8>,
 }
 
 impl LocalClientHandshake {
     pub fn start(
         identity: &BrowserHostIdentity,
     ) -> Result<(LocalSessionOpen, Self), SecureTransportError> {
-        let mut client_nonce = [0_u8; KEY_BYTES];
-        let mut client_ephemeral_secret = [0_u8; KEY_BYTES];
+        let mut client_nonce = [0_u8; NONCE_BYTES];
         getrandom::fill(&mut client_nonce).map_err(|_| SecureTransportError::Randomness)?;
-        getrandom::fill(&mut client_ephemeral_secret)
-            .map_err(|_| SecureTransportError::Randomness)?;
-        let client_secret = StaticSecret::from(client_ephemeral_secret);
-        let client_ephemeral_public_key = PublicKey::from(&client_secret).to_bytes();
-        let host_signing_public_key = identity.verifying_key_bytes();
-        let transcript = client_open_transcript(
+        let client_kem = XWingKeyPair::generate().map_err(|_| SecureTransportError::Randomness)?;
+        Self::start_with(identity, client_nonce, client_kem)
+    }
+
+    pub(crate) fn start_with(
+        identity: &BrowserHostIdentity,
+        client_nonce: [u8; NONCE_BYTES],
+        client_kem: XWingKeyPair,
+    ) -> Result<(LocalSessionOpen, Self), SecureTransportError> {
+        let host_signing_public_key = identity.public_key_bytes().to_vec();
+        let transcript = open_transcript(
             &client_nonce,
-            &client_ephemeral_public_key,
+            client_kem.public_key(),
             &host_signing_public_key,
-        );
-        let client_signature = identity.sign_message(&transcript);
+        )?;
         let open = LocalSessionOpen {
             protocol: LOCAL_TRANSPORT_PROTOCOL.to_owned(),
             message_type: "session.open".to_owned(),
             client_nonce: URL_SAFE_NO_PAD.encode(client_nonce),
-            client_ephemeral_public_key: URL_SAFE_NO_PAD.encode(client_ephemeral_public_key),
-            client_signature: URL_SAFE_NO_PAD.encode(client_signature),
+            client_kem_public_key: URL_SAFE_NO_PAD.encode(client_kem.public_key()),
+            client_signature: identity.sign(OPEN_CONTEXT, &transcript)?,
         };
         Ok((
             open,
             Self {
                 client_nonce,
-                client_ephemeral_secret: Zeroizing::new(client_ephemeral_secret),
-                client_ephemeral_public_key,
+                client_kem,
                 host_signing_public_key,
             },
         ))
     }
 
-    pub fn finish(
-        self,
-        ready: &LocalSessionReady,
-    ) -> Result<LocalSecureSession, SecureTransportError> {
-        if ready.protocol != LOCAL_TRANSPORT_PROTOCOL
-            || ready.message_type != "session.ready"
-            || ready.client_nonce != URL_SAFE_NO_PAD.encode(self.client_nonce)
+    /// Verify the host with the key this client loaded from OS secure storage, then decapsulate.
+    /// A `session.error` or a message of another protocol fails with `UnsupportedProtocol`.
+    pub fn finish(self, ready: &Value) -> Result<LocalSecureSession, SecureTransportError> {
+        if ready.get("protocol").and_then(Value::as_str) == Some(LOCAL_TRANSPORT_PROTOCOL)
+            && ready.get("type").and_then(Value::as_str) == Some("session.error")
         {
+            return Err(SecureTransportError::UnsupportedProtocol);
+        }
+        let ready: LocalSessionReady =
+            decode_message(ready, LOCAL_TRANSPORT_PROTOCOL, "session.ready")?;
+        if ready.client_nonce != URL_SAFE_NO_PAD.encode(self.client_nonce) {
             return Err(SecureTransportError::InvalidHandshake);
         }
-        let host_nonce = decode_exact::<KEY_BYTES>(&ready.host_nonce)?;
-        let host_ephemeral_public_key =
-            decode_exact::<KEY_BYTES>(&ready.host_ephemeral_public_key)?;
-        let host_signature = decode_exact::<SIGNATURE_BYTES>(&ready.host_signature)?;
+        let host_nonce =
+            decode_array::<NONCE_BYTES>(&ready.host_nonce, SecureTransportError::InvalidHandshake)?;
+        let kem_ciphertext = decode_array::<XWING_CIPHERTEXT_BYTES>(
+            &ready.kem_ciphertext,
+            SecureTransportError::InvalidKemCiphertext,
+        )?;
+        decode_vec(
+            &ready.host_signature,
+            HOST_SIGNATURE_BYTES,
+            SecureTransportError::InvalidHandshake,
+        )?;
+        decode_vec(
+            &ready.session_id,
+            SESSION_ID_BYTES,
+            SecureTransportError::InvalidHandshake,
+        )?;
         let transcript = session_transcript(
             &self.client_nonce,
-            &self.client_ephemeral_public_key,
+            self.client_kem.public_key(),
             &host_nonce,
-            &host_ephemeral_public_key,
+            &kem_ciphertext,
             &self.host_signing_public_key,
-        );
-        let verifying = VerifyingKey::from_bytes(&self.host_signing_public_key)
-            .map_err(|_| SecureTransportError::InvalidSignature)?;
-        verifying
-            .verify(&transcript, &Signature::from_bytes(&host_signature))
-            .map_err(|_| SecureTransportError::InvalidSignature)?;
-        if ready.session_id != session_id(&transcript, &host_signature) {
+        )?;
+        verify_host_signature(
+            &self.host_signing_public_key,
+            SESSION_CONTEXT,
+            &transcript,
+            &ready.host_signature,
+            SecureTransportError::InvalidSignature,
+        )?;
+        if ready.session_id != session_id(SESSION_ID_DOMAIN, &transcript, &ready.host_signature)? {
             return Err(SecureTransportError::InvalidHandshake);
         }
-        let secret = StaticSecret::from(*self.client_ephemeral_secret);
-        let shared = Zeroizing::new(
-            secret
-                .diffie_hellman(&PublicKey::from(host_ephemeral_public_key))
-                .to_bytes(),
-        );
-        reject_zero_shared(&shared)?;
-        let material = derive_material(&shared, &transcript)?;
+        let shared = self.client_kem.decapsulate(&kem_ciphertext);
+        let material = derive_session_material(&shared, &transcript, KEY_DERIVATION_INFO)?;
         Ok(LocalSecureSession::from_material(
-            ready.session_id.clone(),
-            material,
+            ready.session_id,
+            &material,
             LocalRole::Client,
         ))
     }
 }
 
+/// Host side: verify that the client holds the same durable key, encapsulate once and sign the
+/// session. `UnsupportedProtocol` must be answered with [`LocalSessionError`] and a close.
 pub fn accept_local_client(
     identity: &BrowserHostIdentity,
-    open: &LocalSessionOpen,
+    open: &Value,
 ) -> Result<(LocalSessionReady, LocalSecureSession), SecureTransportError> {
-    let mut host_nonce = [0_u8; KEY_BYTES];
-    let mut host_ephemeral_secret = [0_u8; KEY_BYTES];
+    let mut host_nonce = [0_u8; NONCE_BYTES];
     getrandom::fill(&mut host_nonce).map_err(|_| SecureTransportError::Randomness)?;
-    getrandom::fill(&mut host_ephemeral_secret).map_err(|_| SecureTransportError::Randomness)?;
-    let result =
-        accept_local_client_with_material(identity, open, host_nonce, host_ephemeral_secret);
-    host_ephemeral_secret.zeroize();
-    result
+    accept_local_client_with(identity, open, host_nonce, xwing_encapsulate)
 }
 
-fn accept_local_client_with_material(
+pub(crate) fn accept_local_client_with(
     identity: &BrowserHostIdentity,
-    open: &LocalSessionOpen,
-    host_nonce: [u8; KEY_BYTES],
-    host_ephemeral_secret: [u8; KEY_BYTES],
+    open: &Value,
+    host_nonce: [u8; NONCE_BYTES],
+    encapsulate: impl FnOnce(&KemPublicKey) -> Result<Encapsulation, CryptoError>,
 ) -> Result<(LocalSessionReady, LocalSecureSession), SecureTransportError> {
-    if open.protocol != LOCAL_TRANSPORT_PROTOCOL || open.message_type != "session.open" {
-        return Err(SecureTransportError::InvalidHandshake);
-    }
-    let client_nonce = decode_exact::<KEY_BYTES>(&open.client_nonce)?;
-    let client_ephemeral_public_key = decode_exact::<KEY_BYTES>(&open.client_ephemeral_public_key)?;
-    let client_signature = decode_exact::<SIGNATURE_BYTES>(&open.client_signature)?;
-    let host_signing_public_key = identity.verifying_key_bytes();
-    let client_transcript = client_open_transcript(
-        &client_nonce,
-        &client_ephemeral_public_key,
-        &host_signing_public_key,
-    );
-    let verifying = VerifyingKey::from_bytes(&host_signing_public_key)
-        .map_err(|_| SecureTransportError::InvalidSignature)?;
-    verifying
-        .verify(
-            &client_transcript,
-            &Signature::from_bytes(&client_signature),
-        )
-        .map_err(|_| SecureTransportError::InvalidSignature)?;
-
-    let host_secret = StaticSecret::from(host_ephemeral_secret);
-    let host_ephemeral_public_key = PublicKey::from(&host_secret).to_bytes();
+    let open: LocalSessionOpen = decode_message(open, LOCAL_TRANSPORT_PROTOCOL, "session.open")?;
+    let client_nonce =
+        decode_array::<NONCE_BYTES>(&open.client_nonce, SecureTransportError::InvalidHandshake)?;
+    let client_kem_public_key = decode_array::<XWING_PUBLIC_KEY_BYTES>(
+        &open.client_kem_public_key,
+        SecureTransportError::InvalidKemPublicKey,
+    )?;
+    decode_vec(
+        &open.client_signature,
+        HOST_SIGNATURE_BYTES,
+        SecureTransportError::InvalidHandshake,
+    )?;
+    let host_signing_public_key = identity.public_key_bytes();
+    verify_host_signature(
+        host_signing_public_key,
+        OPEN_CONTEXT,
+        &open_transcript(
+            &client_nonce,
+            &client_kem_public_key,
+            host_signing_public_key,
+        )?,
+        &open.client_signature,
+        SecureTransportError::InvalidSignature,
+    )?;
+    let (kem_ciphertext, shared) = encapsulate(&client_kem_public_key)
+        .map_err(|_| SecureTransportError::InvalidKemPublicKey)?;
     let transcript = session_transcript(
         &client_nonce,
-        &client_ephemeral_public_key,
+        &client_kem_public_key,
         &host_nonce,
-        &host_ephemeral_public_key,
-        &host_signing_public_key,
-    );
-    let host_signature = identity.sign_message(&transcript);
-    let session_id = session_id(&transcript, &host_signature);
-    let shared = Zeroizing::new(
-        host_secret
-            .diffie_hellman(&PublicKey::from(client_ephemeral_public_key))
-            .to_bytes(),
-    );
-    reject_zero_shared(&shared)?;
-    let material = derive_material(&shared, &transcript)?;
+        &kem_ciphertext,
+        host_signing_public_key,
+    )?;
+    let host_signature = identity.sign(SESSION_CONTEXT, &transcript)?;
+    let session_id = session_id(SESSION_ID_DOMAIN, &transcript, &host_signature)?;
+    let material = derive_session_material(&shared, &transcript, KEY_DERIVATION_INFO)?;
     let ready = LocalSessionReady {
         protocol: LOCAL_TRANSPORT_PROTOCOL.to_owned(),
         message_type: "session.ready".to_owned(),
-        client_nonce: open.client_nonce.clone(),
+        client_nonce: open.client_nonce,
         host_nonce: URL_SAFE_NO_PAD.encode(host_nonce),
-        host_ephemeral_public_key: URL_SAFE_NO_PAD.encode(host_ephemeral_public_key),
-        host_signature: URL_SAFE_NO_PAD.encode(host_signature),
+        kem_ciphertext: URL_SAFE_NO_PAD.encode(kem_ciphertext),
+        host_signature,
         session_id: session_id.clone(),
     };
     Ok((
         ready,
-        LocalSecureSession::from_material(session_id, material, LocalRole::Host),
+        LocalSecureSession::from_material(session_id, &material, LocalRole::Host),
     ))
 }
 
@@ -242,30 +275,21 @@ pub struct LocalSecureSession {
 impl LocalSecureSession {
     fn from_material(
         session_id: String,
-        material: Zeroizing<[u8; MATERIAL_BYTES]>,
+        material: &[u8; SESSION_MATERIAL_BYTES],
         role: LocalRole,
     ) -> Self {
-        let (send_key_range, receive_key_range, send_nonce_range, receive_nonce_range) = match role
-        {
-            LocalRole::Host => (0..32, 32..64, 64..88, 88..112),
-            LocalRole::Client => (32..64, 0..32, 88..112, 64..88),
-        };
-        let mut send_key = [0_u8; 32];
-        send_key.copy_from_slice(&material[send_key_range]);
-        let mut receive_key = [0_u8; 32];
-        receive_key.copy_from_slice(&material[receive_key_range]);
-        let mut send_nonce_base = [0_u8; 24];
-        send_nonce_base.copy_from_slice(&material[send_nonce_range]);
-        let mut receive_nonce_base = [0_u8; 24];
-        receive_nonce_base.copy_from_slice(&material[receive_nonce_range]);
         let (send_direction, receive_direction) = match role {
             LocalRole::Host => (Direction::HostToClient, Direction::ClientToHost),
             LocalRole::Client => (Direction::ClientToHost, Direction::HostToClient),
         };
+        let (send_key, send_nonce_base) =
+            directional_keys(material, send_direction.material_offset());
+        let (receive_key, receive_nonce_base) =
+            directional_keys(material, receive_direction.material_offset());
         Self {
             session_id,
-            send_key: Zeroizing::new(send_key),
-            receive_key: Zeroizing::new(receive_key),
+            send_key,
+            receive_key,
             send_nonce_base,
             receive_nonce_base,
             send_direction,
@@ -282,7 +306,7 @@ impl LocalSecureSession {
         let plaintext = Zeroizing::new(
             serde_json::to_vec(message).map_err(|_| SecureTransportError::InvalidMessage)?,
         );
-        if plaintext.is_empty() || plaintext.len() > MAX_PLAINTEXT_BYTES {
+        if plaintext.is_empty() || plaintext.len() > MAX_SECURE_PLAINTEXT_BYTES {
             return Err(SecureTransportError::InvalidMessage);
         }
         let sequence = self.send_sequence;
@@ -292,7 +316,12 @@ impl LocalSecureSession {
                 XNonce::from_slice(&frame_nonce(self.send_nonce_base, sequence)),
                 Payload {
                     msg: plaintext.as_ref(),
-                    aad: &frame_aad(&self.session_id, self.send_direction, sequence),
+                    aad: &frame_aad(
+                        FRAME_AAD_DOMAIN,
+                        &self.session_id,
+                        self.send_direction.label(),
+                        sequence,
+                    ),
                 },
             )
             .map_err(|_| SecureTransportError::Encryption)?;
@@ -313,19 +342,16 @@ impl LocalSecureSession {
         &mut self,
         frame: &LocalSecureFrame,
     ) -> Result<T, SecureTransportError> {
-        if frame.protocol != LOCAL_TRANSPORT_PROTOCOL
-            || frame.message_type != "secure"
+        if frame.protocol != LOCAL_TRANSPORT_PROTOCOL {
+            return Err(SecureTransportError::UnsupportedProtocol);
+        }
+        if frame.message_type != "secure"
             || frame.session_id != self.session_id
             || parse_sequence(&frame.sequence)? != self.receive_sequence
         {
             return Err(SecureTransportError::InvalidFrame);
         }
-        let ciphertext = URL_SAFE_NO_PAD
-            .decode(&frame.ciphertext)
-            .map_err(|_| SecureTransportError::InvalidFrame)?;
-        if ciphertext.len() <= 16 || ciphertext.len() > MAX_PLAINTEXT_BYTES + 16 {
-            return Err(SecureTransportError::InvalidFrame);
-        }
+        let ciphertext = decode_frame_ciphertext(&frame.ciphertext)?;
         let sequence = self.receive_sequence;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(self.receive_key.as_ref()));
         let plaintext = Zeroizing::new(
@@ -334,7 +360,12 @@ impl LocalSecureSession {
                     XNonce::from_slice(&frame_nonce(self.receive_nonce_base, sequence)),
                     Payload {
                         msg: &ciphertext,
-                        aad: &frame_aad(&self.session_id, self.receive_direction, sequence),
+                        aad: &frame_aad(
+                            FRAME_AAD_DOMAIN,
+                            &self.session_id,
+                            self.receive_direction.label(),
+                            sequence,
+                        ),
                     },
                 )
                 .map_err(|_| SecureTransportError::Authentication)?,
@@ -389,127 +420,98 @@ impl Direction {
             Self::ClientToHost => b"client-to-host",
         }
     }
+
+    const fn material_offset(self) -> MaterialOffset {
+        match self {
+            Self::HostToClient => MaterialOffset::First,
+            Self::ClientToHost => MaterialOffset::Second,
+        }
+    }
 }
 
-fn client_open_transcript(
-    client_nonce: &[u8; 32],
-    client_ephemeral_public_key: &[u8; 32],
-    host_signing_public_key: &[u8; 32],
-) -> Zeroizing<Vec<u8>> {
-    let mut transcript = Zeroizing::new(Vec::with_capacity(180));
-    transcript.extend_from_slice(CLIENT_OPEN_DOMAIN);
-    append_bytes(&mut transcript, client_nonce);
-    append_bytes(&mut transcript, client_ephemeral_public_key);
-    append_bytes(&mut transcript, host_signing_public_key);
-    transcript
+pub(crate) fn open_transcript(
+    client_nonce: &[u8; NONCE_BYTES],
+    client_kem_public_key: &KemPublicKey,
+    host_signing_public_key: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, SecureTransportError> {
+    let mut transcript = Zeroizing::new(Vec::with_capacity(3_300));
+    transcript.extend_from_slice(OPEN_CONTEXT.as_bytes());
+    for item in [
+        LOCAL_TRANSPORT_PROTOCOL.as_bytes(),
+        HOST_SIGNATURE_SUITE.as_bytes(),
+        client_nonce,
+        client_kem_public_key,
+        host_signing_public_key,
+    ] {
+        append_item(&mut transcript, item)?;
+    }
+    Ok(transcript)
 }
 
-fn session_transcript(
-    client_nonce: &[u8; 32],
-    client_ephemeral_public_key: &[u8; 32],
-    host_nonce: &[u8; 32],
-    host_ephemeral_public_key: &[u8; 32],
-    host_signing_public_key: &[u8; 32],
-) -> Zeroizing<Vec<u8>> {
-    let mut transcript = Zeroizing::new(Vec::with_capacity(260));
-    transcript.extend_from_slice(SESSION_DOMAIN);
-    append_bytes(&mut transcript, client_nonce);
-    append_bytes(&mut transcript, client_ephemeral_public_key);
-    append_bytes(&mut transcript, host_nonce);
-    append_bytes(&mut transcript, host_ephemeral_public_key);
-    append_bytes(&mut transcript, host_signing_public_key);
-    transcript
+pub(crate) fn session_transcript(
+    client_nonce: &[u8; NONCE_BYTES],
+    client_kem_public_key: &KemPublicKey,
+    host_nonce: &[u8; NONCE_BYTES],
+    kem_ciphertext: &KemCiphertext,
+    host_signing_public_key: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, SecureTransportError> {
+    let mut transcript = Zeroizing::new(Vec::with_capacity(4_500));
+    transcript.extend_from_slice(SESSION_CONTEXT.as_bytes());
+    for item in [
+        LOCAL_TRANSPORT_PROTOCOL.as_bytes(),
+        SESSION_SUITE.as_bytes(),
+        HOST_SIGNATURE_SUITE.as_bytes(),
+        client_nonce,
+        client_kem_public_key,
+        host_nonce,
+        kem_ciphertext,
+        host_signing_public_key,
+    ] {
+        append_item(&mut transcript, item)?;
+    }
+    Ok(transcript)
 }
 
-fn append_bytes(target: &mut Vec<u8>, value: &[u8]) {
-    let length = u32::try_from(value.len()).expect("bounded handshake item");
-    target.extend_from_slice(&length.to_be_bytes());
-    target.extend_from_slice(value);
-}
-
-fn session_id(transcript: &[u8], signature: &[u8; 64]) -> String {
-    let mut digest = Sha256::new();
-    digest.update(SESSION_ID_DOMAIN);
-    digest.update(transcript);
-    digest.update(signature);
-    URL_SAFE_NO_PAD.encode(digest.finalize())
-}
-
-fn derive_material(
+#[cfg(test)]
+pub(crate) fn session_from_vector(
+    session_id: &str,
     shared: &[u8; 32],
     transcript: &[u8],
-) -> Result<Zeroizing<[u8; MATERIAL_BYTES]>, SecureTransportError> {
-    let salt = Sha256::digest(transcript);
-    let hkdf = Hkdf::<Sha256>::new(Some(&salt), shared);
-    let mut material = Zeroizing::new([0_u8; MATERIAL_BYTES]);
-    hkdf.expand(KEY_DERIVATION_INFO, material.as_mut())
-        .map_err(|_| SecureTransportError::KeyDerivation)?;
-    Ok(material)
-}
-
-fn reject_zero_shared(shared: &[u8; 32]) -> Result<(), SecureTransportError> {
-    if shared.iter().all(|byte| *byte == 0) {
-        Err(SecureTransportError::InvalidHandshake)
-    } else {
-        Ok(())
-    }
-}
-
-fn frame_nonce(mut base: [u8; 24], sequence: u64) -> [u8; 24] {
-    for (target, source) in base[16..].iter_mut().zip(sequence.to_be_bytes()) {
-        *target ^= source;
-    }
-    base
-}
-
-fn frame_aad(session_id: &str, direction: Direction, sequence: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(160);
-    aad.extend_from_slice(FRAME_AAD_DOMAIN);
-    aad.extend_from_slice(session_id.as_bytes());
-    aad.push(0);
-    aad.extend_from_slice(direction.label());
-    aad.push(0);
-    aad.extend_from_slice(&sequence.to_be_bytes());
-    aad
-}
-
-fn decode_exact<const N: usize>(value: &str) -> Result<[u8; N], SecureTransportError> {
-    let decoded = URL_SAFE_NO_PAD
-        .decode(value)
-        .map_err(|_| SecureTransportError::InvalidHandshake)?;
-    if URL_SAFE_NO_PAD.encode(&decoded) != value {
-        return Err(SecureTransportError::InvalidHandshake);
-    }
-    decoded
-        .try_into()
-        .map_err(|_| SecureTransportError::InvalidHandshake)
-}
-
-fn parse_sequence(value: &str) -> Result<u64, SecureTransportError> {
-    if value.is_empty()
-        || value.len() > 20
-        || (value.len() > 1 && value.starts_with('0'))
-        || !value.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return Err(SecureTransportError::InvalidFrame);
-    }
-    value
-        .parse()
-        .map_err(|_| SecureTransportError::InvalidFrame)
+    client: bool,
+) -> LocalSecureSession {
+    let material =
+        derive_session_material(shared, transcript, KEY_DERIVATION_INFO).expect("material");
+    LocalSecureSession::from_material(
+        session_id.to_owned(),
+        &material,
+        if client {
+            LocalRole::Client
+        } else {
+            LocalRole::Host
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
 
+    fn host_identity(byte: u8) -> BrowserHostIdentity {
+        BrowserHostIdentity::from_secret_slice(&[byte; 64]).expect("identity")
+    }
+
+    fn value<T: Serialize>(message: &T) -> Value {
+        serde_json::to_value(message).expect("message value")
+    }
+
     #[test]
     fn mutually_authenticated_channel_round_trips_and_rejects_replay() {
-        let identity = BrowserHostIdentity::from_secret_bytes([7_u8; 32]);
+        let identity = host_identity(7);
         let (open, pending) = LocalClientHandshake::start(&identity).expect("client open");
-        let (ready, mut host) = accept_local_client(&identity, &open).expect("host accept");
-        let mut client = pending.finish(&ready).expect("client finish");
+        let (ready, mut host) = accept_local_client(&identity, &value(&open)).expect("host accept");
+        let mut client = pending.finish(&value(&ready)).expect("client finish");
 
         let frame = client.seal(&json!({"type":"prepare"})).expect("seal");
         let value: Value = host.open(&frame).expect("open");
@@ -528,24 +530,25 @@ mod tests {
 
     #[test]
     fn wrong_identity_and_tampering_fail_closed() {
-        let identity = BrowserHostIdentity::from_secret_bytes([11_u8; 32]);
-        let attacker = BrowserHostIdentity::from_secret_bytes([13_u8; 32]);
+        let identity = host_identity(11);
+        let attacker = host_identity(13);
         let (open, _) = LocalClientHandshake::start(&attacker).expect("attacker open");
         assert_eq!(
-            accept_local_client(&identity, &open).unwrap_err(),
+            accept_local_client(&identity, &value(&open)).unwrap_err(),
             SecureTransportError::InvalidSignature
         );
 
         let (open, pending) = LocalClientHandshake::start(&identity).expect("client open");
-        let (mut ready, _) = accept_local_client(&identity, &open).expect("host accept");
-        let mut tampered_signature = URL_SAFE_NO_PAD
-            .decode(&ready.host_signature)
+        let (ready, _) = accept_local_client(&identity, &value(&open)).expect("host accept");
+        let mut ready = value(&ready);
+        let mut tampered = URL_SAFE_NO_PAD
+            .decode(ready["hostSignature"].as_str().expect("signature"))
             .expect("canonical host signature");
-        tampered_signature[0] ^= 1;
-        ready.host_signature = URL_SAFE_NO_PAD.encode(tampered_signature);
-        assert!(matches!(
-            pending.finish(&ready),
-            Err(SecureTransportError::InvalidSignature | SecureTransportError::InvalidHandshake)
-        ));
+        tampered[0] ^= 1;
+        ready["hostSignature"] = json!(URL_SAFE_NO_PAD.encode(tampered));
+        assert_eq!(
+            pending.finish(&ready).err(),
+            Some(SecureTransportError::InvalidSignature)
+        );
     }
 }

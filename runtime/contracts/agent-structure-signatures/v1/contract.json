@@ -35,6 +35,10 @@
         "palladin.agent-entry-submission.v2"
       ],
       "fields": "The palladin.agent-entry-submission.v2 transport fields plus signatureSuiteId (string) and agentSigningKeyVersion (JSON integer, 1 to 4294967295). No other field changes; identity, payload AEAD, DEK wrappers and limits are those of agent-submission v1.",
+      "addedFields": [
+        "signatureSuiteId",
+        "agentSigningKeyVersion"
+      ],
       "signatureField": "agentSignature: canonical unpadded base64url of the exact suite signature (palladin-ed25519-mldsa65-v1: 3373 bytes, 4498 characters)",
       "context": "PLDNSUB1SIG:AGENT-SUBMISSION:",
       "transcript": "ASCII(context) || u16be(protocolVersion) || RFC8785-UTF8(every transport field except agentSignature)",
@@ -42,6 +46,10 @@
     },
     "encryptedReason": {
       "fields": "The EncryptedReason envelope plus top-level signatureSuiteId (string) and agentSigningKeyVersion (JSON integer, 1 to 4294967295). Both are present or both are absent; their absence is the frozen Ed25519 format.",
+      "addedFields": [
+        "signatureSuiteId",
+        "agentSigningKeyVersion"
+      ],
       "signatureField": "agentSignature: canonical unpadded base64url of the exact suite signature",
       "context": "PLDNV2SIG:ENCRYPTED-REASON:",
       "transcript": "ASCII(context) || u16be(protocolVersion) || u16be(len(signatureSuiteId)) || ASCII(signatureSuiteId) || u32be(agentSigningKeyVersion) || descriptorAad || encodedSuitePayload || u16be(len(wrapperSuiteId)) || ASCII(wrapperSuiteId) || encodedSealedKeyPackage",

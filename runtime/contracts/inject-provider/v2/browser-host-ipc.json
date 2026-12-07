@@ -1,0 +1,59 @@
+{
+  "status": "candidate",
+  "protocol": "palladin.browser-host-ipc.v2",
+  "supersedes": "palladin.browser-host-ipc.v1 (ephemeral X25519 on both sides, Ed25519 proofs by the durable host key), withdrawn 2026-12-07. No negotiation and no fallback.",
+  "scope": "The local hop between the CLI and the native host. The owner-only Unix socket is a rendezvous point, not the authentication boundary: both processes load the same durable host signing key from OS secure storage and prove possession before Inject data moves.",
+  "sessionSuite": "XWING-HKDF-SHA256-XCHACHA20POLY1305",
+  "kem": "X-Wing, draft-connolly-cfrg-xwing-kem-10 (ML-KEM-768 + X25519, SHA3-256 combiner)",
+  "kemPublicKeyBytes": 1216,
+  "kemCiphertextBytes": 1120,
+  "nonceBytes": 32,
+  "hostSigningKey": "Same key as contract.json hostSigningKey: palladin-ed25519-mldsa65-v1, keyKind 8, keyVersion 1, loaded by both peers directly from OS secure storage. Neither peer accepts a key from the socket.",
+  "framing": "Four-byte little-endian length-prefixed JSON, as Chrome Native Messaging; outer frames at most 1 MiB.",
+  "encoding": "Binary JSON fields are canonical unpadded base64url of their exact length. item(x) = u32be(byteLength(x)) || x.",
+  "messages": {
+    "session.open": ["protocol", "type", "clientNonce", "clientKemPublicKey", "clientSignature"],
+    "session.ready": ["protocol", "type", "clientNonce", "hostNonce", "kemCiphertext", "hostSignature", "sessionId"],
+    "session.error": ["protocol", "type", "code"],
+    "secure": ["protocol", "type", "sessionId", "sequence", "ciphertext"]
+  },
+  "openContext": "PLDNV2SIG:BROWSER-HOST-IPC-OPEN:",
+  "openTranscript": "ASCII(openContext) || item(protocol) || item(signatureSuiteId) || item(clientNonce) || item(clientKemPublicKey) || item(hostSigningPublicKey)",
+  "sessionContext": "PLDNV2SIG:BROWSER-HOST-IPC-SESSION:",
+  "sessionTranscript": "ASCII(sessionContext) || item(protocol) || item(sessionSuite) || item(signatureSuiteId) || item(clientNonce) || item(clientKemPublicKey) || item(hostNonce) || item(kemCiphertext) || item(hostSigningPublicKey)",
+  "handshake": [
+    "1. The client generates a fresh RAM-only X-Wing key pair and a 32-byte nonce, signs openTranscript with the durable host key and sends session.open.",
+    "2. The host verifies clientSignature with its own durable key, proving that the peer holds the same OS-protected identity, rejects a KEM public key that is not exactly 1216 canonical bytes or fails the FIPS 203 modulus check, encapsulates exactly once, signs sessionTranscript and returns session.ready.",
+    "3. The client verifies hostSignature with the key it loaded from OS secure storage, so a fake socket cannot receive a credential, checks the echoed nonce and sessionId and only then decapsulates."
+  ],
+  "sessionId": "base64url(SHA-256(UTF8(\"palladin.browser-host-ipc.v2\\u0000session-id\\u0000\") || sessionTranscript || hostSignature))",
+  "keyDerivation": {
+    "ikm": "X-Wing shared secret (32 bytes)",
+    "salt": "SHA-256(sessionTranscript)",
+    "info": "UTF8(\"palladin.browser-host-ipc.v2\\u0000session-keys\\u0000\")",
+    "length": 112,
+    "layout": "[0..32) host-to-client key, [32..64) client-to-host key, [64..88) host-to-client nonce base, [88..112) client-to-host nonce base"
+  },
+  "secureFrames": {
+    "sequence": "Canonical decimal u64 string without leading zeroes. Each direction starts at 0 and accepts only its exact next value.",
+    "nonce": "Copy the direction's 24-byte nonce base and XOR its final eight bytes with u64be(sequence).",
+    "aad": "UTF8(\"palladin.browser-host-ipc.v2\\u0000secure-frame\\u0000\") || UTF8(sessionId) || 0x00 || ASCII(\"host-to-client\" | \"client-to-host\") || 0x00 || u64be(sequence)",
+    "aead": "XChaCha20-Poly1305; ciphertext includes the 16-byte tag",
+    "maximumPlaintextBytes": 786432
+  },
+  "injectForward": "The CLI's final Inject command is a secure-frame plaintext {protocol: palladin.browser-host-ipc.v2, type: inject.forward, notAfterMonotonicNs, request}. request is the complete, unchanged palladin.inject-provider.v1 application inject message; the host unwraps it before sealing it into the extension session. notAfterMonotonicNs only narrows authorization: the host rejects expired or more than five minutes ahead values and checks it again immediately before the extension write.",
+  "sessionError": "Before a session exists the host answers a session.open of any other protocol, including v1, with {protocol: palladin.browser-host-ipc.v2, type: session.error, code: unsupported-protocol} and closes. The error carries no other data and is never sent after a session is established.",
+  "errors": {
+    "unsupported-protocol": "A frame names another protocol, including palladin.browser-host-ipc.v1",
+    "shape": "Not an object, not exactly the listed fields, or an unexpected type",
+    "encoding": "A nonce, key, signature or session ID is not canonical unpadded base64url of its exact length",
+    "public-key": "The client KEM public key is not exactly 1216 bytes or fails the FIPS 203 modulus check",
+    "kem-ciphertext": "The KEM ciphertext is not exactly 1120 canonical bytes",
+    "client-signature": "clientSignature does not verify with the host's durable key over openTranscript",
+    "binding": "The echoed client nonce differs",
+    "signature": "hostSignature does not verify with the client's stored durable key over sessionTranscript",
+    "session-id": "sessionId differs from the derived value",
+    "frame": "Another session, a replayed, reordered or non-canonical sequence, or a ciphertext outside its size bounds",
+    "authentication": "AEAD verification failed"
+  }
+}

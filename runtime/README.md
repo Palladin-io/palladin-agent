@@ -195,9 +195,11 @@ These controls are defense in depth inside the selected platform tier. The preci
 
 The provider-neutral form and origin-validation contract is implemented. The macOS Rust runtime now
 has a code-enabled, one-shot Chrome Native Messaging route with automatic official-extension
-authorization, a signed ephemeral extension session, mutually authenticated local CLI-to-host IPC, lifecycle
-revocation, and directional XChaCha20-Poly1305 frames. It accepts only the compiled Chromium origin
-and the exact schemas in [`contracts/inject-provider/v1`](contracts/inject-provider/v1/README.md).
+authorization, an X-Wing extension session signed by a hybrid Ed25519 + ML-DSA-65 host key,
+mutually authenticated local CLI-to-host IPC, lifecycle revocation, and directional
+XChaCha20-Poly1305 frames. It accepts only the compiled Chromium origin and the exact session
+schemas in [`contracts/inject-provider/v2`](contracts/inject-provider/v2/README.md); the
+withdrawn X25519/Ed25519 v1 session fails closed without fallback.
 The legacy Node extension socket remains unshipped and is never a fallback.
 
 CLI `inject` and MCP `inject_credential` call one shared native Inject service. That service owns

@@ -2,7 +2,7 @@ use super::*;
 use crate::native_browser::test_peer::ExtensionPeer;
 use crate::native_browser::{ExtensionClient, serve_multiplex_client};
 use palladin_browser_bridge::framing::{read_message, write_message};
-use palladin_browser_bridge::local_transport::{LocalClientHandshake, LocalSessionReady};
+use palladin_browser_bridge::local_transport::LocalClientHandshake;
 use palladin_browser_bridge::secure_transport::{
     BrowserHostIdentity, INJECT_PROVIDER_PROTOCOL, SecureFrame,
 };
@@ -18,10 +18,10 @@ fn session_info() -> palladin_browser_bridge::discovery::BrowserSessionInfo {
 }
 
 async fn local_client(mut stream: UnixStream) -> ExtensionClient {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (open, handshake) = LocalClientHandshake::start(&identity).unwrap();
     write_message(&mut stream, &open).await.unwrap();
-    let ready: LocalSessionReady = read_message(&mut stream).await.unwrap();
+    let ready: serde_json::Value = read_message(&mut stream).await.unwrap();
     ExtensionClient {
         stream,
         session: handshake.finish(&ready).unwrap(),
@@ -30,7 +30,7 @@ async fn local_client(mut stream: UnixStream) -> ExtensionClient {
 
 #[tokio::test]
 async fn authenticated_status_query_does_not_touch_the_browser_or_consume_operation_capacity() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, _peer) = ExtensionPeer::start(&identity);
     let (connection, _broker) = BrowserConnection::new(session);
     let held: Vec<_> = (0..32).map(|_| connection.operation().unwrap()).collect();
@@ -71,7 +71,7 @@ async fn authenticated_status_query_does_not_touch_the_browser_or_consume_operat
 
 #[tokio::test]
 async fn operation_capacity_is_released_only_after_authenticated_close_acknowledgement() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     let mut operations: Vec<_> = (0..32).map(|_| connection.operation().unwrap()).collect();
@@ -120,7 +120,7 @@ async fn operation_capacity_is_released_only_after_authenticated_close_acknowled
 
 #[tokio::test(start_paused = true)]
 async fn missing_close_acknowledgement_terminates_the_stale_channel_without_replay() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     drop(connection.operation().unwrap());
@@ -150,7 +150,7 @@ async fn missing_close_acknowledgement_terminates_the_stale_channel_without_repl
 
 #[tokio::test]
 async fn two_authenticated_local_clients_prepare_independently_on_one_browser_connection() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     let (host, mut browser) = tokio::io::duplex(65536);
@@ -164,7 +164,7 @@ async fn two_authenticated_local_clients_prepare_independently_on_one_browser_co
         let (client, local) = UnixStream::pair().unwrap();
         let connection = connection.clone();
         servers.push(tokio::spawn(async move {
-            let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+            let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
             serve_multiplex_client(local, &identity, &connection, &session_info(), &|_| Ok(()))
                 .await
         }));
@@ -236,7 +236,7 @@ async fn canceled_operation_accepts_close_ack_without_a_result() {
 }
 
 async fn canceled_operation_keeps_other_operations_available(send_result: bool) {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     let (host, mut browser) = tokio::io::duplex(65536);
@@ -307,7 +307,7 @@ async fn canceled_operation_keeps_other_operations_available(send_result: bool) 
 
 #[tokio::test]
 async fn authenticated_out_of_order_replies_reach_only_their_operation() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     let (host, mut browser) = tokio::io::duplex(65536);
@@ -348,7 +348,7 @@ async fn authenticated_out_of_order_replies_reach_only_their_operation() {
 
 #[tokio::test]
 async fn expired_queued_request_is_not_sent_and_does_not_consume_a_secure_sequence() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     let expired = connection.operation().unwrap();
@@ -397,7 +397,7 @@ async fn expired_queued_request_is_not_sent_and_does_not_consume_a_secure_sequen
 
 #[tokio::test]
 async fn wrong_operation_correlation_fails_closed_without_delivering_a_response() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     let operation = connection.operation().unwrap();
@@ -432,7 +432,7 @@ async fn wrong_operation_correlation_fails_closed_without_delivering_a_response(
 
 #[tokio::test]
 async fn authenticated_target_probe_returns_without_entering_the_credential_flow() {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let (session, peer) = ExtensionPeer::start(&identity);
     let (connection, broker) = BrowserConnection::new(session);
     let (host, mut browser) = tokio::io::duplex(65536);

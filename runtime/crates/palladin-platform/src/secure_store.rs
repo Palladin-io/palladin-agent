@@ -20,8 +20,10 @@ pub enum SecretSlot {
     IntegrityTrustStateV1,
     /// Monotonic sequence and digest for the signed public runtime policy.
     VersionPolicyTrustStateV1,
-    /// Durable Ed25519 identity for the authenticated browser Native Messaging host.
+    /// Withdrawn Ed25519 browser-host identity, kept only so upgrade and revocation delete it.
     BrowserHostEd25519SecretKeyV1,
+    /// Durable hybrid Ed25519 + ML-DSA-65 seed of the browser Native Messaging host.
+    BrowserHostHybridSigningKeyV1,
     /// Random integrity token rotated whenever browser-host sessions are revoked.
     BrowserHostLifecycleTokenV1,
     OrganizationApiKey,
@@ -49,6 +51,7 @@ impl SecretSlot {
             Self::IntegrityTrustStateV1 => "integrity-trust-state-v1",
             Self::VersionPolicyTrustStateV1 => "version-policy-trust-state-v1",
             Self::BrowserHostEd25519SecretKeyV1 => "browser-host-ed25519-secret-key-v1",
+            Self::BrowserHostHybridSigningKeyV1 => "browser-host-hybrid-signing-key-v1",
             Self::BrowserHostLifecycleTokenV1 => "browser-host-lifecycle-token-v1",
             Self::OrganizationApiKey => "organization-api-key-v3",
             Self::X25519PrivateKey => "x25519-private-key-v3",
@@ -69,6 +72,7 @@ impl SecretSlot {
             Self::IntegrityTrustStateV1 => "Palladin profile integrity root",
             Self::VersionPolicyTrustStateV1 => "Palladin version policy trust state",
             Self::BrowserHostEd25519SecretKeyV1 => "Palladin browser host identity",
+            Self::BrowserHostHybridSigningKeyV1 => "Palladin browser host hybrid identity",
             Self::BrowserHostLifecycleTokenV1 => "Palladin browser host lifecycle token",
             Self::OrganizationApiKey => "Palladin organization credential",
             Self::X25519PrivateKey => "Palladin Agent encryption identity",
@@ -145,6 +149,7 @@ impl OperationScope {
             SecretSlot::IntegrityTrustStateV1
             | SecretSlot::VersionPolicyTrustStateV1
             | SecretSlot::BrowserHostEd25519SecretKeyV1
+            | SecretSlot::BrowserHostHybridSigningKeyV1
             | SecretSlot::BrowserHostLifecycleTokenV1
             | SecretSlot::LegacyOrganizationApiKeyV2
             | SecretSlot::LegacyX25519PrivateKeyV2
@@ -889,6 +894,10 @@ mod tests {
         assert_eq!(
             SecretSlot::BrowserHostEd25519SecretKeyV1.account_suffix(),
             "browser-host-ed25519-secret-key-v1"
+        );
+        assert_eq!(
+            SecretSlot::BrowserHostHybridSigningKeyV1.account_suffix(),
+            "browser-host-hybrid-signing-key-v1"
         );
         assert_eq!(
             SecretSlot::BrowserHostLifecycleTokenV1.account_suffix(),
