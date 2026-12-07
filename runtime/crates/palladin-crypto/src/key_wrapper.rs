@@ -711,6 +711,22 @@ fn self_seal_key(
 }
 
 impl EncryptionIdentity {
+    /// X-Wing decapsulation with the stored seed; other suites fail closed.
+    pub(crate) fn xwing_decapsulate(
+        &self,
+        ciphertext: &[u8; xwing::CIPHERTEXT_BYTES],
+    ) -> Result<Zeroizing<[u8; 32]>, CryptoError> {
+        if self.suite != WrapperSuite::XWingV1 {
+            return Err(CryptoError::UnsupportedSuite);
+        }
+        let seed: &[u8; xwing::SEED_BYTES] = self
+            .private_key
+            .expose_secret()
+            .try_into()
+            .map_err(|_| CryptoError::InvalidLength)?;
+        Ok(xwing::ExpandedKey::from_seed(seed).decapsulate(ciphertext))
+    }
+
     pub(crate) fn open_sealed_to_self(
         &self,
         ciphertext: &[u8],

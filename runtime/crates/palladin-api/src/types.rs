@@ -783,7 +783,7 @@ pub struct AgentEncryptionKeyStatus {
 pub(crate) struct StartBrowserPairingBody<'a> {
     pub hostname: &'a str,
     pub pairing_id: &'a str,
-    pub public_key: &'a str,
+    pub encryption_public_key: &'a str,
     pub signing_public_key: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<&'a str>,
@@ -805,7 +805,7 @@ pub struct StartBrowserPairingResponse {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserPairingCredentialEnvelopeResponse {
     pub suite: String,
-    pub ephemeral_public_key: String,
+    pub kem_ciphertext: String,
     pub nonce: String,
     pub ciphertext: String,
 }

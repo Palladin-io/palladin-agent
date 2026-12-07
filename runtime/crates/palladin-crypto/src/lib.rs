@@ -45,7 +45,10 @@ pub use manifest::{
     confirm_pairing, confirm_pairing_from_relay, prepare_pairing, verify_current_manifest,
     verify_manifest_update,
 };
-pub use pairing::{BrowserPairingEnvelope, open_browser_pairing_credential};
+pub use pairing::{
+    BrowserPairingContext, BrowserPairingEnvelope, browser_pairing_agent_key_identifier,
+    open_browser_pairing_credential,
+};
 pub use reason::{
     EncryptedReasonBinding, EncryptedReasonContext, EncryptedReasonDescriptor,
     EncryptedReasonEnvelope, EncryptedReasonScope, ReasonWrapperDescriptor, WrappedReasonDek,

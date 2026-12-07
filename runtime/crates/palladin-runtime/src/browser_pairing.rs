@@ -2,7 +2,7 @@ use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use palladin_crypto::{Ed25519Identity, X25519Identity, verify_browser_pairing_state};
+use palladin_crypto::{Ed25519Identity, EncryptionIdentity, verify_browser_pairing_state};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unicode_normalization::UnicodeNormalization;
@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 const PREFIX: &str = "PALLADIN_AGENT_SETUP_V1:";
 pub(crate) const MAX_PENDING_BROWSER_PAIRING_STATE_BYTES: usize = 8 * 1024;
-const PENDING_BROWSER_PAIRING_SCHEMA_VERSION: u32 = 1;
+// Version 2 records the agent-pairing v2 X-Wing key; a version 1 record fails closed.
+const PENDING_BROWSER_PAIRING_SCHEMA_VERSION: u32 = 2;
+const XWING_PUBLIC_KEY_BYTES: usize = 1216;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BrowserPairingMetadata {
@@ -61,7 +63,7 @@ impl PendingBrowserPairingState {
         pairing_id: &str,
         metadata: &BrowserPairingMetadata,
         remove_profile_on_terminal: bool,
-        encryption: &X25519Identity,
+        encryption: &EncryptionIdentity,
         signing: &Ed25519Identity,
     ) -> Result<Self, PendingBrowserPairingStateError> {
         let mut state = Self {
@@ -98,7 +100,7 @@ impl PendingBrowserPairingState {
         expected_identity_id: &str,
         expected_host: &str,
         requested: &BrowserPairingMetadata,
-        encryption: &X25519Identity,
+        encryption: &EncryptionIdentity,
         signing: &Ed25519Identity,
     ) -> Result<(), PendingBrowserPairingStateError> {
         self.validate_shape()?;
@@ -130,6 +132,12 @@ impl PendingBrowserPairingState {
         &self.pairing_id
     }
 
+    pub(crate) fn encryption_public_key(&self) -> Result<Vec<u8>, PendingBrowserPairingStateError> {
+        STANDARD
+            .decode(&self.encryption_public_key)
+            .map_err(|_| PendingBrowserPairingStateError::Invalid)
+    }
+
     pub(crate) fn metadata(&self) -> BrowserPairingMetadata {
         BrowserPairingMetadata {
             display_name: self.display_name.clone(),
@@ -155,8 +163,9 @@ impl PendingBrowserPairingState {
             || self.host.is_empty()
             || normalized.display_name != self.display_name
             || normalized.agent_type != self.agent_type
-            || STANDARD.encode(decode_fixed::<32>(&self.encryption_public_key)?)
-                != self.encryption_public_key
+            || STANDARD.encode(decode_fixed::<XWING_PUBLIC_KEY_BYTES>(
+                &self.encryption_public_key,
+            )?) != self.encryption_public_key
             || STANDARD.encode(decode_fixed::<32>(&self.signing_public_key)?)
                 != self.signing_public_key
             || STANDARD.encode(decode_fixed::<64>(&self.signature)?) != self.signature
@@ -317,7 +326,7 @@ pub enum SetupDescriptorError {
 mod tests {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
-    use palladin_crypto::{Ed25519Identity, X25519Identity};
+    use palladin_crypto::{Ed25519Identity, EncryptionIdentity};
 
     use super::{
         BrowserPairingMetadata, PREFIX, PendingBrowserPairingState, encode_setup_descriptor,
@@ -381,7 +390,7 @@ mod tests {
 
     #[test]
     fn pending_state_is_identity_bound_and_detects_tampering_or_resume_conflicts() {
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("encryption");
+        let encryption = EncryptionIdentity::generate().expect("encryption");
         let signing = Ed25519Identity::from_seed(vec![9; 32]).expect("signing");
         let requested =
             BrowserPairingMetadata::resolve(None, Some("Spokojna Wydra"), Some("custom/runtime"))
@@ -398,6 +407,12 @@ mod tests {
         .expect("pending state");
         let encoded = state.encode().expect("encode");
         let decoded = PendingBrowserPairingState::decode(&encoded).expect("decode");
+        let mut version_one: serde_json::Value = serde_json::from_slice(&encoded).expect("JSON");
+        version_one["schemaVersion"] = 1.into();
+        assert!(
+            PendingBrowserPairingState::decode(&serde_json::to_vec(&version_one).expect("JSON"))
+                .is_err()
+        );
         decoded
             .verify(
                 "identity-id",

@@ -56,18 +56,19 @@ use palladin_credential::wait::{
     resolve_wait_policy,
 };
 use palladin_crypto::{
-    AgentEncryptionKeys, AgentEntrySubmission, AgentIdentityBinding, BrowserPairingEnvelope,
-    CredentialEnvelopeContext, DecryptedCredential, Ed25519Identity, EncodedSuitePayload,
-    EncryptedReasonContext, EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor,
-    EnvelopePurpose, EnvelopeScope, ExpectedScriptExecutionPackageContext,
+    AgentEncryptionKeys, AgentEntrySubmission, AgentIdentityBinding, BrowserPairingContext,
+    BrowserPairingEnvelope, CredentialEnvelopeContext, DecryptedCredential, Ed25519Identity,
+    EncodedSuitePayload, EncryptedReasonContext, EncryptionIdentity, EnvelopeBinding,
+    EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope, ExpectedScriptExecutionPackageContext,
     FullCredentialEnvelopeContext, FullScriptMemberSecretContext, PairingCandidate,
     PairingRelayStatus, PinnedVaultTrust, RecipientKeyKind, SecretBytes, VaultManifestV2,
-    WrapperContext, WrapperPurpose, X25519Identity, XChaChaVaultSuite, confirm_pairing_from_relay,
-    decode_base64url, decrypt_credential, decrypt_full_credential,
-    decrypt_full_script_member_secret, encode_script_execution_parameters, key_fingerprint,
-    open_browser_pairing_credential, open_local_discovery_cache, open_script_execution_package,
-    prepare_pairing, seal_local_discovery_cache, verify_agent_wrapped_vault_key_producer,
-    verify_current_manifest, verify_profile_binding,
+    WrapperContext, WrapperPurpose, X25519Identity, XChaChaVaultSuite,
+    browser_pairing_agent_key_identifier, confirm_pairing_from_relay, decode_base64url,
+    decrypt_credential, decrypt_full_credential, decrypt_full_script_member_secret,
+    encode_script_execution_parameters, key_fingerprint, open_browser_pairing_credential,
+    open_local_discovery_cache, open_script_execution_package, prepare_pairing,
+    seal_local_discovery_cache, verify_agent_wrapped_vault_key_producer, verify_current_manifest,
+    verify_profile_binding,
 };
 use palladin_exec::{
     CapturedScriptResult, EnvironmentError, SecretEnvironment, resolve_interpreter, run_command,
@@ -1067,7 +1068,27 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         name: &str,
         agent_type: Option<String>,
     ) -> Result<CreatedProfile, RuntimeError> {
-        self.create_profile_locked_with_identity_id(name, agent_type, generate_opaque_id()?)
+        self.create_profile_locked_with_identity_id(
+            name,
+            agent_type,
+            generate_opaque_id()?,
+            InitialEncryptionKey::LegacyX25519,
+        )
+    }
+
+    /// Browser pairing registers an X-Wing key from the start (agent-pairing v2); the profile
+    /// never holds an X25519 encryption key.
+    fn create_pairing_profile_locked(
+        &self,
+        name: &str,
+        agent_type: Option<String>,
+    ) -> Result<CreatedProfile, RuntimeError> {
+        self.create_profile_locked_with_identity_id(
+            name,
+            agent_type,
+            generate_opaque_id()?,
+            InitialEncryptionKey::XWing,
+        )
     }
 
     fn create_profile_locked_with_identity_id(
@@ -1075,6 +1096,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         name: &str,
         agent_type: Option<String>,
         identity_id: String,
+        initial_encryption_key: InitialEncryptionKey,
     ) -> Result<CreatedProfile, RuntimeError> {
         let name = ProfileName::parse(name)?;
         let state = self.verified_state_locked()?;
@@ -1094,7 +1116,25 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         {
             return Err(ProfileError::InvalidIdentityId.into());
         }
-        let encryption = X25519Identity::generate()?;
+        let (encryption_public_key, encryption_slot, encryption_secret) =
+            match initial_encryption_key {
+                InitialEncryptionKey::LegacyX25519 => {
+                    let key = X25519Identity::generate()?;
+                    (
+                        key.public_key().to_vec(),
+                        SecretSlot::X25519PrivateKey,
+                        secrecy::SecretSlice::from(key.private_key_for_secure_storage().to_vec()),
+                    )
+                }
+                InitialEncryptionKey::XWing => {
+                    let key = EncryptionIdentity::generate()?;
+                    (
+                        key.public_key().to_vec(),
+                        SecretSlot::EncryptionKeyV4,
+                        key.secure_storage_bytes(),
+                    )
+                }
+            };
         let signing = Ed25519Identity::generate()?;
 
         self.begin_allocation(
@@ -1106,8 +1146,8 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
 
         if let Err(error) = self.secrets.set(
             &identity_id,
-            SecretSlot::X25519PrivateKey,
-            encryption.private_key_for_secure_storage(),
+            encryption_slot,
+            encryption_secret.expose_secret(),
         ) {
             self.rollback_allocation(
                 &state,
@@ -1156,7 +1196,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         Ok(CreatedProfile {
             name: name.as_str().to_owned(),
             identity_id,
-            encryption_public_key: STANDARD.encode(encryption.public_key()),
+            encryption_public_key: STANDARD.encode(encryption_public_key),
             signing_public_key: STANDARD.encode(signing.public_key()),
         })
     }
@@ -1402,7 +1442,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 Ok(agent) => (agent, false),
                 Err(RuntimeError::ProfileNotFound) => {
                     let name = profile_name.unwrap_or("default");
-                    self.create_profile_locked(name, metadata.agent_type.clone())?;
+                    self.create_pairing_profile_locked(name, metadata.agent_type.clone())?;
                     (self.resolve_profile_locked(Some(name))?, true)
                 }
                 Err(error) => return Err(error),
@@ -1633,18 +1673,23 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             .ok_or(RuntimeError::InvalidPairingResponse)?;
         let envelope = BrowserPairingEnvelope {
             suite: credential.suite,
-            ephemeral_public_key: credential.ephemeral_public_key,
+            kem_ciphertext: credential.kem_ciphertext,
             nonce: credential.nonce,
             ciphertext: credential.ciphertext,
         };
         let plaintext = open_browser_pairing_credential(
-            pending.pairing_id(),
-            &organization_id.to_string(),
-            &agent_id.to_string(),
-            &api_key_id.to_string(),
+            &BrowserPairingContext {
+                pairing_id: pending.pairing_id(),
+                organization_id: &organization_id.to_string(),
+                agent_id: &agent_id.to_string(),
+                api_key_id: &api_key_id.to_string(),
+                signing_public_key: signing.public_key(),
+                encryption_public_key: &pending.encryption_public_key()?,
+            },
             &encryption,
             &envelope,
         )?;
+        let agent_key_identifier = browser_pairing_agent_key_identifier(&encryption)?;
         let organization_api_key = OrganizationApiKey::new(plaintext.expose_secret().to_owned());
         let organization_credential_id = generate_opaque_id()?;
         let allocation = SecretAllocation::OrganizationCredential {
@@ -1706,7 +1751,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             agent_active: true,
             encryption_public_key: Some(STANDARD.encode(encryption.public_key())),
             previous_encryption_public_key: None,
-            registration_public_key: None,
+            registration_public_key: Some(STANDARD.encode(agent_key_identifier)),
             signing_public_key: Some(STANDARD.encode(signing.public_key())),
             binding_signature: STANDARD.encode([0_u8; 64]),
         };
@@ -2980,6 +3025,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 &planned.native_name,
                 planned.agent_type.clone(),
                 planned.identity_id.clone(),
+                InitialEncryptionKey::LegacyX25519,
             )?;
             created += 1;
         }
@@ -3314,19 +3360,21 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         })
     }
 
-    /// Browser pairing (out of scope for suite migration) still uses the key created with the
-    /// unconfigured profile for its X25519 key agreement.
+    /// Browser pairing uses the X-Wing key created with the unconfigured pairing profile; a profile
+    /// holding any other key fails closed (agent-pairing v2 has no X25519 fallback).
     fn load_pairing_identity_authorized(
         &self,
         identity_id: &str,
         authorization: &OperationAuthorization,
         binding: &[u8],
-    ) -> Result<(X25519Identity, Ed25519Identity), RuntimeError> {
+    ) -> Result<(EncryptionIdentity, Ed25519Identity), RuntimeError> {
         let stored = self.read_identity_authorized(identity_id, None, authorization, binding)?;
-        let pairing = X25519Identity::from_private_bytes(
-            stored.keys.current().legacy_storage_bytes()?.to_vec(),
-        )?;
-        Ok((pairing, stored.signing))
+        let StoredIdentity { keys, signing, .. } = stored;
+        let (current, _) = keys.into_parts();
+        if !current.is_current_suite() {
+            return Err(palladin_crypto::CryptoError::UnsupportedSuite.into());
+        }
+        Ok((current, signing))
     }
 
     /// The signed profile is the authenticated directory of the Agent's own keys: it names the
@@ -6306,6 +6354,14 @@ async fn pending_submissions_addressing(
         }
     }
     Ok(count)
+}
+
+/// The encryption key a new profile starts with. API-key enrollment registers the X25519 key and
+/// migrates once active; browser pairing registers X-Wing directly.
+#[derive(Clone, Copy)]
+enum InitialEncryptionKey {
+    LegacyX25519,
+    XWing,
 }
 
 /// The `X-Agent-Key` identifier: the key the Agent was registered with. It stays the Agent's

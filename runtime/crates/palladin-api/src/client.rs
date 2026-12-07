@@ -8,7 +8,7 @@ use palladin_core::{
 };
 use palladin_crypto::{
     Ed25519Identity, EncryptedReasonContext, EncryptedReasonEnvelope, EncryptionIdentity,
-    X25519Identity, encrypt_reason, generate_nonce_base64, sign_request,
+    encrypt_reason, generate_nonce_base64, sign_request,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Method, StatusCode, header::HeaderValue};
@@ -32,7 +32,7 @@ pub struct BrowserPairingClient<'a> {
     http: reqwest::Client,
     host: ApiHost,
     pairing_id: &'a str,
-    encryption_identity: &'a X25519Identity,
+    encryption_identity: &'a EncryptionIdentity,
     signing_identity: &'a Ed25519Identity,
 }
 
@@ -40,7 +40,7 @@ impl<'a> BrowserPairingClient<'a> {
     pub fn new(
         host: ApiHost,
         pairing_id: &'a str,
-        encryption_identity: &'a X25519Identity,
+        encryption_identity: &'a EncryptionIdentity,
         signing_identity: &'a Ed25519Identity,
     ) -> Result<Self, ApiError> {
         let http = crate::tls::http_client_builder()
@@ -68,11 +68,11 @@ impl<'a> BrowserPairingClient<'a> {
         hostname: &str,
         key_protection: &str,
     ) -> Result<crate::StartBrowserPairingResponse, ApiError> {
-        let public_key = STANDARD.encode(self.encryption_identity.public_key());
+        let encryption_public_key = STANDARD.encode(self.encryption_identity.public_key());
         let signing_public_key = STANDARD.encode(self.signing_identity.public_key());
         let body = serde_json::to_vec(&StartBrowserPairingBody {
             pairing_id: self.pairing_id,
-            public_key: &public_key,
+            encryption_public_key: &encryption_public_key,
             signing_public_key: &signing_public_key,
             display_name,
             r#type: agent_type,
@@ -1024,7 +1024,7 @@ mod tests {
         InjectionFormStep, InjectionSubmit, InjectionSubmitKind,
     };
     use palladin_core::{host::ApiHost, secret::OrganizationApiKey};
-    use palladin_crypto::{Ed25519Identity, EncryptionIdentity, X25519Identity, canonical_request};
+    use palladin_crypto::{Ed25519Identity, EncryptionIdentity, canonical_request};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1338,7 +1338,7 @@ mod tests {
         let start = r#"{"pairingId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","approvalUrl":"https://palladin.io/agent-pairing/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expiresAt":"2026-09-05T12:00:00Z","pollIntervalMilliseconds":500}"#;
         let pending = r#"{"status":"pending","organizationId":null,"agentId":null,"apiKeyId":null,"credential":null,"displayName":null,"type":null}"#;
         let (host, requests) = response_server(vec![(200, start), (503, ""), (200, pending)]).await;
-        let encryption = X25519Identity::from_private_bytes(vec![23; 32]).expect("X25519");
+        let encryption = EncryptionIdentity::generate().expect("X-Wing");
         let signing = Ed25519Identity::from_seed(vec![24; 32]).expect("Ed25519");
         let signing_public_key = *signing.public_key();
         let client = BrowserPairingClient::new(
@@ -1375,6 +1375,11 @@ mod tests {
         assert_eq!(payload["type"], "custom/runtime");
         assert_eq!(payload["hostname"], "pairing-workstation");
         assert_eq!(payload["keyProtection"], "convenience");
+        assert_eq!(
+            payload["encryptionPublicKey"],
+            STANDARD.encode(encryption.public_key())
+        );
+        assert!(payload.get("publicKey").is_none());
         assert!(payload.get("displayName").is_none());
 
         let timestamp = header_value(headers, "x-agent-timestamp")
@@ -1409,7 +1414,7 @@ mod tests {
     async fn browser_pairing_responses_have_a_tight_byte_budget() {
         let oversized = Box::leak("x".repeat(MAX_PAIRING_RESPONSE_BYTES + 1).into_boxed_str());
         let (host, _) = response_server(vec![(200, oversized)]).await;
-        let encryption = X25519Identity::from_private_bytes(vec![25; 32]).expect("X25519");
+        let encryption = EncryptionIdentity::generate().expect("X-Wing");
         let signing = Ed25519Identity::from_seed(vec![26; 32]).expect("Ed25519");
         let client = BrowserPairingClient::new(
             ApiHost::parse(&host).expect("host"),
