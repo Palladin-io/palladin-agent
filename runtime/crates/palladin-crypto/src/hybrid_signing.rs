@@ -317,6 +317,26 @@ mod tests {
     }
 
     #[test]
+    fn key_roles_never_substitute_for_each_other() {
+        let signing = super::AgentSigningIdentity::new(
+            Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519"),
+            Some(HybridSigningIdentity::generate().expect("hybrid")),
+        );
+        let hybrid = signing.hybrid().expect("hybrid");
+        let hybrid_ed25519: [u8; 32] = hybrid.public_key()[1952..].try_into().expect("component");
+        assert_ne!(&hybrid_ed25519, signing.public_key());
+        // Frozen structures are signed by the Ed25519 key, never by the hybrid key's component.
+        let frozen = signing.sign_profile_binding(b"frozen");
+        assert!(crate::verify_profile_binding(signing.public_key(), b"frozen", &frozen).is_ok());
+        assert!(crate::verify_profile_binding(&hybrid_ed25519, b"frozen", &frozen).is_err());
+        // A hybrid profile signature never verifies as an Ed25519 binding and vice versa.
+        let hybrid_signature = hybrid.sign_profile_binding(b"frozen").expect("hybrid");
+        assert!(verify_hybrid_profile_binding(&hybrid.publication(), b"frozen", &frozen).is_err());
+        let stripped: [u8; 64] = hybrid_signature[3309..].try_into().expect("component");
+        assert!(crate::verify_profile_binding(&hybrid_ed25519, b"frozen", &stripped).is_err());
+    }
+
+    #[test]
     fn profile_binding_is_hybrid_signed_and_detects_tampering() {
         let hybrid = HybridSigningIdentity::generate().expect("hybrid");
         let signature = hybrid.sign_profile_binding(b"binding").expect("sign");
