@@ -8459,7 +8459,7 @@ mod tests {
 
     #[test]
     fn granular_v3_grant_maps_custom_fields_by_member_label() {
-        let encryption = X25519Identity::from_private_bytes(vec![62; 32]).expect("identity");
+        let encryption = agent_keys();
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../contracts/grant-payload/v3/vectors.json"
         ))
