@@ -13,7 +13,7 @@ use crate::{
     AgentEncryptionKeys, CryptoError, EncodedSuitePayload, EnvelopeScope, RecipientKeyKind,
     SecretBytes, SignatureProfile, SignatureSuite, SigningKeyPublication, WrapperContext,
     WrapperPurpose, WrapperSuite, XChaChaVaultSuite, decode_base64url,
-    verify_vault_producer_signature,
+    envelope::deserialize_present, verify_vault_producer_signature,
 };
 
 const CONTRACT_VERSION: u16 = 1;
@@ -285,12 +285,20 @@ pub struct ScriptExecutionEncryptedPackage {
     pub recipient_agent_key_version: u32,
     pub recipient_agent_key_fingerprint: String,
     /// Signed suite of the package DEK wrapper; absent on packages sealed with the legacy suite.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub wrapper_suite_id: Option<String>,
     pub vault_signing_key_version: u32,
     pub vault_signing_key_fingerprint: String,
     /// Successor format only; a direct transport field, so it is also bound by the transport AAD.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub signature_suite_id: Option<String>,
     pub manifest_digest: String,
     pub scopes: Vec<ScriptExecutionTransportScope>,
@@ -1157,7 +1165,7 @@ fn zeroize_json(value: &mut Value) {
 mod tests {
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use secrecy::SecretBox;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
 
     use super::{
@@ -1168,12 +1176,12 @@ mod tests {
         ScriptExecutionReference, ScriptExecutionScope, ScriptExecutionTransportScope,
         ScriptExecutionUnsignedPackage, TRANSPORT_AAD_DOMAIN, canonical_json,
         encode_script_execution_parameters, open_script_execution_package, transport_aad,
-        validate_script_execution_parameters,
+        validate_script_execution_parameters, verify_package_producer,
     };
     use crate::{
-        AgentEncryptionKeys, Ed25519Identity, EncryptionIdentity, EnvelopeScope, RecipientKeyKind,
-        SIGNATURE_SUITE_ED25519_V1, SigningKeyPublication, WrapperContext, WrapperPurpose,
-        XChaChaVaultSuite, compute_key_fingerprint,
+        AgentEncryptionKeys, CryptoError, Ed25519Identity, EncryptionIdentity, EnvelopeScope,
+        RecipientKeyKind, SIGNATURE_SUITE_ED25519_V1, SigningKeyPublication, WrapperContext,
+        WrapperPurpose, XChaChaVaultSuite, compute_key_fingerprint,
     };
     fn definitions() -> Vec<ScriptExecutionParameter> {
         serde_json::from_value(json!([
@@ -1599,5 +1607,68 @@ mod tests {
                 .expose_for_crypto_operation(),
             br#"{"entryType":"key","fields":[{"id":"key.value","kind":"concealed","mode":"value","value":"fixture-secret-never-production"}],"schema":"palladin.grant-payload.v1"}"#
         );
+    }
+
+    /// The production package type and producer check accept the client-signing-keys v1 package
+    /// vectors and reject every negative one; an explicit `null` suite is malformed.
+    #[test]
+    fn client_signing_key_package_vectors_verify_through_the_production_path() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../contracts/client-signing-keys/v1/fixture.json"
+        ))
+        .expect("fixture");
+        let check = |vector: &Value| -> Result<(), CryptoError> {
+            let package: ScriptExecutionEncryptedPackage =
+                serde_json::from_value(vector["object"].clone())
+                    .map_err(|_| CryptoError::InvalidEncoding)?;
+            let version = vector["vaultKeyVersion"]
+                .as_u64()
+                .expect("version")
+                .to_string();
+            let vault_signing_key: SigningKeyPublication =
+                serde_json::from_value(fixture["vaultKeys"][version].clone()).expect("key");
+            verify_package_producer(
+                &package,
+                &ExpectedScriptExecutionPackageContext {
+                    organization_id: package.organization_id.clone(),
+                    vault_id: package.vault_id.clone(),
+                    grant_id: package.grant_id.clone(),
+                    agent_id: package.agent_id.clone(),
+                    agent_access_epoch: package.agent_access_epoch,
+                    script_entry_id: package.script_entry_id.clone(),
+                    script_revision: package.script_revision.clone(),
+                    package_revision: package.package_revision.clone(),
+                    recipient_agent_key_version: package.recipient_agent_key_version,
+                    vault_signing_key_version: vault_signing_key.key_version,
+                    vault_signing_key_fingerprint: package.vault_signing_key_fingerprint.clone(),
+                    vault_signing_key,
+                },
+            )
+        };
+        let of_kind = |set: &str| {
+            fixture[set]
+                .as_array()
+                .expect("vectors")
+                .iter()
+                .filter(|vector| vector["kind"] == "scriptExecutionPackage")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let positive = of_kind("vectors");
+        assert_eq!(positive.len(), 2);
+        for vector in &positive {
+            check(vector).unwrap_or_else(|error| panic!("{}: {error}", vector["name"]));
+        }
+        for vector in of_kind("negative") {
+            assert!(check(&vector).is_err(), "{}", vector["name"]);
+        }
+        for field in ["signatureSuiteId", "wrapperSuiteId"] {
+            let mut explicit_null = positive[0]["object"].clone();
+            explicit_null[field] = Value::Null;
+            assert!(
+                serde_json::from_value::<ScriptExecutionEncryptedPackage>(explicit_null).is_err(),
+                "explicit null {field} must be malformed"
+            );
+        }
     }
 }

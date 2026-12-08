@@ -1112,13 +1112,12 @@ mod tests {
             "agentId": null,
             "memberId": null
         });
+        // key-wrapper v1 omits absent wrapper fields; an explicit null is malformed.
         let wrapper_scope = serde_json::json!({
             "organizationId": "00112233-4455-4677-8899-aabbccddeeff",
             "vaultId": "11112222-3333-4444-8555-666677778888",
-            "entryId": null,
             "grantOrRequestId": "12345678-1234-4234-8234-1234567890ab",
-            "agentId": "fedcba98-7654-4321-8765-abcdefabcdef",
-            "memberId": null
+            "agentId": "fedcba98-7654-4321-8765-abcdefabcdef"
         });
         let mut granted = serde_json::json!({
             "access": "granted",
@@ -1141,11 +1140,9 @@ mod tests {
                         "scope": wrapper_scope,
                         "resourceRevision": "7",
                         "wrappedKeyVersion": 3,
-                        "memberKeyGeneration": null,
                         "recipientKeyKind": "agentEncryption",
                         "recipientKeyVersion": 2,
-                        "recipientFingerprint": "fingerprint",
-                        "parentDescriptorHash": null
+                        "recipientFingerprint": "fingerprint"
                     },
                     "encodedSealedKeyPackage": "wrapped-vault-key"
                 },

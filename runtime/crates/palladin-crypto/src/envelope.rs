@@ -41,6 +41,26 @@ where
     }
 }
 
+/// key-wrapper v1 `absentFields`: an absent field is omitted, an explicit `null` is malformed.
+pub(crate) fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+fn deserialize_wrapper_scope<'de, D>(deserializer: D) -> Result<GrantEnvelopeScope, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let scope = Map::<String, Value>::deserialize(deserializer)?;
+    if scope.values().any(Value::is_null) {
+        return Err(de::Error::custom("explicit null in a key-wrapper scope"));
+    }
+    serde_json::from_value(Value::Object(scope)).map_err(de::Error::custom)
+}
+
 fn deserialize_grant_payload_purpose<'de, D>(deserializer: D) -> Result<u16, D::Error>
 where
     D: Deserializer<'de>,
@@ -132,7 +152,11 @@ pub struct AgentWrappedVaultKey {
     pub vault_signing_key_version: u32,
     pub vault_signing_key_fingerprint: String,
     /// Successor format only; absent on the frozen Ed25519 format.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub signature_suite_id: Option<String>,
     pub producer_signature: String,
 }
@@ -144,7 +168,24 @@ struct UnsignedAgentWrappedVaultKey<'a> {
     signature_suite_id: Option<&'a str>,
     vault_signing_key_version: u32,
     vault_signing_key_fingerprint: &'a str,
-    wrapped_vault_key: &'a AgentVaultKeyWrapper,
+    wrapped_vault_key: Value,
+}
+
+/// The transmitted wrapper with every absent descriptor field and unselected scope identifier
+/// omitted, as its producer signed it (key-wrapper v1 `absentFields`).
+fn transmitted_wrapper(wrapper: &AgentVaultKeyWrapper) -> Result<Value, CryptoError> {
+    let mut value = serde_json::to_value(wrapper).map_err(|_| CryptoError::InvalidEncoding)?;
+    let descriptor = value
+        .get_mut("descriptor")
+        .and_then(Value::as_object_mut)
+        .ok_or(CryptoError::InvalidEncoding)?;
+    descriptor.retain(|_, field| !field.is_null());
+    descriptor
+        .get_mut("scope")
+        .and_then(Value::as_object_mut)
+        .ok_or(CryptoError::InvalidEncoding)?
+        .retain(|_, field| !field.is_null());
+    Ok(value)
 }
 
 /// Verifies the producer signature with the pinned Vault signing key of the FULL grant's Vault.
@@ -157,7 +198,7 @@ pub fn verify_agent_wrapped_vault_key_producer(
             signature_suite_id: value.signature_suite_id.as_deref(),
             vault_signing_key_version: value.vault_signing_key_version,
             vault_signing_key_fingerprint: &value.vault_signing_key_fingerprint,
-            wrapped_vault_key: &value.wrapped_vault_key,
+            wrapped_vault_key: transmitted_wrapper(&value.wrapped_vault_key)?,
         })
         .map_err(|_| CryptoError::InvalidEncoding)?,
     );
@@ -187,14 +228,17 @@ pub struct AgentVaultKeyWrapperDescriptor {
     pub wrapper_suite_id: String,
     #[serde(deserialize_with = "deserialize_agent_vault_key_purpose")]
     pub purpose: u16,
+    #[serde(deserialize_with = "deserialize_wrapper_scope")]
     pub scope: GrantEnvelopeScope,
     pub resource_revision: String,
     pub wrapped_key_version: u32,
+    #[serde(default, deserialize_with = "deserialize_present")]
     pub member_key_generation: Option<u32>,
     #[serde(deserialize_with = "deserialize_agent_recipient_kind")]
     pub recipient_key_kind: u16,
     pub recipient_key_version: u32,
     pub recipient_fingerprint: String,
+    #[serde(default, deserialize_with = "deserialize_present")]
     pub parent_descriptor_hash: Option<String>,
 }
 
@@ -2747,7 +2791,7 @@ mod tests {
         VaultEntryKeyEnvelope, VaultKeyBinding, WrappedGrantDek, WrappedGrantDekDescriptor,
         decrypt_full_credential_at, decrypt_full_script_member_secret,
         normalize_full_member_secret, normalize_grant_payload, parse_nonzero_u64, parse_uuid,
-        to_descriptor, verify_agent_wrapped_vault_key_producer,
+        to_descriptor, transmitted_wrapper, verify_agent_wrapped_vault_key_producer,
     };
     use crate::{
         AgentEncryptionKeys, Ed25519Identity, EncryptionIdentity, EnvelopeBinding,
@@ -2802,7 +2846,7 @@ mod tests {
             signature_suite_id: None,
             vault_signing_key_version: wrapped.vault_signing_key_version,
             vault_signing_key_fingerprint: &wrapped.vault_signing_key_fingerprint,
-            wrapped_vault_key: &wrapped.wrapped_vault_key,
+            wrapped_vault_key: transmitted_wrapper(&wrapped.wrapped_vault_key).expect("wrapper"),
         })
         .expect("canonical wrapper");
         let mut input = b"PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:".to_vec();
