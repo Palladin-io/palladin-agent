@@ -167,6 +167,8 @@ On Linux, PolKit is limited to one-shot authorization of changes to the root-own
 
 Linux musl x64/arm64 is a separate static Convenience build and is exercised on Alpine 3.22 without glibc compatibility libraries. Alpine/OpenRC Hardened is explicitly unsupported in the MVP and no APK is published. Secret-bearing operations require a compatible Secret Service; absence of D-Bus or that service is an error without a file or environment fallback.
 
+Linux Secret Service access, used by local-development Convenience builds and by deletion of credentials left by the legacy TypeScript client, goes through a small in-tree adapter on `secret-service` 6 (Zbus 6). The published keyring adapters still require Zbus 5, whose split crates are unmaintained (RUSTSEC-2026-0370, -0371 and -0372), so the owner chose removing them over extending the exceptions (CVT-677). The adapter keeps their item schema (`service` and `username` attributes, `keyring:{account}@{service}` label, default collection) so existing items keep their identity. It opens only a DH-encrypted session, bounds each exchange with a timeout, and fails closed on locked or duplicate items without an unlock prompt or a fallback. macOS and Windows use `keyring-core` with the same native stores as before.
+
 `PALLADIN_HOME` is rejected by identity-opening commands. Tests inject an explicit temporary `ProfileRepository` instead of redirecting production state with an environment variable.
 
 ## Removal

@@ -57,11 +57,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/aes@0.8.4",
+      "bom-ref": "pkg:cargo/aes@0.9.4",
       "type": "library",
       "name": "aes",
-      "version": "0.8.4",
-      "purl": "pkg:cargo/aes@0.8.4",
+      "version": "0.9.4",
+      "purl": "pkg:cargo/aes@0.9.4",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -341,222 +341,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/async-broadcast@0.7.2",
-      "type": "library",
-      "name": "async-broadcast",
-      "version": "0.7.2",
-      "purl": "pkg:cargo/async-broadcast@0.7.2",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-broadcast"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-channel@2.5.0",
-      "type": "library",
-      "name": "async-channel",
-      "version": "2.5.0",
-      "purl": "pkg:cargo/async-channel@2.5.0",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-channel"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-executor@1.14.0",
-      "type": "library",
-      "name": "async-executor",
-      "version": "1.14.0",
-      "purl": "pkg:cargo/async-executor@1.14.0",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-executor"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-io@2.6.0",
-      "type": "library",
-      "name": "async-io",
-      "version": "2.6.0",
-      "purl": "pkg:cargo/async-io@2.6.0",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-io"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-lock@3.4.2",
-      "type": "library",
-      "name": "async-lock",
-      "version": "3.4.2",
-      "purl": "pkg:cargo/async-lock@3.4.2",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-lock"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-process@2.5.0",
-      "type": "library",
-      "name": "async-process",
-      "version": "2.5.0",
-      "purl": "pkg:cargo/async-process@2.5.0",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-process"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-recursion@1.1.1",
-      "type": "library",
-      "name": "async-recursion",
-      "version": "1.1.1",
-      "purl": "pkg:cargo/async-recursion@1.1.1",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/dcchut/async-recursion"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-signal@0.2.14",
-      "type": "library",
-      "name": "async-signal",
-      "version": "0.2.14",
-      "purl": "pkg:cargo/async-signal@0.2.14",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-signal"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/async-task@4.7.1",
-      "type": "library",
-      "name": "async-task",
-      "version": "4.7.1",
-      "purl": "pkg:cargo/async-task@4.7.1",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/async-task"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/async-trait@0.1.91",
       "type": "library",
       "name": "async-trait",
@@ -761,11 +545,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/bitflags@2.13.1",
+      "bom-ref": "pkg:cargo/bitflags@2.13.2",
       "type": "library",
       "name": "bitflags",
-      "version": "2.13.1",
-      "purl": "pkg:cargo/bitflags@2.13.1",
+      "version": "2.13.2",
+      "purl": "pkg:cargo/bitflags@2.13.2",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -861,11 +645,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/block-padding@0.3.3",
+      "bom-ref": "pkg:cargo/block-padding@0.4.2",
       "type": "library",
       "name": "block-padding",
-      "version": "0.3.3",
-      "purl": "pkg:cargo/block-padding@0.3.3",
+      "version": "0.4.2",
+      "purl": "pkg:cargo/block-padding@0.4.2",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -899,30 +683,6 @@
         {
           "type": "vcs",
           "url": "https://github.com/madsmtm/objc2"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/blocking@1.6.2",
-      "type": "library",
-      "name": "blocking",
-      "version": "1.6.2",
-      "purl": "pkg:cargo/blocking@1.6.2",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/blocking"
         }
       ],
       "properties": [
@@ -1009,11 +769,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/cbc@0.1.2",
+      "bom-ref": "pkg:cargo/cbc@0.2.1",
       "type": "library",
       "name": "cbc",
-      "version": "0.1.2",
-      "purl": "pkg:cargo/cbc@0.1.2",
+      "version": "0.2.1",
+      "purl": "pkg:cargo/cbc@0.2.1",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -1166,6 +926,30 @@
       "name": "cipher",
       "version": "0.4.4",
       "purl": "pkg:cargo/cipher@0.4.4",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RustCrypto/traits"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/cipher@0.5.2",
+      "type": "library",
+      "name": "cipher",
+      "version": "0.5.2",
+      "purl": "pkg:cargo/cipher@0.5.2",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -1385,30 +1169,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/concurrent-queue@2.5.0",
-      "type": "library",
-      "name": "concurrent-queue",
-      "version": "2.5.0",
-      "purl": "pkg:cargo/concurrent-queue@2.5.0",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/concurrent-queue"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/const-oid@0.10.3",
       "type": "library",
       "name": "const-oid",
@@ -1513,6 +1273,30 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/cpubits@0.1.1",
+      "type": "library",
+      "name": "cpubits",
+      "version": "0.1.1",
+      "purl": "pkg:cargo/cpubits@0.1.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RustCrypto/utils"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/cpufeatures@0.2.17",
       "type": "library",
       "name": "cpufeatures",
@@ -1551,34 +1335,6 @@
         {
           "type": "vcs",
           "url": "https://github.com/RustCrypto/utils"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/crossbeam-utils@0.8.22",
-      "type": "library",
-      "name": "crossbeam-utils",
-      "version": "0.8.22",
-      "purl": "pkg:cargo/crossbeam-utils@0.8.22",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/crossbeam-rs/crossbeam"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/crossbeam-rs/crossbeam/tree/master/crossbeam-utils"
         }
       ],
       "properties": [
@@ -2173,54 +1929,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/enumflags2_derive@0.7.12",
-      "type": "library",
-      "name": "enumflags2_derive",
-      "version": "0.7.12",
-      "purl": "pkg:cargo/enumflags2_derive@0.7.12",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/meithecatte/enumflags2"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/enumflags2@0.7.12",
-      "type": "library",
-      "name": "enumflags2",
-      "version": "0.7.12",
-      "purl": "pkg:cargo/enumflags2@0.7.12",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/meithecatte/enumflags2"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/equivalent@1.0.2",
       "type": "library",
       "name": "equivalent",
@@ -2259,54 +1967,6 @@
         {
           "type": "vcs",
           "url": "https://github.com/lambda-fairy/rust-errno"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/event-listener-strategy@0.5.4",
-      "type": "library",
-      "name": "event-listener-strategy",
-      "version": "0.5.4",
-      "purl": "pkg:cargo/event-listener-strategy@0.5.4",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/event-listener-strategy"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/event-listener@5.4.2",
-      "type": "library",
-      "name": "event-listener",
-      "version": "5.4.2",
-      "purl": "pkg:cargo/event-listener@5.4.2",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/event-listener"
         }
       ],
       "properties": [
@@ -2497,11 +2157,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/futures-core@0.3.33",
+      "bom-ref": "pkg:cargo/futures-core@0.3.34",
       "type": "library",
       "name": "futures-core",
-      "version": "0.3.33",
-      "purl": "pkg:cargo/futures-core@0.3.33",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-core@0.3.34",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -2553,11 +2213,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/futures-io@0.3.33",
+      "bom-ref": "pkg:cargo/futures-io@0.3.34",
       "type": "library",
       "name": "futures-io",
-      "version": "0.3.33",
-      "purl": "pkg:cargo/futures-io@0.3.33",
+      "version": "0.3.34",
+      "purl": "pkg:cargo/futures-io@0.3.34",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -2571,34 +2231,6 @@
         {
           "type": "website",
           "url": "https://rust-lang.github.io/futures-rs"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/futures-lite@2.6.1",
-      "type": "library",
-      "name": "futures-lite",
-      "version": "2.6.1",
-      "purl": "pkg:cargo/futures-lite@2.6.1",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/futures-lite"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/smol-rs/futures-lite"
         }
       ],
       "properties": [
@@ -2869,30 +2501,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/hermit-abi@0.5.2",
-      "type": "library",
-      "name": "hermit-abi",
-      "version": "0.5.2",
-      "purl": "pkg:cargo/hermit-abi@0.5.2",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/hermit-os/hermit-rs"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/hex@0.4.3",
       "type": "library",
       "name": "hex",
@@ -2945,11 +2553,63 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/hkdf@0.13.0",
+      "type": "library",
+      "name": "hkdf",
+      "version": "0.13.0",
+      "purl": "pkg:cargo/hkdf@0.13.0",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RustCrypto/KDFs/"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/RustCrypto/KDFs/"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/hmac@0.12.1",
       "type": "library",
       "name": "hmac",
       "version": "0.12.1",
       "purl": "pkg:cargo/hmac@0.12.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RustCrypto/MACs"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/hmac@0.13.0",
+      "type": "library",
+      "name": "hmac",
+      "version": "0.13.0",
+      "purl": "pkg:cargo/hmac@0.13.0",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -3493,6 +3153,30 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/inout@0.2.6",
+      "type": "library",
+      "name": "inout",
+      "version": "0.2.6",
+      "purl": "pkg:cargo/inout@0.2.6",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/RustCrypto/utils"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/ipnet@2.12.0",
       "type": "library",
       "name": "ipnet",
@@ -3767,34 +3451,6 @@
         {
           "type": "website",
           "url": "https://github.com/open-source-cooperative/keyring-core"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/keyring@4.1.5",
-      "type": "library",
-      "name": "keyring",
-      "version": "4.1.5",
-      "purl": "pkg:cargo/keyring@4.1.5",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/open-source-cooperative/keyring-rs"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/open-source-cooperative/keyring-rs/wiki/Keyring"
         }
       ],
       "properties": [
@@ -5139,34 +4795,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/parking@2.2.1",
-      "type": "library",
-      "name": "parking",
-      "version": "2.2.1",
-      "purl": "pkg:cargo/parking@2.2.1",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/parking"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/smol-rs/parking"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/pastey@0.2.3",
       "type": "library",
       "name": "pastey",
@@ -5253,30 +4881,6 @@
         {
           "type": "vcs",
           "url": "https://github.com/taiki-e/pin-project-lite"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/piper@0.2.5",
-      "type": "library",
-      "name": "piper",
-      "version": "0.2.5",
-      "purl": "pkg:cargo/piper@0.2.5",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/piper"
         }
       ],
       "properties": [
@@ -5377,30 +4981,6 @@
         {
           "type": "vcs",
           "url": "https://github.com/rust-lang/pkg-config-rs"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/polling@3.11.0",
-      "type": "library",
-      "name": "polling",
-      "version": "3.11.0",
-      "purl": "pkg:cargo/polling@3.11.0",
-      "licenses": [
-        {
-          "expression": "Apache-2.0 OR MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/smol-rs/polling"
         }
       ],
       "properties": [
@@ -5549,30 +5129,6 @@
         {
           "type": "vcs",
           "url": "https://github.com/cryptocorrosion/cryptocorrosion"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/proc-macro-crate@3.5.0",
-      "type": "library",
-      "name": "proc-macro-crate",
-      "version": "3.5.0",
-      "purl": "pkg:cargo/proc-macro-crate@3.5.0",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/bkchr/proc-macro-crate"
         }
       ],
       "properties": [
@@ -6155,11 +5711,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/rustix@1.1.4",
+      "bom-ref": "pkg:cargo/rustix@1.1.6",
       "type": "library",
       "name": "rustix",
-      "version": "1.1.4",
-      "purl": "pkg:cargo/rustix@1.1.4",
+      "version": "1.1.6",
+      "purl": "pkg:cargo/rustix@1.1.6",
       "licenses": [
         {
           "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
@@ -6439,11 +5995,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/secret-service@5.1.0",
+      "bom-ref": "pkg:cargo/secret-service@6.0.0",
       "type": "library",
       "name": "secret-service",
-      "version": "5.1.0",
-      "purl": "pkg:cargo/secret-service@5.1.0",
+      "version": "6.0.0",
+      "purl": "pkg:cargo/secret-service@6.0.0",
       "licenses": [
         {
           "expression": "MIT OR Apache-2.0"
@@ -6452,11 +6008,7 @@
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "https://github.com/hwchen/secret-service-rs.git"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/hwchen/secret-service-rs.git"
+          "url": "https://github.com/open-source-cooperative/secret-service-rs.git"
         }
       ],
       "properties": [
@@ -7657,78 +7209,6 @@
         {
           "type": "website",
           "url": "https://tokio.rs"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/toml_datetime@1.1.1+spec-1.1.0",
-      "type": "library",
-      "name": "toml_datetime",
-      "version": "1.1.1+spec-1.1.0",
-      "purl": "pkg:cargo/toml_datetime@1.1.1+spec-1.1.0",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/toml-rs/toml"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/toml_edit@0.25.13+spec-1.1.0",
-      "type": "library",
-      "name": "toml_edit",
-      "version": "0.25.13+spec-1.1.0",
-      "purl": "pkg:cargo/toml_edit@0.25.13+spec-1.1.0",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/toml-rs/toml"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/toml_parser@1.1.2+spec-1.1.0",
-      "type": "library",
-      "name": "toml_parser",
-      "version": "1.1.2+spec-1.1.0",
-      "purl": "pkg:cargo/toml_parser@1.1.2+spec-1.1.0",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/toml-rs/toml"
         }
       ],
       "properties": [
@@ -9415,11 +8895,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zbus_macros@5.18.0",
+      "bom-ref": "pkg:cargo/zbus_macros@6.6.0",
       "type": "library",
       "name": "zbus_macros",
-      "version": "5.18.0",
-      "purl": "pkg:cargo/zbus_macros@5.18.0",
+      "version": "6.6.0",
+      "purl": "pkg:cargo/zbus_macros@6.6.0",
       "licenses": [
         {
           "expression": "MIT"
@@ -9439,11 +8919,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zbus_names@4.3.4",
+      "bom-ref": "pkg:cargo/zbus_utils@6.2.0",
       "type": "library",
-      "name": "zbus_names",
-      "version": "4.3.4",
-      "purl": "pkg:cargo/zbus_names@4.3.4",
+      "name": "zbus_utils",
+      "version": "6.2.0",
+      "purl": "pkg:cargo/zbus_utils@6.2.0",
       "licenses": [
         {
           "expression": "MIT"
@@ -9463,39 +8943,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zbus-secret-service-keyring-store@1.0.0",
-      "type": "library",
-      "name": "zbus-secret-service-keyring-store",
-      "version": "1.0.0",
-      "purl": "pkg:cargo/zbus-secret-service-keyring-store@1.0.0",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/open-source-cooperative/zbus-secret-service-keyring-store.git"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/open-source-cooperative/keyring-rs/wiki/Keyring"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/zbus@5.18.0",
+      "bom-ref": "pkg:cargo/zbus@6.6.0",
       "type": "library",
       "name": "zbus",
-      "version": "5.18.0",
-      "purl": "pkg:cargo/zbus@5.18.0",
+      "version": "6.6.0",
+      "purl": "pkg:cargo/zbus@6.6.0",
       "licenses": [
         {
           "expression": "MIT"
@@ -9505,6 +8957,30 @@
         {
           "type": "vcs",
           "url": "https://github.com/z-galaxy/zbus/"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/zcheapstr@1.4.0",
+      "type": "library",
+      "name": "zcheapstr",
+      "version": "1.4.0",
+      "purl": "pkg:cargo/zcheapstr@1.4.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/z-galaxy/zcheapstr/"
         }
       ],
       "properties": [
@@ -9759,11 +9235,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zvariant_derive@5.13.1",
+      "bom-ref": "pkg:cargo/zruntime@0.2.4",
       "type": "library",
-      "name": "zvariant_derive",
-      "version": "5.13.1",
-      "purl": "pkg:cargo/zvariant_derive@5.13.1",
+      "name": "zruntime",
+      "version": "0.2.4",
+      "purl": "pkg:cargo/zruntime@0.2.4",
       "licenses": [
         {
           "expression": "MIT"
@@ -9772,55 +9248,7 @@
       "externalReferences": [
         {
           "type": "vcs",
-          "url": "https://github.com/z-galaxy/zbus/"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/zvariant_utils@3.5.0",
-      "type": "library",
-      "name": "zvariant_utils",
-      "version": "3.5.0",
-      "purl": "pkg:cargo/zvariant_utils@3.5.0",
-      "licenses": [
-        {
-          "expression": "MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/z-galaxy/zbus/"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/zvariant@5.13.1",
-      "type": "library",
-      "name": "zvariant",
-      "version": "5.13.1",
-      "purl": "pkg:cargo/zvariant@5.13.1",
-      "licenses": [
-        {
-          "expression": "MIT"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/z-galaxy/zbus/"
+          "url": "https://github.com/z-galaxy/zruntime"
         }
       ],
       "properties": [

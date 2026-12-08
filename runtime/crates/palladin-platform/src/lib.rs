@@ -11,6 +11,12 @@ pub mod convenience_file_store;
 pub mod legacy_typescript_store;
 pub mod secure_store;
 
+#[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
+mod os_credential;
+
+#[cfg(target_os = "linux")]
+mod linux_secret_service;
+
 #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
 mod macos_hardened_store;
 

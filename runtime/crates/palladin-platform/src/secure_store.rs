@@ -9,6 +9,9 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
+use crate::os_credential::OsCredential;
+
+#[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
 const SERVICE: &str = "io.palladin.agent";
 
 /// Fixed non-profile owner for the single installation-scoped browser host identity.
@@ -587,28 +590,28 @@ pub struct OsSecretStore;
 #[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
 impl SecretStore for OsSecretStore {
     fn get(&self, owner_id: &str, slot: SecretSlot) -> Result<Option<SecretSlice<u8>>, StoreError> {
-        let entry = entry(owner_id, slot)?;
-        match entry.get_secret() {
-            Ok(secret) => Ok(Some(secret.into())),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(StoreError::Unavailable),
-        }
+        let account = os_account(owner_id, slot)?;
+        OsCredential::new(SERVICE, &account)
+            .get()
+            .map_err(|_| StoreError::Unavailable)
     }
 
     fn set(&self, owner_id: &str, slot: SecretSlot, secret: &[u8]) -> Result<(), StoreError> {
         if secret.is_empty() {
             return Err(StoreError::InvalidSecret);
         }
-        entry(owner_id, slot)?
-            .set_secret(secret)
+        let account = os_account(owner_id, slot)?;
+        OsCredential::new(SERVICE, &account)
+            .set(secret)
             .map_err(|_| StoreError::Unavailable)
     }
 
     fn delete(&self, owner_id: &str, slot: SecretSlot) -> Result<(), StoreError> {
-        match entry(owner_id, slot)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(StoreError::Unavailable),
-        }
+        let account = os_account(owner_id, slot)?;
+        OsCredential::new(SERVICE, &account)
+            .delete()
+            .map(drop)
+            .map_err(|_| StoreError::Unavailable)
     }
 
     fn requires_operation_authorization(&self) -> bool {
@@ -723,12 +726,11 @@ pub type NativeSecretStore = crate::macos_development_store::MacDevelopmentSecre
 pub type NativeSecretStore = OsSecretStore;
 
 #[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
-fn entry(owner_id: &str, slot: SecretSlot) -> Result<keyring::Entry, StoreError> {
+fn os_account(owner_id: &str, slot: SecretSlot) -> Result<String, StoreError> {
     if !valid_opaque_id(owner_id) {
         return Err(StoreError::InvalidOwner);
     }
-    let account = account_name(owner_id, slot);
-    keyring::Entry::new(SERVICE, &account).map_err(|_| StoreError::Unavailable)
+    Ok(account_name(owner_id, slot))
 }
 
 pub(crate) fn account_name(owner_id: &str, slot: SecretSlot) -> String {
