@@ -109,34 +109,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/android_system_properties@0.1.5",
-      "type": "library",
-      "name": "android_system_properties",
-      "version": "0.1.5",
-      "purl": "pkg:cargo/android_system_properties@0.1.5",
-      "licenses": [
-        {
-          "expression": "MIT/Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/nical/android_system_properties"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/nical/android_system_properties"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/anstream@1.0.0",
       "type": "library",
       "name": "anstream",
@@ -1179,34 +1151,6 @@
         {
           "type": "vcs",
           "url": "https://github.com/RustCrypto/AEADs/tree/master/chacha20poly1305"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/chrono@0.4.45",
-      "type": "library",
-      "name": "chrono",
-      "version": "0.4.45",
-      "purl": "pkg:cargo/chrono@0.4.45",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/chronotope/chrono"
-        },
-        {
-          "type": "website",
-          "url": "https://github.com/chronotope/chrono"
         }
       ],
       "properties": [
@@ -3253,54 +3197,6 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/iana-time-zone-haiku@0.1.2",
-      "type": "library",
-      "name": "iana-time-zone-haiku",
-      "version": "0.1.2",
-      "purl": "pkg:cargo/iana-time-zone-haiku@0.1.2",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/strawlab/iana-time-zone"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
-      "bom-ref": "pkg:cargo/iana-time-zone@0.1.65",
-      "type": "library",
-      "name": "iana-time-zone",
-      "version": "0.1.65",
-      "purl": "pkg:cargo/iana-time-zone@0.1.65",
-      "licenses": [
-        {
-          "expression": "MIT OR Apache-2.0"
-        }
-      ],
-      "externalReferences": [
-        {
-          "type": "vcs",
-          "url": "https://github.com/strawlab/iana-time-zone"
-        }
-      ],
-      "properties": [
-        {
-          "name": "palladin:cargo-source",
-          "value": "registry+https://github.com/rust-lang/crates.io-index"
-        }
-      ]
-    },
-    {
       "bom-ref": "pkg:cargo/icu_collections@2.2.0",
       "type": "library",
       "name": "icu_collections",
@@ -3659,6 +3555,86 @@
         {
           "type": "vcs",
           "url": "https://github.com/dtolnay/itoa"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/jiff-core@1.1.0",
+      "type": "library",
+      "name": "jiff-core",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/jiff-core@1.1.0",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/BurntSushi/jiff/tree/master/crates/jiff-core"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/jiff-static@1.1.0",
+      "type": "library",
+      "name": "jiff-static",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/jiff-static@1.1.0",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
+        },
+        {
+          "type": "website",
+          "url": "https://github.com/BurntSushi/jiff/tree/master/crates/jiff-static"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/jiff@1.1.0",
+      "type": "library",
+      "name": "jiff",
+      "version": "1.1.0",
+      "purl": "pkg:cargo/jiff@1.1.0",
+      "licenses": [
+        {
+          "expression": "Unlicense OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/BurntSushi/jiff"
         }
       ],
       "properties": [
@@ -5459,6 +5435,54 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/portable-atomic-util@0.2.8",
+      "type": "library",
+      "name": "portable-atomic-util",
+      "version": "0.2.8",
+      "purl": "pkg:cargo/portable-atomic-util@0.2.8",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/taiki-e/portable-atomic-util"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/portable-atomic@1.15.0",
+      "type": "library",
+      "name": "portable-atomic",
+      "version": "1.15.0",
+      "purl": "pkg:cargo/portable-atomic@1.15.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/taiki-e/portable-atomic"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/potential_utf@0.1.5",
       "type": "library",
       "name": "potential_utf",
@@ -5975,11 +5999,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/rmcp@3.11.0",
+      "bom-ref": "pkg:cargo/rmcp@3.12.1",
       "type": "library",
       "name": "rmcp",
-      "version": "3.11.0",
-      "purl": "pkg:cargo/rmcp@3.11.0",
+      "version": "3.12.1",
+      "purl": "pkg:cargo/rmcp@3.12.1",
       "licenses": [
         {
           "expression": "Apache-2.0"

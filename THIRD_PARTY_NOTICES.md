@@ -16,7 +16,7 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## Apache-2.0
 
-- [rmcp 3.11.0](https://github.com/modelcontextprotocol/rust-sdk/)
+- [rmcp 3.12.1](https://github.com/modelcontextprotocol/rust-sdk/)
 - [rpassword 7.5.4](https://github.com/conradkleinespel/rpassword)
 - [rtoolbox 0.0.5](https://github.com/conradkleinespel/rtoolbox)
 - [sync_wrapper 1.0.2](https://github.com/Actyx/sync_wrapper)
@@ -84,6 +84,8 @@ artifact-specific SPDX SBOM for every published native package.
 - [pkcs8 0.11.0](https://github.com/RustCrypto/formats)
 - [polling 3.11.0](https://github.com/smol-rs/polling)
 - [poly1305 0.8.0](https://github.com/RustCrypto/universal-hashes)
+- [portable-atomic-util 0.2.8](https://github.com/taiki-e/portable-atomic-util)
+- [portable-atomic 1.15.0](https://github.com/taiki-e/portable-atomic)
 - [secrecy 0.10.3](https://github.com/iqlusioninc/crates/tree/main/secrecy)
 - [signature 2.2.0](https://github.com/RustCrypto/traits/tree/master/signature)
 - [signature 3.0.0](https://github.com/RustCrypto/traits)
@@ -213,7 +215,6 @@ artifact-specific SPDX SBOM for every published native package.
 - [cbc 0.1.2](https://github.com/RustCrypto/block-modes)
 - [cc 1.4.0](https://github.com/rust-lang/cc-rs)
 - [cfg-if 1.0.4](https://github.com/rust-lang/cfg-if)
-- [chrono 0.4.45](https://github.com/chronotope/chrono)
 - [cipher 0.4.4](https://github.com/RustCrypto/traits)
 - [clap_builder 4.6.6](https://github.com/clap-rs/clap)
 - [clap_derive 4.6.4](https://github.com/clap-rs/clap)
@@ -261,8 +262,6 @@ artifact-specific SPDX SBOM for every published native package.
 - [http 1.4.2](https://github.com/hyperium/http)
 - [httparse 1.10.1](https://github.com/seanmonstar/httparse)
 - [hybrid-array 0.4.15](https://github.com/RustCrypto/hybrid-array)
-- [iana-time-zone-haiku 0.1.2](https://github.com/strawlab/iana-time-zone)
-- [iana-time-zone 0.1.65](https://github.com/strawlab/iana-time-zone)
 - [idna 1.1.0](https://github.com/servo/rust-url/)
 - [inout 0.1.4](https://github.com/RustCrypto/utils)
 - [ipnet 2.12.0](https://github.com/krisprice/ipnet)
@@ -402,7 +401,6 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## MIT/Apache-2.0
 
-- [android_system_properties 0.1.5](https://github.com/nical/android_system_properties)
 - [asn1-rs-impl 0.2.0](https://github.com/rusticata/asn1-rs.git)
 - [curve25519-dalek-derive 0.1.1](https://github.com/dalek-cryptography/curve25519-dalek)
 - [fs2 0.4.3](https://github.com/danburkert/fs2-rs)
@@ -444,6 +442,9 @@ artifact-specific SPDX SBOM for every published native package.
 
 - [aho-corasick 1.1.4](https://github.com/BurntSushi/aho-corasick)
 - [byteorder 1.5.0](https://github.com/BurntSushi/byteorder)
+- [jiff-core 1.1.0](https://github.com/BurntSushi/jiff)
+- [jiff-static 1.1.0](https://github.com/BurntSushi/jiff)
+- [jiff 1.1.0](https://github.com/BurntSushi/jiff)
 - [memchr 2.8.3](https://github.com/BurntSushi/memchr)
 
 ## Zlib OR Apache-2.0 OR MIT
