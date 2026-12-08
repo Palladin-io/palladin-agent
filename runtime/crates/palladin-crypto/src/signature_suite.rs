@@ -1,5 +1,6 @@
 //! palladin-protocol `contracts/signature-suite/v1`: classic Ed25519 and the RFC 10073
-//! hybrid Ed25519 + ML-DSA-65 suite. No structure uses the hybrid suite yet.
+//! hybrid Ed25519 + ML-DSA-65 suite. The verifier always takes the suite from a pinned or
+//! authoritative publication, never from the signed object.
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer as _, SigningKey as Ed25519SigningKey, VerifyingKey};

@@ -3,14 +3,15 @@
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use palladin_crypto::{
-    AgentIdentityBinding, AgentSigningKeyPins, ClientSigningKeyError, CryptoError,
-    EncryptionIdentity, PinnedSigningKey, PinnedVaultTrust, RecipientKeyKind,
-    ScriptExecutionEncryptedPackage, SignatureProfile, SigningKeyPublication, VaultManifestV2,
-    VaultSigningKeyChainItem, pin_signing_key, sign_with_suite, vault_manifest_transcript,
-    vault_signing_key_continuity_transcript, verify_current_manifest, verify_vault_manifest,
+    AgentIdentityBinding, AgentSigningKeyPins, AgentWrappedVaultKey, ClientSigningKeyError,
+    CryptoError, OrganizationApproverManifest, PinnedApproverTrust, PinnedSigningKey,
+    PinnedVaultTrust, RecipientPublicKey, ScriptExecutionEncryptedPackage, SignatureProfile,
+    SignatureSuite, SigningKeyPublication, SubmissionError, VaultManifestV2,
+    VaultSigningKeyChainItem, pin_signing_key, vault_manifest_transcript,
+    vault_signing_key_continuity_transcript, verify_agent_wrapped_vault_key_producer,
+    verify_approver_manifest_chain, verify_current_manifest, verify_vault_manifest,
     verify_vault_producer_signature, walk_vault_signing_key_chain,
 };
-use secrecy::SecretSlice;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -114,11 +115,109 @@ fn verify_producer(fixture: &Value, vector: &Value) -> Result<(), ClientSigningK
     )
 }
 
+fn approver_pin(vector: &Value) -> PinnedApproverTrust {
+    let pin = &vector["pin"];
+    let first = &vector["manifests"][0];
+    let decode = |value: &Value| {
+        URL_SAFE_NO_PAD
+            .decode(value.as_str().expect("base64url"))
+            .expect("base64url")
+    };
+    let message_public_key = RecipientPublicKey::new(
+        first["messageKeySuiteId"].as_str().expect("message suite"),
+        decode(&first["messagePublicKey"]),
+    )
+    .expect("message key");
+    let pinned = PinnedApproverTrust {
+        organization_id: uuid(&first["organizationId"]),
+        key_version: u32::try_from(pin["keyVersion"].as_u64().expect("version")).expect("u32"),
+        manifest_revision: pin["manifestRevision"]
+            .as_str()
+            .expect("revision")
+            .parse()
+            .expect("revision"),
+        signing_key_suite: SignatureSuite::from_id(
+            pin["signatureSuiteId"].as_str().expect("suite"),
+        )
+        .expect("suite"),
+        signing_public_key: decode(&pin["signingPublicKey"]),
+        message_public_key,
+    };
+    assert_eq!(
+        URL_SAFE_NO_PAD.encode(pinned.message_key_fingerprint()),
+        pin["messageKeyFingerprint"]
+            .as_str()
+            .expect("message fingerprint")
+    );
+    pinned
+}
+
+/// The production chain, including the message key binding the fixture now satisfies.
+fn verify_approvers(vector: &Value) -> Result<PinnedApproverTrust, SubmissionError> {
+    let pin = approver_pin(vector);
+    let manifests = vector["manifests"]
+        .as_array()
+        .expect("manifests")
+        .iter()
+        .map(OrganizationApproverManifest::from_value)
+        .collect::<Result<Vec<_>, _>>()?;
+    verify_approver_manifest_chain(&manifests, pin.organization_id, Some(&pin))
+        .map(|pin| pin.expect("pinned"))
+}
+
+/// The submission runtime's own error vocabulary for each contract code.
+fn approver_codes(contract_code: &str) -> &'static [&'static str] {
+    match contract_code {
+        "malformed-object" => &[
+            "invalid-field",
+            "unknown-field",
+            "missing-field",
+            "unsupported-version",
+        ],
+        "malformed-publication" => &["invalid-field"],
+        "unsupported-suite" => &["manifest-unsupported-suite"],
+        "suite-mismatch" => &["manifest-suite-mismatch"],
+        "signer-mismatch" => &[
+            "manifest-fingerprint-mismatch",
+            "manifest-signature-invalid",
+        ],
+        "malformed-signature" | "verification-failed" => &["manifest-signature-invalid"],
+        "legacy-format-rejected" => &["manifest-legacy-format-rejected"],
+        "continuity-invalid" => &["manifest-continuity-invalid"],
+        "continuity-missing" => &["manifest-key-version-skip"],
+        "reintroduction-required" => &["manifest-reintroduction-required"],
+        "rollback-revision" => &["manifest-rollback"],
+        "key-reuse" => &["manifest-key-reuse"],
+        other => panic!("unmapped contract code {other}"),
+    }
+}
+
+/// The identity a runtime with the vector's Agent keys holds for the manifest's scope.
+fn manifest_identity(
+    fixture: &Value,
+    vector: &Value,
+    manifest: &VaultManifestV2,
+) -> AgentIdentityBinding {
+    let (ed25519_fingerprint, signing_keys) = agent_keys(fixture, vector);
+    AgentIdentityBinding {
+        organization_id: Uuid::parse_str(&manifest.organization_id).expect("organization"),
+        agent_id: Uuid::parse_str(&manifest.agent_id).expect("agent"),
+        encryption_fingerprint: URL_SAFE_NO_PAD
+            .decode(&manifest.agent_x25519_fingerprint)
+            .expect("fingerprint")
+            .try_into()
+            .expect("32 bytes"),
+        previous_encryption_fingerprint: None,
+        ed25519_fingerprint,
+        signing_keys,
+    }
+}
+
 #[test]
 fn vendored_files_match_pinned_digests() {
     assert_eq!(
         hex::encode(Sha256::digest(FIXTURE.as_bytes())),
-        "97131a0d6025e90929feb6f1c7d1ae546e8fabe999583cfe6e37a16e603e3ff0"
+        "2e41c13dc141face025b88d76fcfa5ee0ed233b4ecfdb0c22daedfe2dd2c39f4"
     );
     assert_eq!(
         hex::encode(Sha256::digest(CONTRACT.as_bytes())),
@@ -163,6 +262,21 @@ fn every_positive_vector_verifies_and_reproduces_its_transcript() {
             }
             "manifest" => {
                 verify_manifest(&fixture, vector).unwrap_or_else(|error| panic!("{name}: {error}"));
+                let manifest: VaultManifestV2 = parse(&vector["manifest"]);
+                let anchor = PinnedVaultTrust::new(
+                    Uuid::parse_str(&manifest.vault_id).expect("vault"),
+                    vault_key(&fixture, vector),
+                    1,
+                    1,
+                )
+                .expect("anchor");
+                verify_current_manifest(
+                    &manifest,
+                    &manifest_identity(&fixture, vector, &manifest),
+                    &anchor,
+                    &[],
+                )
+                .unwrap_or_else(|error| panic!("{name}: production path {error}"));
                 if let Some(expected) = vector["transcriptHex"].as_str() {
                     let manifest: VaultManifestV2 = parse(&vector["manifest"]);
                     assert_eq!(
@@ -172,8 +286,39 @@ fn every_positive_vector_verifies_and_reproduces_its_transcript() {
                     );
                 }
             }
-            // Approver vectors run in `submission::client_signing_key_vector_tests`.
-            "approverChain" => {}
+            "approverChain" => {
+                let reached =
+                    verify_approvers(vector).unwrap_or_else(|error| panic!("{name}: {error}"));
+                let last = vector["manifests"]
+                    .as_array()
+                    .expect("manifests")
+                    .last()
+                    .expect("last");
+                assert_eq!(
+                    reached.signing_key_suite,
+                    SignatureSuite::Ed25519MlDsa65V1,
+                    "{name}"
+                );
+                assert_eq!(
+                    URL_SAFE_NO_PAD.encode(reached.signing_key_fingerprint()),
+                    last["signingKeyFingerprint"].as_str().expect("fingerprint"),
+                    "{name}"
+                );
+                if let Some(expected) = vector["transcriptHex"].as_str() {
+                    let mut transcript = b"PLDNSUB1SIG:APPROVER-MANIFEST:".to_vec();
+                    transcript.extend_from_slice(&2_u16.to_be_bytes());
+                    let mut unsigned = vector["manifests"][0]
+                        .as_object()
+                        .expect("manifest")
+                        .clone();
+                    unsigned.remove("signature");
+                    unsigned.remove("continuitySignature");
+                    transcript.extend_from_slice(
+                        &serde_jcs::to_vec(&Value::Object(unsigned)).expect("canonical"),
+                    );
+                    assert_eq!(hex::encode(transcript), expected, "{name}");
+                }
+            }
             kind => {
                 verify_producer(&fixture, vector).unwrap_or_else(|error| panic!("{name}: {error}"));
                 if let Some(expected) = vector["transcriptHex"].as_str() {
@@ -200,7 +345,14 @@ fn every_negative_vector_fails_with_its_contract_error() {
         let name = vector["name"].as_str().expect("name");
         let expected = vector["expectedError"].as_str().expect("error");
         match vector["kind"].as_str().expect("kind") {
-            "approverChain" => {}
+            "approverChain" => {
+                let error = verify_approvers(vector).expect_err(name);
+                assert!(
+                    approver_codes(expected).contains(&error.code()),
+                    "{name}: {} is not {expected}",
+                    error.code()
+                );
+            }
             kind => {
                 let error = match kind {
                     "vaultChain" => walk(&fixture, vector).map(|_| ()),
@@ -236,35 +388,14 @@ fn hybrid_script_package_round_trips_the_signed_transport_fields() {
     );
 }
 
-/// Re-signs a fixture manifest after giving it a real Vault message key, which the runtime's
-/// identity checks require and the synthetic fixture bytes do not provide.
-fn runtime_manifest(fixture: &Value, name: &str, signing_key_version: &str) -> VaultManifestV2 {
-    let vector = fixture["vectors"]
+fn named<'a>(fixture: &'a Value, name: &str) -> &'a Value {
+    fixture["vectors"]
         .as_array()
         .expect("vectors")
         .iter()
+        .chain(fixture["negative"].as_array().expect("negative"))
         .find(|vector| vector["name"] == name)
-        .expect("vector");
-    let mut manifest: VaultManifestV2 = parse(&vector["manifest"]);
-    let message_key = EncryptionIdentity::generate().expect("message key");
-    manifest.vault_agent_message_public_key = URL_SAFE_NO_PAD.encode(message_key.public_key());
-    manifest.vault_agent_message_key_fingerprint =
-        URL_SAFE_NO_PAD.encode(message_key.fingerprint(RecipientKeyKind::VaultAgentMessage));
-    manifest.vault_agent_message_key_suite_id = Some(message_key.suite_id().to_owned());
-    let private_key = hex::decode(
-        fixture["vaultPrivateKeysHex"][signing_key_version]
-            .as_str()
-            .expect("private key"),
-    )
-    .expect("hex");
-    manifest.signature = sign_with_suite(
-        &manifest.signature_suite_id,
-        &SecretSlice::from(private_key),
-        "PLDNV2SIG:VAULT-MANIFEST:",
-        &vault_manifest_transcript(&manifest).expect("transcript"),
-    )
-    .expect("signature");
-    manifest
+        .unwrap_or_else(|| panic!("{name}"))
 }
 
 /// A pinned Ed25519 Vault signing key reaches a manifest signed two generations later only
@@ -272,24 +403,10 @@ fn runtime_manifest(fixture: &Value, name: &str, signing_key_version: &str) -> V
 #[test]
 fn anchored_manifest_walks_the_chain_and_a_missing_link_fails_closed() {
     let fixture = fixture();
-    let manifest = runtime_manifest(&fixture, "manifest-hybrid-after-k-plus-2", "3");
-    let (ed25519_fingerprint, signing_keys) = agent_keys(
-        &fixture,
-        &serde_json::json!({ "agentKeys": "hybridCurrent" }),
-    );
-    let (organization_id, vault_id) = scope(&fixture);
-    let identity = AgentIdentityBinding {
-        organization_id,
-        agent_id: Uuid::parse_str(&manifest.agent_id).expect("agent"),
-        encryption_fingerprint: URL_SAFE_NO_PAD
-            .decode(&manifest.agent_x25519_fingerprint)
-            .expect("fingerprint")
-            .try_into()
-            .expect("32 bytes"),
-        previous_encryption_fingerprint: None,
-        ed25519_fingerprint,
-        signing_keys,
-    };
+    let vector = named(&fixture, "manifest-hybrid-after-k-plus-2");
+    let manifest: VaultManifestV2 = parse(&vector["manifest"]);
+    let identity = manifest_identity(&fixture, vector, &manifest);
+    let (_, vault_id) = scope(&fixture);
     let anchor = PinnedVaultTrust::new(vault_id, parse(&fixture["vaultKeys"]["1"]), 14, 6)
         .expect("Ed25519 anchor");
     let chain: Vec<VaultSigningKeyChainItem> = parse(&fixture["vaultChain"]);
@@ -315,11 +432,62 @@ fn anchored_manifest_walks_the_chain_and_a_missing_link_fails_closed() {
     );
 
     // After the pin moved to the hybrid key, the frozen format is never current input again.
-    let mut downgraded = runtime_manifest(&fixture, "manifest-frozen-before-migration", "1");
+    let mut downgraded: VaultManifestV2 =
+        parse(&named(&fixture, "manifest-frozen-before-migration")["manifest"]);
     downgraded.manifest_revision = "16".to_owned();
     downgraded.manifest_signing_key_version = 3;
     assert_eq!(
         verify_current_manifest(&downgraded, &identity, &advanced, &chain),
         Err(CryptoError::AuthenticationFailed)
     );
+}
+
+/// The production wrapper type omits every absent descriptor field and unselected scope
+/// identifier exactly as real producers sign it (key-wrapper v1 `absentFields`).
+#[test]
+fn agent_wrapped_vault_key_vectors_verify_through_the_production_type() {
+    let fixture = fixture();
+    for name in [
+        "agentWrappedVaultKey-hybrid",
+        "agentWrappedVaultKey-frozen-before-migration",
+    ] {
+        let vector = named(&fixture, name);
+        let wrapped: AgentWrappedVaultKey = parse(&vector["object"]);
+        verify_agent_wrapped_vault_key_producer(&wrapped, &vault_key(&fixture, vector))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+    }
+    for vector in fixture["negative"]
+        .as_array()
+        .expect("negative")
+        .iter()
+        .filter(|vector| vector["kind"] == "agentWrappedVaultKey")
+    {
+        let name = vector["name"].as_str().expect("name");
+        let rejected = serde_json::from_value::<AgentWrappedVaultKey>(vector["object"].clone())
+            .map_or(true, |wrapped| {
+                verify_agent_wrapped_vault_key_producer(&wrapped, &vault_key(&fixture, vector))
+                    .is_err()
+            });
+        assert!(rejected, "{name}");
+    }
+
+    let hybrid = &named(&fixture, "agentWrappedVaultKey-hybrid")["object"];
+    for (path, field) in [
+        ("/wrappedVaultKey/descriptor", "memberKeyGeneration"),
+        ("/wrappedVaultKey/descriptor", "parentDescriptorHash"),
+        ("/wrappedVaultKey/descriptor/scope", "entryId"),
+        ("/wrappedVaultKey/descriptor/scope", "memberId"),
+        ("", "signatureSuiteId"),
+    ] {
+        let mut explicit_null = hybrid.clone();
+        explicit_null
+            .pointer_mut(path)
+            .and_then(Value::as_object_mut)
+            .expect("object")
+            .insert(field.to_owned(), Value::Null);
+        assert!(
+            serde_json::from_value::<AgentWrappedVaultKey>(explicit_null).is_err(),
+            "explicit null {field} must be malformed"
+        );
+    }
 }

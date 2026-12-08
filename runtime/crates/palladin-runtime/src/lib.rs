@@ -7540,8 +7540,7 @@ mod tests {
         EncodedSuitePayload, EncryptedCredential, EnvelopeBinding, EnvelopeDescriptor,
         EnvelopePurpose, EnvelopeScope, GrantEnvelopeBinding, GrantEnvelopeDescriptor,
         GrantEnvelopeScope, RecipientKeyKind, VAULT_XCHACHA_V1, WrappedGrantDek, WrapperContext,
-        WrapperPurpose, XChaChaVaultSuite, compute_field_set_commitment, sign_with_suite,
-        vault_manifest_transcript,
+        WrapperPurpose, XChaChaVaultSuite, compute_field_set_commitment,
     };
 
     pub(super) fn agent_keys() -> AgentEncryptionKeys {
@@ -9297,7 +9296,14 @@ mod tests {
                 .expect("pin")
         };
         let agent_signing_keys = &fixture["agentKeySets"]["hybridCurrent"];
-        let encryption = agent_keys();
+        let vector = fixture["vectors"]
+            .as_array()
+            .expect("vectors")
+            .iter()
+            .find(|vector| vector["name"] == "manifest-hybrid-after-k-plus-2")
+            .expect("vector");
+        let manifest: VaultManifestV2 =
+            serde_json::from_value(vector["manifest"].clone()).expect("manifest");
         let organization_id = fixture["scope"]["organizationId"]
             .as_str()
             .expect("organization");
@@ -9306,10 +9312,9 @@ mod tests {
             serde_json::from_value(agent_signing_keys["ed25519"].clone()).expect("Ed25519");
         let identity = AgentIdentityBinding {
             organization_id: Uuid::parse_str(organization_id).expect("organization"),
-            agent_id: Uuid::parse_str(TEST_AGENT_ID).expect("agent"),
-            encryption_fingerprint: encryption
-                .current()
-                .fingerprint(RecipientKeyKind::AgentEncryption),
+            agent_id: Uuid::parse_str(&manifest.agent_id).expect("agent"),
+            encryption_fingerprint: decode_32_url(&manifest.agent_x25519_fingerprint)
+                .expect("Agent fingerprint"),
             previous_encryption_fingerprint: None,
             ed25519_fingerprint: ed25519.fingerprint().expect("fingerprint"),
             signing_keys: AgentSigningKeyPins {
@@ -9332,31 +9337,6 @@ mod tests {
             vdk_version: 6,
         };
         let chain = serde_json::from_value(fixture["vaultChain"].clone()).expect("chain");
-        let vector = fixture["vectors"]
-            .as_array()
-            .expect("vectors")
-            .iter()
-            .find(|vector| vector["name"] == "manifest-hybrid-after-k-plus-2")
-            .expect("vector");
-        let mut manifest: VaultManifestV2 =
-            serde_json::from_value(vector["manifest"].clone()).expect("manifest");
-        let message_key = EncryptionIdentity::generate().expect("message key");
-        manifest.agent_id = TEST_AGENT_ID.to_owned();
-        manifest.agent_x25519_fingerprint = URL_SAFE_NO_PAD.encode(identity.encryption_fingerprint);
-        manifest.vault_agent_message_public_key = URL_SAFE_NO_PAD.encode(message_key.public_key());
-        manifest.vault_agent_message_key_fingerprint =
-            URL_SAFE_NO_PAD.encode(message_key.fingerprint(RecipientKeyKind::VaultAgentMessage));
-        manifest.vault_agent_message_key_suite_id = Some(message_key.suite_id().to_owned());
-        manifest.signature = sign_with_suite(
-            &manifest.signature_suite_id,
-            &secrecy::SecretSlice::from(
-                hex::decode(fixture["vaultPrivateKeysHex"]["3"].as_str().expect("key"))
-                    .expect("hex"),
-            ),
-            "PLDNV2SIG:VAULT-MANIFEST:",
-            &vault_manifest_transcript(&manifest).expect("transcript"),
-        )
-        .expect("signature");
         (identity, anchor, chain, manifest)
     }
 
