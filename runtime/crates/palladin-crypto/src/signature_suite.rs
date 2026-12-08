@@ -107,7 +107,7 @@ impl SignatureSuite {
         }
     }
 
-    fn fingerprint(self, public_key: &[u8], key_kind: u16) -> [u8; 32] {
+    pub(crate) fn fingerprint(self, public_key: &[u8], key_kind: u16) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(FINGERPRINT_DOMAIN);
         hasher.update(PROTOCOL_VERSION.to_be_bytes());

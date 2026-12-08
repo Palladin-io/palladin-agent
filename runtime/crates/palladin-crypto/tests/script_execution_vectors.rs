@@ -1,9 +1,10 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use palladin_crypto::{
     AgentEncryptionKeys, EncodedSuitePayload, EncryptionIdentity, EnvelopeScope,
-    ExpectedScriptExecutionPackageContext, RecipientKeyKind, ScriptExecutionEncryptedPackage,
-    SignatureProfile, WrapperContext, WrapperPurpose, XChaChaVaultSuite, decode_base64url,
-    open_script_execution_package, verify_domain_signature,
+    ExpectedScriptExecutionPackageContext, RecipientKeyKind, SIGNATURE_SUITE_ED25519_V1,
+    ScriptExecutionEncryptedPackage, SignatureProfile, SigningKeyPublication, WrapperContext,
+    WrapperPurpose, XChaChaVaultSuite, decode_base64url, open_script_execution_package,
+    verify_domain_signature,
 };
 use secrecy::ExposeSecret;
 use serde_json::Value;
@@ -164,7 +165,12 @@ fn public_script_execution_fixture_verifies_and_opens_byte_exactly() {
             recipient_agent_key_version: 2,
             vault_signing_key_version: 5,
             vault_signing_key_fingerprint: "eIlglh_0MHyCt47BrH6DP4PXTIzG1V_QT6L96VxCk_A".to_owned(),
-            vault_signing_public_key: signer_public_key,
+            vault_signing_key: SigningKeyPublication {
+                signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+                key_kind: 3,
+                key_version: 5,
+                public_key: URL_SAFE_NO_PAD.encode(signer_public_key),
+            },
         },
     )
     .expect("authenticated Script package");

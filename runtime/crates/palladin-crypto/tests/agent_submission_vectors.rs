@@ -945,7 +945,7 @@ fn every_contract_negative_manifest_case_fails_closed_with_its_code() {
             resign_v1(&|m| {
                 m.insert(
                     "schema".into(),
-                    json!("palladin.organization-approver-manifest.v3"),
+                    json!("palladin.organization-approver-manifest.v4"),
                 );
             }),
             "unsupported-version",

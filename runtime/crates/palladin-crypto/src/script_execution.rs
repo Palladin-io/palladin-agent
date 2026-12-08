@@ -11,8 +11,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     AgentEncryptionKeys, CryptoError, EncodedSuitePayload, EnvelopeScope, RecipientKeyKind,
-    SecretBytes, SignatureProfile, WrapperContext, WrapperPurpose, WrapperSuite, XChaChaVaultSuite,
-    compute_key_fingerprint, decode_base64url, verify_domain_signature,
+    SecretBytes, SignatureProfile, SignatureSuite, SigningKeyPublication, WrapperContext,
+    WrapperPurpose, WrapperSuite, XChaChaVaultSuite, decode_base64url,
+    verify_vault_producer_signature,
 };
 
 const CONTRACT_VERSION: u16 = 1;
@@ -288,6 +289,9 @@ pub struct ScriptExecutionEncryptedPackage {
     pub wrapper_suite_id: Option<String>,
     pub vault_signing_key_version: u32,
     pub vault_signing_key_fingerprint: String,
+    /// Successor format only; a direct transport field, so it is also bound by the transport AAD.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_suite_id: Option<String>,
     pub manifest_digest: String,
     pub scopes: Vec<ScriptExecutionTransportScope>,
     pub encoded_package_ciphertext: String,
@@ -319,7 +323,8 @@ pub struct ExpectedScriptExecutionPackageContext {
     pub recipient_agent_key_version: u32,
     pub vault_signing_key_version: u32,
     pub vault_signing_key_fingerprint: String,
-    pub vault_signing_public_key: [u8; 32],
+    /// The pinned Vault signing key generation named by the version and fingerprint above.
+    pub vault_signing_key: SigningKeyPublication,
 }
 
 pub struct OpenedScriptExecutionReference {
@@ -393,6 +398,8 @@ struct ScriptExecutionTransportBinding<'a> {
     wrapper_suite_id: Option<&'a str>,
     vault_signing_key_version: u32,
     vault_signing_key_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_suite_id: Option<&'a str>,
     manifest_digest: &'a str,
     scopes: &'a [ScriptExecutionTransportScope],
 }
@@ -415,6 +422,8 @@ struct ScriptExecutionUnsignedPackage<'a> {
     wrapper_suite_id: Option<&'a str>,
     vault_signing_key_version: u32,
     vault_signing_key_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_suite_id: Option<&'a str>,
     manifest_digest: &'a str,
     scopes: &'a [ScriptExecutionTransportScope],
     encoded_package_ciphertext: &'a str,
@@ -582,8 +591,11 @@ fn validate_transport(
         || decode_digest(&package.vault_signing_key_fingerprint).is_err()
         || decode_digest(&package.manifest_digest).is_err()
         || !matches!(
-            decode_base64url(&package.producer_signature),
-            Ok(signature) if signature.len() == 64
+            (
+                decode_base64url(&package.producer_signature),
+                SignatureSuite::from_id(&expected.vault_signing_key.signature_suite_id),
+            ),
+            (Ok(signature), Ok(suite)) if signature.len() == suite.signature_bytes()
         )
         || package.scopes.is_empty()
         || package.scopes.len() > MAX_REFERENCE_COUNT + 1
@@ -618,13 +630,6 @@ fn verify_package_producer(
     package: &ScriptExecutionEncryptedPackage,
     expected: &ExpectedScriptExecutionPackageContext,
 ) -> Result<(), CryptoError> {
-    let fingerprint = compute_key_fingerprint(
-        &expected.vault_signing_public_key,
-        RecipientKeyKind::VaultSigning,
-    );
-    if URL_SAFE_NO_PAD.encode(fingerprint) != expected.vault_signing_key_fingerprint {
-        return Err(CryptoError::AuthenticationFailed);
-    }
     let unsigned = canonical_json(&ScriptExecutionUnsignedPackage {
         contract_version: package.contract_version,
         organization_id: &package.organization_id,
@@ -640,18 +645,21 @@ fn verify_package_producer(
         wrapper_suite_id: package.wrapper_suite_id.as_deref(),
         vault_signing_key_version: package.vault_signing_key_version,
         vault_signing_key_fingerprint: &package.vault_signing_key_fingerprint,
+        signature_suite_id: package.signature_suite_id.as_deref(),
         manifest_digest: &package.manifest_digest,
         scopes: &package.scopes,
         encoded_package_ciphertext: &package.encoded_package_ciphertext,
     })?;
-    let signature = Zeroizing::new(decode_base64url(&package.producer_signature)?);
-    verify_domain_signature(
+    verify_vault_producer_signature(
+        &expected.vault_signing_key,
         SignatureProfile::ScriptExecutionPackage,
-        PROTOCOL_VERSION,
+        package.signature_suite_id.as_deref(),
+        package.vault_signing_key_version,
+        &package.vault_signing_key_fingerprint,
+        &package.producer_signature,
         &unsigned,
-        &expected.vault_signing_public_key,
-        &signature,
     )
+    .map_err(|_| CryptoError::AuthenticationFailed)
 }
 
 fn grant_payload_field_ids(encoded: &[u8]) -> Result<BTreeSet<String>, CryptoError> {
@@ -1067,6 +1075,7 @@ fn transport_aad(
         wrapper_suite_id: package.wrapper_suite_id.as_deref(),
         vault_signing_key_version: package.vault_signing_key_version,
         vault_signing_key_fingerprint: &package.vault_signing_key_fingerprint,
+        signature_suite_id: package.signature_suite_id.as_deref(),
         manifest_digest: &package.manifest_digest,
         scopes: &package.scopes,
     })
@@ -1163,7 +1172,8 @@ mod tests {
     };
     use crate::{
         AgentEncryptionKeys, Ed25519Identity, EncryptionIdentity, EnvelopeScope, RecipientKeyKind,
-        WrapperContext, WrapperPurpose, XChaChaVaultSuite, compute_key_fingerprint,
+        SIGNATURE_SUITE_ED25519_V1, SigningKeyPublication, WrapperContext, WrapperPurpose,
+        XChaChaVaultSuite, compute_key_fingerprint,
     };
     fn definitions() -> Vec<ScriptExecutionParameter> {
         serde_json::from_value(json!([
@@ -1307,6 +1317,12 @@ mod tests {
             .fingerprint(RecipientKeyKind::AgentEncryption);
         let signer_fingerprint =
             compute_key_fingerprint(signer.public_key(), RecipientKeyKind::VaultSigning);
+        let vault_signing_key = SigningKeyPublication {
+            signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+            key_kind: 3,
+            key_version: 5,
+            public_key: URL_SAFE_NO_PAD.encode(signer.public_key()),
+        };
         let manifest = ScriptExecutionManifest {
             schema: "palladin.script-execution-manifest.v1".to_owned(),
             contract_version: 1,
@@ -1401,6 +1417,7 @@ mod tests {
             wrapper_suite_id: Some(recipient.current().suite_id().to_owned()),
             vault_signing_key_version: 5,
             vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(signer_fingerprint),
+            signature_suite_id: None,
             manifest_digest,
             scopes: vec![
                 ScriptExecutionTransportScope {
@@ -1477,6 +1494,7 @@ mod tests {
             wrapper_suite_id: package.wrapper_suite_id.as_deref(),
             vault_signing_key_version: package.vault_signing_key_version,
             vault_signing_key_fingerprint: &package.vault_signing_key_fingerprint,
+            signature_suite_id: package.signature_suite_id.as_deref(),
             manifest_digest: &package.manifest_digest,
             scopes: &package.scopes,
             encoded_package_ciphertext: &package.encoded_package_ciphertext,
@@ -1501,7 +1519,7 @@ mod tests {
             recipient_agent_key_version: 2,
             vault_signing_key_version: 5,
             vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(signer_fingerprint),
-            vault_signing_public_key: *signer.public_key(),
+            vault_signing_key: vault_signing_key.clone(),
         };
         assert!(
             open_script_execution_package(suite_downgraded, &recipient, &expected_context).is_err(),
@@ -1525,7 +1543,7 @@ mod tests {
                     recipient_agent_key_version: 2,
                     vault_signing_key_version: 5,
                     vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(signer_fingerprint),
-                    vault_signing_public_key: *signer.public_key(),
+                    vault_signing_key: vault_signing_key.clone(),
                 },
             )
             .is_err()
@@ -1546,7 +1564,7 @@ mod tests {
                     recipient_agent_key_version: 2,
                     vault_signing_key_version: 5,
                     vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(signer_fingerprint),
-                    vault_signing_public_key: *signer.public_key(),
+                    vault_signing_key: vault_signing_key.clone(),
                 },
             )
             .is_err(),
@@ -1568,7 +1586,7 @@ mod tests {
                 recipient_agent_key_version: 2,
                 vault_signing_key_version: 5,
                 vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(signer_fingerprint),
-                vault_signing_public_key: *signer.public_key(),
+                vault_signing_key: vault_signing_key.clone(),
             },
         )
         .expect("opened package");

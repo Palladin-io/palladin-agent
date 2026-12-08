@@ -763,16 +763,31 @@ pub enum SignatureProfile {
 }
 
 impl SignatureProfile {
-    pub(crate) fn domain_prefix(self) -> &'static [u8] {
+    /// The signature-suite v1 context, which is also the frozen Ed25519 domain prefix.
+    pub(crate) const fn context(self) -> &'static str {
         match self {
-            Self::VaultManifest => b"PLDNV2SIG:VAULT-MANIFEST:",
-            Self::EncryptedReason => b"PLDNV2SIG:ENCRYPTED-REASON:",
-            Self::ScriptExecutionPackage => b"PLDNV2SIG:SCRIPT-EXECUTION-PACKAGE:",
-            Self::AgentWrappedVaultKey => b"PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:",
-            Self::ApproverManifest => b"PLDNSUB1SIG:APPROVER-MANIFEST:",
-            Self::ApproverContinuity => b"PLDNSUB1SIG:APPROVER-CONTINUITY:",
-            Self::AgentSubmission => b"PLDNSUB1SIG:AGENT-SUBMISSION:",
+            Self::VaultManifest => "PLDNV2SIG:VAULT-MANIFEST:",
+            Self::EncryptedReason => "PLDNV2SIG:ENCRYPTED-REASON:",
+            Self::ScriptExecutionPackage => "PLDNV2SIG:SCRIPT-EXECUTION-PACKAGE:",
+            Self::AgentWrappedVaultKey => "PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:",
+            Self::ApproverManifest => "PLDNSUB1SIG:APPROVER-MANIFEST:",
+            Self::ApproverContinuity => "PLDNSUB1SIG:APPROVER-CONTINUITY:",
+            Self::AgentSubmission => "PLDNSUB1SIG:AGENT-SUBMISSION:",
         }
+    }
+
+    pub(crate) const fn domain_prefix(self) -> &'static [u8] {
+        self.context().as_bytes()
+    }
+
+    /// `context || u16be(2) || canonical`: the bytes every suite signs.
+    pub(crate) fn transcript(self, canonical: &[u8]) -> Vec<u8> {
+        let context = self.domain_prefix();
+        let mut transcript = Vec::with_capacity(context.len() + 2 + canonical.len());
+        transcript.extend_from_slice(context);
+        transcript.extend_from_slice(&PROTOCOL_VERSION.to_be_bytes());
+        transcript.extend_from_slice(canonical);
+        transcript
     }
 }
 

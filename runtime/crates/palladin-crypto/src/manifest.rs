@@ -7,14 +7,15 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 use crate::{
-    CryptoError, PROTOCOL_VERSION, RecipientKeyKind, RecipientPublicKey, SecretBytes,
-    SignatureProfile, VAULT_XCHACHA_V1, WrapperSuite, decode_base64url, key_fingerprint,
-    verify_domain_signature,
+    ClientSigningKeyError, CryptoError, PROTOCOL_VERSION, PinnedSigningKey, RecipientKeyKind,
+    RecipientPublicKey, SIGNATURE_SUITE_ED25519_V1, SecretBytes, SignatureProfile, SignatureSuite,
+    SigningKeyPublication, VAULT_SIGNING_KEY_KIND, VAULT_XCHACHA_V1, VaultSigningKeyChainItem,
+    WrapperSuite, decode_base64url, pin_signing_key, vault_signing::verify_with_key,
+    walk_vault_signing_key_chain,
 };
 
 const PAIRING_DOMAIN: &[u8] = b"PLDNV2PAIR:TRANSCRIPT:";
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-const ED25519_SIGNATURE_V1: &str = "palladin-ed25519-v1";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,7 +28,16 @@ pub struct VaultManifestV2 {
     pub vault_id: String,
     pub agent_id: String,
     pub agent_x25519_fingerprint: String,
-    pub agent_ed25519_fingerprint: String,
+    /// Frozen format only (`signatureSuiteId = palladin-ed25519-v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_ed25519_fingerprint: Option<String>,
+    /// Hybrid format only: the Agent signing key the manifest is bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_signing_key_suite_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_signing_key_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_signing_key_fingerprint: Option<String>,
     pub vault_signing_public_key: String,
     pub vault_signing_key_fingerprint: String,
     pub manifest_signing_key_version: u32,
@@ -55,6 +65,16 @@ pub struct AgentIdentityBinding {
     /// re-wrapped the discovery key for the current key still name it.
     pub previous_encryption_fingerprint: Option<[u8; 32]>,
     pub ed25519_fingerprint: [u8; 32],
+    pub signing_keys: AgentSigningKeyPins,
+}
+
+/// The Agent signing keys a hybrid manifest may name (key kind 2).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentSigningKeyPins {
+    pub current: PinnedSigningKey,
+    /// The generation directly before `current`, present only when Palladin holds the Agent's
+    /// continuity proof from it to `current`: the Ed25519 key once the hybrid key is registered.
+    pub previous: Option<PinnedSigningKey>,
 }
 
 impl AgentIdentityBinding {
@@ -90,11 +110,47 @@ pub struct PairingTranscript {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PinnedVaultTrust {
     pub vault_id: Uuid,
-    pub signing_public_key: [u8; 32],
+    /// The pinned Vault signing key generation; its version is the manifest signing key version.
+    pub signing_key: SigningKeyPublication,
     pub signing_key_fingerprint: [u8; 32],
     pub manifest_revision: u64,
-    pub manifest_signing_key_version: u32,
     pub vdk_version: u32,
+}
+
+impl PinnedVaultTrust {
+    /// The pin of an authenticated Vault signing key publication.
+    pub fn new(
+        vault_id: Uuid,
+        signing_key: SigningKeyPublication,
+        manifest_revision: u64,
+        vdk_version: u32,
+    ) -> Result<Self, ClientSigningKeyError> {
+        if signing_key.key_kind != VAULT_SIGNING_KEY_KIND {
+            return Err(ClientSigningKeyError::MalformedPublication);
+        }
+        Ok(Self {
+            vault_id,
+            signing_key_fingerprint: signing_key.fingerprint()?,
+            signing_key,
+            manifest_revision,
+            vdk_version,
+        })
+    }
+
+    #[must_use]
+    pub fn manifest_signing_key_version(&self) -> u32 {
+        self.signing_key.key_version
+    }
+
+    #[must_use]
+    pub fn pinned_signing_key(&self) -> PinnedSigningKey {
+        PinnedSigningKey {
+            signature_suite_id: self.signing_key.signature_suite_id.clone(),
+            key_kind: self.signing_key.key_kind,
+            key_version: self.signing_key.key_version,
+            fingerprint: URL_SAFE_NO_PAD.encode(self.signing_key_fingerprint),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -140,9 +196,16 @@ pub struct PairingRelayStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UnsignedManifest<'a> {
-    agent_ed25519_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_ed25519_fingerprint: Option<&'a str>,
     agent_id: &'a str,
     agent_message_key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_signing_key_fingerprint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_signing_key_suite_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_signing_key_version: Option<u32>,
     agent_wrapped_vdk_digest: &'a str,
     agent_x25519_fingerprint: &'a str,
     crypto_suite_id: &'a str,
@@ -167,9 +230,16 @@ struct UnsignedManifest<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SignedManifest<'a> {
-    agent_ed25519_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_ed25519_fingerprint: Option<&'a str>,
     agent_id: &'a str,
     agent_message_key_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_signing_key_fingerprint: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_signing_key_suite_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_signing_key_version: Option<u32>,
     agent_wrapped_vdk_digest: &'a str,
     agent_x25519_fingerprint: &'a str,
     crypto_suite_id: &'a str,
@@ -194,9 +264,12 @@ struct SignedManifest<'a> {
 
 fn unsigned_manifest(manifest: &VaultManifestV2) -> UnsignedManifest<'_> {
     UnsignedManifest {
-        agent_ed25519_fingerprint: &manifest.agent_ed25519_fingerprint,
+        agent_ed25519_fingerprint: manifest.agent_ed25519_fingerprint.as_deref(),
         agent_id: &manifest.agent_id,
         agent_message_key_version: manifest.agent_message_key_version,
+        agent_signing_key_fingerprint: manifest.agent_signing_key_fingerprint.as_deref(),
+        agent_signing_key_suite_id: manifest.agent_signing_key_suite_id.as_deref(),
+        agent_signing_key_version: manifest.agent_signing_key_version,
         agent_wrapped_vdk_digest: &manifest.agent_wrapped_vdk_digest,
         agent_x25519_fingerprint: &manifest.agent_x25519_fingerprint,
         crypto_suite_id: &manifest.crypto_suite_id,
@@ -224,6 +297,9 @@ fn signed_manifest(manifest: &VaultManifestV2) -> SignedManifest<'_> {
         agent_ed25519_fingerprint: unsigned.agent_ed25519_fingerprint,
         agent_id: unsigned.agent_id,
         agent_message_key_version: unsigned.agent_message_key_version,
+        agent_signing_key_fingerprint: unsigned.agent_signing_key_fingerprint,
+        agent_signing_key_suite_id: unsigned.agent_signing_key_suite_id,
+        agent_signing_key_version: unsigned.agent_signing_key_version,
         agent_wrapped_vdk_digest: unsigned.agent_wrapped_vdk_digest,
         agent_x25519_fingerprint: unsigned.agent_x25519_fingerprint,
         crypto_suite_id: unsigned.crypto_suite_id,
@@ -260,19 +336,118 @@ fn parse_revision(value: &str) -> Result<u64, CryptoError> {
     Ok(revision)
 }
 
+/// `signatureSuiteId = palladin-ed25519-v1` selects the frozen field set, any registered suite
+/// the hybrid one.
+fn check_manifest_format(manifest: &VaultManifestV2) -> Result<(), ClientSigningKeyError> {
+    let frozen = manifest.signature_suite_id == SIGNATURE_SUITE_ED25519_V1;
+    if !frozen {
+        SignatureSuite::from_id(&manifest.signature_suite_id)?;
+    }
+    let agent_signing_key = [
+        manifest.agent_signing_key_suite_id.is_some(),
+        manifest.agent_signing_key_version.is_some(),
+        manifest.agent_signing_key_fingerprint.is_some(),
+    ];
+    let field_set_matches = if frozen {
+        manifest.agent_ed25519_fingerprint.is_some() && agent_signing_key == [false; 3]
+    } else {
+        manifest.agent_ed25519_fingerprint.is_none() && agent_signing_key == [true; 3]
+    };
+    if !field_set_matches {
+        return Err(ClientSigningKeyError::MalformedObject);
+    }
+    Ok(())
+}
+
+/// The manifest must name the Agent's current signing key, or its direct predecessor while
+/// Palladin holds the continuity proof to the current key. It binds identity; it verifies no
+/// signature.
+fn verify_agent_signing_key(
+    manifest: &VaultManifestV2,
+    agent_ed25519_fingerprint: &[u8; 32],
+    agent_keys: &AgentSigningKeyPins,
+) -> Result<(), ClientSigningKeyError> {
+    let bound = match &manifest.agent_ed25519_fingerprint {
+        Some(fingerprint) => *fingerprint == URL_SAFE_NO_PAD.encode(agent_ed25519_fingerprint),
+        None => {
+            let named = |key: &PinnedSigningKey| {
+                manifest.agent_signing_key_suite_id.as_deref()
+                    == Some(key.signature_suite_id.as_str())
+                    && manifest.agent_signing_key_version == Some(key.key_version)
+                    && manifest.agent_signing_key_fingerprint.as_deref()
+                        == Some(key.fingerprint.as_str())
+            };
+            named(&agent_keys.current)
+                || agent_keys.previous.as_ref().is_some_and(|previous| {
+                    Some(previous.key_version) == agent_keys.current.key_version.checked_sub(1)
+                        && named(previous)
+                })
+        }
+    };
+    if !bound {
+        return Err(ClientSigningKeyError::AgentKeyMismatch);
+    }
+    Ok(())
+}
+
+/// Verifies a VaultManifest with the pinned Vault signing key in the client-signing-keys v1
+/// order. The frozen format is accepted only while that key is Ed25519.
+pub fn verify_vault_manifest(
+    vault_key: &SigningKeyPublication,
+    agent_ed25519_fingerprint: &[u8; 32],
+    agent_keys: &AgentSigningKeyPins,
+    manifest: &VaultManifestV2,
+) -> Result<(), ClientSigningKeyError> {
+    if manifest.signature_suite_id == SIGNATURE_SUITE_ED25519_V1
+        && vault_key.signature_suite_id != SIGNATURE_SUITE_ED25519_V1
+    {
+        return Err(ClientSigningKeyError::LegacyFormatRejected);
+    }
+    check_manifest_format(manifest)?;
+    if manifest.signature_suite_id != vault_key.signature_suite_id {
+        return Err(ClientSigningKeyError::SuiteMismatch);
+    }
+    if manifest.manifest_signing_key_version != vault_key.key_version
+        || manifest.vault_signing_public_key != vault_key.public_key
+        || manifest.vault_signing_key_fingerprint != pin_signing_key(vault_key)?.fingerprint
+    {
+        return Err(ClientSigningKeyError::SignerMismatch);
+    }
+    verify_agent_signing_key(manifest, agent_ed25519_fingerprint, agent_keys)?;
+    verify_with_key(
+        vault_key,
+        &manifest.signature_suite_id,
+        &manifest.signature,
+        SignatureProfile::VaultManifest.context(),
+        &vault_manifest_transcript(manifest).map_err(|_| ClientSigningKeyError::MalformedObject)?,
+    )
+}
+
+/// The transcript a VaultManifest signature covers.
+pub fn vault_manifest_transcript(manifest: &VaultManifestV2) -> Result<Vec<u8>, CryptoError> {
+    let canonical = serde_json::to_vec(&unsigned_manifest(manifest))
+        .map_err(|_| CryptoError::InvalidEncoding)?;
+    Ok(SignatureProfile::VaultManifest.transcript(&canonical))
+}
+
 fn validate_identity(
     manifest: &VaultManifestV2,
     identity: &AgentIdentityBinding,
 ) -> Result<(), CryptoError> {
+    check_manifest_format(manifest).map_err(|_| CryptoError::InvalidProfile)?;
+    verify_agent_signing_key(
+        manifest,
+        &identity.ed25519_fingerprint,
+        &identity.signing_keys,
+    )
+    .map_err(|_| CryptoError::InvalidProfile)?;
     if manifest.protocol_version != PROTOCOL_VERSION
         || manifest.crypto_suite_id != VAULT_XCHACHA_V1
         || WrapperSuite::from_id(&manifest.wrapper_suite_id).is_err()
-        || manifest.signature_suite_id != ED25519_SIGNATURE_V1
         || manifest.minimum_agent_runtime_protocol > PROTOCOL_VERSION
         || manifest.organization_id != identity.organization_id.to_string()
         || manifest.agent_id != identity.agent_id.to_string()
         || !identity.names_encryption_key(&decode_32(&manifest.agent_x25519_fingerprint)?)
-        || decode_32(&manifest.agent_ed25519_fingerprint)? != identity.ed25519_fingerprint
         || manifest.vdk_version == 0
         || manifest.agent_message_key_version == 0
         || manifest.manifest_signing_key_version == 0
@@ -322,11 +497,7 @@ pub fn prepare_pairing(
             return Err(CryptoError::InvalidProfile);
         }
         previous_vault_id = Some(vault_id_bytes);
-        let signing_public_key = decode_32(&manifest.vault_signing_public_key)?;
-        let signing_key_fingerprint = decode_32(&manifest.vault_signing_key_fingerprint)?;
-        if key_fingerprint(3, &signing_public_key)? != signing_key_fingerprint {
-            return Err(CryptoError::AuthenticationFailed);
-        }
+        let anchor = manifest_signing_key_pin(manifest)?;
         let signed_bytes = serde_json::to_vec(&signed_manifest(manifest))
             .map_err(|_| CryptoError::InvalidEncoding)?;
         vaults.push(PairingVault {
@@ -335,14 +506,7 @@ pub fn prepare_pairing(
             vault_id: manifest.vault_id.clone(),
             vault_signing_key_fingerprint: manifest.vault_signing_key_fingerprint.clone(),
         });
-        anchors.push(PinnedVaultTrust {
-            vault_id,
-            signing_public_key,
-            signing_key_fingerprint,
-            manifest_revision: parse_revision(&manifest.manifest_revision)?,
-            manifest_signing_key_version: manifest.manifest_signing_key_version,
-            vdk_version: manifest.vdk_version,
-        });
+        anchors.push(anchor);
     }
     let transcript = PairingTranscript {
         activation_id: activation_id.to_string(),
@@ -418,26 +582,57 @@ pub fn confirm_pairing_from_relay(
     confirm_pairing(candidate, &confirmation)
 }
 
+/// The trust-on-first-use pin a manifest publishes for its own Vault signing key. Pairing and a
+/// first manifest from the authenticated backend are the only places it is taken from a manifest.
+pub fn manifest_signing_key_pin(
+    manifest: &VaultManifestV2,
+) -> Result<PinnedVaultTrust, CryptoError> {
+    let anchor = PinnedVaultTrust::new(
+        Uuid::parse_str(&manifest.vault_id).map_err(|_| CryptoError::InvalidEncoding)?,
+        SigningKeyPublication {
+            signature_suite_id: manifest.signature_suite_id.clone(),
+            key_kind: VAULT_SIGNING_KEY_KIND,
+            key_version: manifest.manifest_signing_key_version,
+            public_key: manifest.vault_signing_public_key.clone(),
+        },
+        parse_revision(&manifest.manifest_revision)?,
+        manifest.vdk_version,
+    )
+    .map_err(|_| CryptoError::AuthenticationFailed)?;
+    if URL_SAFE_NO_PAD.encode(anchor.signing_key_fingerprint)
+        != manifest.vault_signing_key_fingerprint
+    {
+        return Err(CryptoError::AuthenticationFailed);
+    }
+    Ok(anchor)
+}
+
 pub fn verify_manifest_update(
     manifest: &VaultManifestV2,
     identity: &AgentIdentityBinding,
     anchor: &PinnedVaultTrust,
+    signing_key_chain: &[VaultSigningKeyChainItem],
 ) -> Result<PinnedVaultTrust, CryptoError> {
-    verify_manifest_against_anchor(manifest, identity, anchor, true)
+    verify_manifest_against_anchor(manifest, identity, anchor, signing_key_chain, true)
 }
 
+/// Verifies a manifest against the pinned Vault trust. A manifest signed by a later Vault signing
+/// key generation is accepted only after `signing_key_chain` proves every generation from the pin
+/// to it; the returned trust then pins that generation.
 pub fn verify_current_manifest(
     manifest: &VaultManifestV2,
     identity: &AgentIdentityBinding,
     anchor: &PinnedVaultTrust,
+    signing_key_chain: &[VaultSigningKeyChainItem],
 ) -> Result<PinnedVaultTrust, CryptoError> {
-    verify_manifest_against_anchor(manifest, identity, anchor, false)
+    verify_manifest_against_anchor(manifest, identity, anchor, signing_key_chain, false)
 }
 
 fn verify_manifest_against_anchor(
     manifest: &VaultManifestV2,
     identity: &AgentIdentityBinding,
     anchor: &PinnedVaultTrust,
+    signing_key_chain: &[VaultSigningKeyChainItem],
     require_advance: bool,
 ) -> Result<PinnedVaultTrust, CryptoError> {
     validate_identity(manifest, identity)?;
@@ -447,27 +642,32 @@ fn verify_manifest_against_anchor(
         || revision < anchor.manifest_revision
         || (require_advance && revision == anchor.manifest_revision)
         || manifest.vdk_version < anchor.vdk_version
-        || manifest.manifest_signing_key_version != anchor.manifest_signing_key_version
-        || decode_32(&manifest.vault_signing_public_key)? != anchor.signing_public_key
-        || decode_32(&manifest.vault_signing_key_fingerprint)? != anchor.signing_key_fingerprint
+        || manifest.manifest_signing_key_version < anchor.manifest_signing_key_version()
     {
         return Err(CryptoError::StaleInput);
     }
-    let signature = decode_base64url(&manifest.signature)?;
-    let canonical = serde_json::to_vec(&unsigned_manifest(manifest))
-        .map_err(|_| CryptoError::InvalidEncoding)?;
-    verify_domain_signature(
-        SignatureProfile::VaultManifest,
-        PROTOCOL_VERSION,
-        &canonical,
-        &anchor.signing_public_key,
-        &signature,
-    )?;
-    Ok(PinnedVaultTrust {
-        manifest_revision: revision,
-        vdk_version: manifest.vdk_version,
-        ..anchor.clone()
-    })
+    let signing_key =
+        if manifest.manifest_signing_key_version == anchor.manifest_signing_key_version() {
+            anchor.signing_key.clone()
+        } else {
+            walk_vault_signing_key_chain(
+                &anchor.pinned_signing_key(),
+                signing_key_chain,
+                identity.organization_id,
+                vault_id,
+                manifest.manifest_signing_key_version,
+            )
+            .map_err(|_| CryptoError::AuthenticationFailed)?
+        };
+    verify_vault_manifest(
+        &signing_key,
+        &identity.ed25519_fingerprint,
+        &identity.signing_keys,
+        manifest,
+    )
+    .map_err(|_| CryptoError::AuthenticationFailed)?;
+    PinnedVaultTrust::new(vault_id, signing_key, revision, manifest.vdk_version)
+        .map_err(|_| CryptoError::AuthenticationFailed)
 }
 
 #[derive(Debug, Default)]
@@ -532,18 +732,36 @@ mod tests {
             encryption_fingerprint: agent_key.fingerprint(RecipientKeyKind::AgentEncryption),
             previous_encryption_fingerprint: None,
             ed25519_fingerprint: [9; 32],
+            signing_keys: AgentSigningKeyPins {
+                current: PinnedSigningKey {
+                    signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+                    key_kind: 2,
+                    key_version: 1,
+                    fingerprint: URL_SAFE_NO_PAD.encode([9; 32]),
+                },
+                previous: None,
+            },
         };
-        let signing_key_fingerprint = key_fingerprint(3, vault_signer.public_key()).unwrap();
+        let signing_key = SigningKeyPublication {
+            signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+            key_kind: VAULT_SIGNING_KEY_KIND,
+            key_version: 1,
+            public_key: URL_SAFE_NO_PAD.encode(vault_signer.public_key()),
+        };
+        let signing_key_fingerprint = signing_key.fingerprint().unwrap();
         let manifest = VaultManifestV2 {
             protocol_version: PROTOCOL_VERSION,
             crypto_suite_id: VAULT_XCHACHA_V1.to_owned(),
             wrapper_suite_id: agent_key.suite_id().to_owned(),
-            signature_suite_id: ED25519_SIGNATURE_V1.to_owned(),
+            signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
             organization_id: identity.organization_id.to_string(),
             vault_id: Uuid::from_u128(4).to_string(),
             agent_id: identity.agent_id.to_string(),
             agent_x25519_fingerprint: URL_SAFE_NO_PAD.encode(identity.encryption_fingerprint),
-            agent_ed25519_fingerprint: URL_SAFE_NO_PAD.encode(identity.ed25519_fingerprint),
+            agent_ed25519_fingerprint: Some(URL_SAFE_NO_PAD.encode(identity.ed25519_fingerprint)),
+            agent_signing_key_suite_id: None,
+            agent_signing_key_version: None,
+            agent_signing_key_fingerprint: None,
             vault_signing_public_key: URL_SAFE_NO_PAD.encode(vault_signer.public_key()),
             vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(signing_key_fingerprint),
             manifest_signing_key_version: 1,
@@ -559,14 +777,7 @@ mod tests {
             minimum_agent_runtime_protocol: PROTOCOL_VERSION,
             signature: String::new(),
         };
-        let anchor = PinnedVaultTrust {
-            vault_id: Uuid::from_u128(4),
-            signing_public_key: *vault_signer.public_key(),
-            signing_key_fingerprint,
-            manifest_revision: 3,
-            manifest_signing_key_version: 1,
-            vdk_version: 1,
-        };
+        let anchor = PinnedVaultTrust::new(Uuid::from_u128(4), signing_key, 3, 1).unwrap();
         (manifest, identity, anchor, vault_signer)
     }
 
@@ -581,7 +792,7 @@ mod tests {
     fn successor_manifest_signs_and_publishes_the_message_key_suite() {
         let (mut manifest, identity, anchor, signer) = successor_manifest();
         sign(&mut manifest, &signer);
-        verify_current_manifest(&manifest, &identity, &anchor).expect("signed successor");
+        verify_current_manifest(&manifest, &identity, &anchor, &[]).expect("signed successor");
         let key = manifest
             .agent_message_recipient_key()
             .expect("published key");
@@ -590,7 +801,7 @@ mod tests {
 
         let mut downgraded = manifest.clone();
         downgraded.vault_agent_message_key_suite_id = None;
-        assert!(verify_current_manifest(&downgraded, &identity, &anchor).is_err());
+        assert!(verify_current_manifest(&downgraded, &identity, &anchor, &[]).is_err());
     }
 
     #[test]
@@ -602,7 +813,7 @@ mod tests {
         manifest.vault_agent_message_key_fingerprint =
             URL_SAFE_NO_PAD.encode(legacy.fingerprint(RecipientKeyKind::VaultAgentMessage));
         sign(&mut manifest, &signer);
-        verify_current_manifest(&manifest, &identity, &anchor).expect("legacy manifest");
+        verify_current_manifest(&manifest, &identity, &anchor, &[]).expect("legacy manifest");
         assert!(!manifest.agent_message_recipient_key().unwrap().can_seal());
     }
 

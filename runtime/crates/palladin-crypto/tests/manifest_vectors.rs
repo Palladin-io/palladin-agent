@@ -1,8 +1,9 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use palladin_crypto::{
-    AgentIdentityBinding, CryptoError, MemberPairingConfirmation, PairingRelayStatus,
-    VaultManifestV2, confirm_pairing, confirm_pairing_from_relay, prepare_pairing,
-    verify_current_manifest, verify_manifest_update,
+    AgentIdentityBinding, AgentSigningKeyPins, CryptoError, MemberPairingConfirmation,
+    PairingRelayStatus, PinnedSigningKey, SIGNATURE_SUITE_ED25519_V1, VaultManifestV2,
+    confirm_pairing, confirm_pairing_from_relay, prepare_pairing, verify_current_manifest,
+    verify_manifest_update,
 };
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -51,6 +52,15 @@ fn identity(vector: &PairingVector) -> AgentIdentityBinding {
         encryption_fingerprint: decode_32(&vector.transcript.agent_x25519_fingerprint),
         previous_encryption_fingerprint: None,
         ed25519_fingerprint: decode_32(&vector.transcript.agent_ed25519_fingerprint),
+        signing_keys: AgentSigningKeyPins {
+            current: PinnedSigningKey {
+                signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+                key_kind: 2,
+                key_version: 1,
+                fingerprint: vector.transcript.agent_ed25519_fingerprint.clone(),
+            },
+            previous: None,
+        },
     }
 }
 
@@ -176,32 +186,32 @@ fn pinned_anchor_rejects_replay_and_embedded_key_substitution() {
         .find(|anchor| anchor.vault_id.to_string() == manifest.vault_id)
         .unwrap();
 
-    let current = verify_current_manifest(manifest, &identity, anchor)
+    let current = verify_current_manifest(manifest, &identity, anchor, &[])
         .expect("the pinned revision must remain usable after signature verification");
     assert_eq!(current, *anchor);
 
     let mut previous_anchor = anchor.clone();
     previous_anchor.manifest_revision = 13;
-    let advanced = verify_manifest_update(manifest, &identity, &previous_anchor)
+    let advanced = verify_manifest_update(manifest, &identity, &previous_anchor, &[])
         .expect("signature must verify against the previously pinned key");
     assert_eq!(advanced.manifest_revision, 14);
 
     let mut newer_vdk_anchor = previous_anchor.clone();
     newer_vdk_anchor.vdk_version = manifest.vdk_version + 1;
     assert!(matches!(
-        verify_current_manifest(manifest, &identity, &newer_vdk_anchor),
+        verify_current_manifest(manifest, &identity, &newer_vdk_anchor, &[]),
         Err(CryptoError::StaleInput)
     ));
 
     assert!(matches!(
-        verify_manifest_update(manifest, &identity, anchor),
+        verify_manifest_update(manifest, &identity, anchor, &[]),
         Err(CryptoError::StaleInput)
     ));
 
     let mut substituted = manifest.clone();
     substituted.manifest_revision = "15".into();
     substituted.vault_signing_public_key = URL_SAFE_NO_PAD.encode([42_u8; 32]);
-    assert!(verify_manifest_update(&substituted, &identity, anchor).is_err());
+    assert!(verify_manifest_update(&substituted, &identity, anchor, &[]).is_err());
 }
 
 #[test]

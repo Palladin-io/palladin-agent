@@ -11,9 +11,8 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::{
     AgentEncryptionKeys, CryptoError, EncodedSuitePayload, EnvelopeBinding, EnvelopeDescriptor,
     EnvelopePurpose, EnvelopeScope, InstantBinding, RecipientKeyKind, SecretBytes,
-    SignatureProfile, VAULT_XCHACHA_V1, WrapperContext, WrapperPurpose, WrapperSuite,
-    XChaChaVaultSuite, compute_field_set_commitment, compute_key_fingerprint,
-    verify_domain_signature,
+    SignatureProfile, SigningKeyPublication, VAULT_XCHACHA_V1, WrapperContext, WrapperPurpose,
+    WrapperSuite, XChaChaVaultSuite, compute_field_set_commitment, verify_vault_producer_signature,
 };
 
 const GRANT_PAYLOAD_PURPOSE: u16 = 10;
@@ -132,51 +131,46 @@ pub struct AgentWrappedVaultKey {
     pub wrapped_vault_key: AgentVaultKeyWrapper,
     pub vault_signing_key_version: u32,
     pub vault_signing_key_fingerprint: String,
+    /// Successor format only; absent on the frozen Ed25519 format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_suite_id: Option<String>,
     pub producer_signature: String,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UnsignedAgentWrappedVaultKey<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    signature_suite_id: Option<&'a str>,
     vault_signing_key_version: u32,
     vault_signing_key_fingerprint: &'a str,
     wrapped_vault_key: &'a AgentVaultKeyWrapper,
 }
 
+/// Verifies the producer signature with the pinned Vault signing key of the FULL grant's Vault.
 pub fn verify_agent_wrapped_vault_key_producer(
     value: &AgentWrappedVaultKey,
-    expected_signing_key_version: u32,
-    expected_signing_key_fingerprint: &str,
-    signing_public_key: &[u8; 32],
+    vault_signing_key: &SigningKeyPublication,
 ) -> Result<(), CryptoError> {
-    let computed_fingerprint =
-        compute_key_fingerprint(signing_public_key, RecipientKeyKind::VaultSigning);
-    if value.vault_signing_key_version != expected_signing_key_version
-        || value.vault_signing_key_fingerprint != expected_signing_key_fingerprint
-        || URL_SAFE_NO_PAD.encode(computed_fingerprint) != expected_signing_key_fingerprint
-    {
-        return Err(CryptoError::AuthenticationFailed);
-    }
     let canonical = Zeroizing::new(
         serde_jcs::to_vec(&UnsignedAgentWrappedVaultKey {
+            signature_suite_id: value.signature_suite_id.as_deref(),
             vault_signing_key_version: value.vault_signing_key_version,
             vault_signing_key_fingerprint: &value.vault_signing_key_fingerprint,
             wrapped_vault_key: &value.wrapped_vault_key,
         })
         .map_err(|_| CryptoError::InvalidEncoding)?,
     );
-    let signature = Zeroizing::new(
-        URL_SAFE_NO_PAD
-            .decode(&value.producer_signature)
-            .map_err(|_| CryptoError::InvalidEncoding)?,
-    );
-    verify_domain_signature(
+    verify_vault_producer_signature(
+        vault_signing_key,
         SignatureProfile::AgentWrappedVaultKey,
-        2,
+        value.signature_suite_id.as_deref(),
+        value.vault_signing_key_version,
+        &value.vault_signing_key_fingerprint,
+        &value.producer_signature,
         &canonical,
-        signing_public_key,
-        &signature,
     )
+    .map_err(|_| CryptoError::AuthenticationFailed)
 }
 
 #[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
@@ -2757,9 +2751,9 @@ mod tests {
     };
     use crate::{
         AgentEncryptionKeys, Ed25519Identity, EncryptionIdentity, EnvelopeBinding,
-        EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope, RecipientKeyKind, VAULT_XCHACHA_V1,
-        WrapperContext, WrapperPurpose, XChaChaVaultSuite, compute_field_set_commitment,
-        compute_key_fingerprint,
+        EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope, RecipientKeyKind,
+        SIGNATURE_SUITE_ED25519_V1, SigningKeyPublication, VAULT_XCHACHA_V1, WrapperContext,
+        WrapperPurpose, XChaChaVaultSuite, compute_field_set_commitment, compute_key_fingerprint,
     };
 
     #[test]
@@ -2795,9 +2789,17 @@ mod tests {
             },
             vault_signing_key_version: 5,
             vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(fingerprint),
+            signature_suite_id: None,
             producer_signature: String::new(),
         };
+        let vault_signing_key = SigningKeyPublication {
+            signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+            key_kind: 3,
+            key_version: 5,
+            public_key: URL_SAFE_NO_PAD.encode(signer.public_key()),
+        };
         let canonical = serde_jcs::to_vec(&UnsignedAgentWrappedVaultKey {
+            signature_suite_id: None,
             vault_signing_key_version: wrapped.vault_signing_key_version,
             vault_signing_key_fingerprint: &wrapped.vault_signing_key_fingerprint,
             wrapped_vault_key: &wrapped.wrapped_vault_key,
@@ -2808,22 +2810,12 @@ mod tests {
         input.extend_from_slice(&canonical);
         wrapped.producer_signature = URL_SAFE_NO_PAD.encode(signer.sign(&input));
 
-        verify_agent_wrapped_vault_key_producer(
-            &wrapped,
-            5,
-            &URL_SAFE_NO_PAD.encode(fingerprint),
-            signer.public_key(),
-        )
-        .expect("signed wrapper");
+        verify_agent_wrapped_vault_key_producer(&wrapped, &vault_signing_key)
+            .expect("signed wrapper");
         wrapped.wrapped_vault_key.encoded_sealed_key_package =
             URL_SAFE_NO_PAD.encode([0x32_u8; 120]);
         assert_eq!(
-            verify_agent_wrapped_vault_key_producer(
-                &wrapped,
-                5,
-                &URL_SAFE_NO_PAD.encode(fingerprint),
-                signer.public_key(),
-            ),
+            verify_agent_wrapped_vault_key_producer(&wrapped, &vault_signing_key),
             Err(CryptoError::AuthenticationFailed),
         );
     }
@@ -2899,6 +2891,7 @@ mod tests {
             },
             vault_signing_key_version: 1,
             vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode([0_u8; 32]),
+            signature_suite_id: None,
             producer_signature: URL_SAFE_NO_PAD.encode([0_u8; 64]),
         };
 

@@ -284,6 +284,7 @@ fn anchor_from_manifest(manifest: &Value) -> PublicApproverTrustAnchor {
         organization_id: ORGANIZATION_ID.to_owned(),
         key_version: u32::try_from(manifest["keyVersion"].as_u64().unwrap()).unwrap(),
         manifest_revision: manifest["manifestRevision"].as_str().unwrap().to_owned(),
+        signing_key_suite_id: None,
         signing_public_key: manifest["signingPublicKey"].as_str().unwrap().to_owned(),
         message_public_key: manifest["messagePublicKey"].as_str().unwrap().to_owned(),
         message_key_suite_id: manifest["messageKeySuiteId"].as_str().map(str::to_owned),
@@ -342,6 +343,7 @@ fn test_session<'a>(
                     organization_id: organization_id.to_owned(),
                     vault_id: "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e".to_owned(),
                     agent_access_epoch: 4,
+                    vault_signing_key_suite_id: None,
                     vault_signing_public_key: "A".repeat(43),
                     vault_signing_key_fingerprint: "A".repeat(43),
                     manifest_revision: "1".to_owned(),
@@ -2875,4 +2877,47 @@ async fn captured_submission_requires_available_trusted_approvers() {
             .iter()
             .all(|request| !request.starts_with("POST"))
     );
+}
+
+/// The persisted approver pin keeps an Ed25519 key without a suite field and round-trips a
+/// hybrid pin with its suite and exact key length.
+#[test]
+fn approver_pin_persists_its_signing_key_suite() {
+    let message_public_key = EncryptionIdentity::generate()
+        .expect("message key")
+        .recipient_public_key();
+    let ed25519 = PinnedApproverTrust {
+        organization_id: Uuid::parse_str(ORGANIZATION_ID).expect("organization"),
+        key_version: 2,
+        manifest_revision: 8,
+        signing_key_suite: SignatureSuite::Ed25519V1,
+        signing_public_key: vec![7; 32],
+        message_public_key,
+    };
+    let anchor = public_approver_anchor(&ed25519);
+    assert_eq!(anchor.signing_key_suite_id, None);
+    assert!(
+        serde_json::to_value(&anchor)
+            .expect("anchor JSON")
+            .get("signingKeySuiteId")
+            .is_none()
+    );
+    assert_eq!(pinned_approver(&anchor).expect("Ed25519 pin"), ed25519);
+
+    let hybrid = PinnedApproverTrust {
+        key_version: 3,
+        signing_key_suite: SignatureSuite::Ed25519MlDsa65V1,
+        signing_public_key: vec![9; SignatureSuite::Ed25519MlDsa65V1.public_key_bytes()],
+        ..ed25519
+    };
+    let anchor = public_approver_anchor(&hybrid);
+    assert_eq!(
+        anchor.signing_key_suite_id.as_deref(),
+        Some("palladin-ed25519-mldsa65-v1")
+    );
+    assert_eq!(pinned_approver(&anchor).expect("hybrid pin"), hybrid);
+
+    let mut truncated = anchor;
+    truncated.signing_public_key = URL_SAFE_NO_PAD.encode([9_u8; 32]);
+    assert!(pinned_approver(&truncated).is_err());
 }

@@ -27,9 +27,11 @@ pub use v2::{
 use crate::{
     AgentEncryptionKeys, AgentSigningAuthority, AgentSigningIdentity, DecryptedCredential,
     EncryptionIdentity, EnvelopeScope, PROTOCOL_VERSION, RecipientKeyKind, RecipientPublicKey,
-    SIGNATURE_SUITE_ED25519_V1, SignatureProfile, SignatureSuite, WrapperContext, WrapperPurpose,
-    WrapperSuite, compute_key_fingerprint, hybrid_signing::verify_agent_structure,
-    key_wrapper::OpenError, verify_domain_signature,
+    SIGNATURE_SUITE_ED25519_V1, SignatureProfile, SignatureSuite, SigningKeyPublication,
+    WrapperContext, WrapperPurpose, WrapperSuite,
+    hybrid_signing::verify_agent_structure,
+    key_wrapper::OpenError,
+    vault_signing::{ed25519_component, verify_with_key},
 };
 
 const CONTRACT_VERSION: u64 = 1;
@@ -42,6 +44,9 @@ const SUBMISSION_CONTEXT: &str = "PLDNSUB1SIG:AGENT-SUBMISSION:";
 const PAYLOAD_SCHEMA: &str = "palladin.agent-submission-payload.v1";
 const MANIFEST_SCHEMA_V1: &str = "palladin.organization-approver-manifest.v1";
 const MANIFEST_SCHEMA_V2: &str = "palladin.organization-approver-manifest.v2";
+/// Hybrid successor (client-signing-keys v1): the signing key and signature name their suite.
+const MANIFEST_SCHEMA_V3: &str = "palladin.organization-approver-manifest.v3";
+const APPROVER_SIGNING_KEY_KIND: u16 = 7;
 const SUBMISSION_SUITE_FIELDS: [&str; 2] = ["agentWrappedDekSuiteId", "approverWrappedDekSuiteId"];
 const SUBMISSION_SIGNING_FIELDS: [&str; 2] = ["signatureSuiteId", "agentSigningKeyVersion"];
 const PAYLOAD_AAD_PREFIX: &[u8] = b"PLDNSUB1AAD";
@@ -100,6 +105,13 @@ const MANIFEST_REQUIRED_FIELDS: [&str; 14] = [
 ];
 const MANIFEST_CONDITIONAL_FIELDS: [&str; 2] =
     ["continuitySignature", "previousSigningKeyFingerprint"];
+const MANIFEST_V3_FIELDS: [&str; 3] =
+    ["messageKeySuiteId", "signingKeySuiteId", "signatureSuiteId"];
+const MANIFEST_V3_CONTINUITY_FIELDS: [&str; 3] = [
+    "continuitySignature",
+    "previousSigningKeyFingerprint",
+    "previousSigningKeySuiteId",
+];
 const SIGNATURE_FIELDS: [&str; 3] = ["signature", "continuitySignature", "agentSignature"];
 
 /// Contract error codes. Every variant is value-free and safe to show to an operator.
@@ -151,6 +163,14 @@ pub enum SubmissionError {
     ManifestReintroductionRequired,
     #[error("approver manifest revision does not advance")]
     ManifestRollback,
+    #[error("approver manifest names an unsupported signature suite")]
+    ManifestUnsupportedSuite,
+    #[error("approver manifest signature suite does not match its signing key")]
+    ManifestSuiteMismatch,
+    #[error("approver manifest uses a frozen format after the hybrid key was pinned")]
+    ManifestLegacyFormatRejected,
+    #[error("approver manifest reuses the previous Ed25519 key")]
+    ManifestKeyReuse,
     #[error("submission re-wrap does not advance the revision by one")]
     RevisionReplay,
     #[error("submission re-wrap changed the encrypted payload or identity")]
@@ -189,6 +209,10 @@ impl SubmissionError {
             Self::ManifestKeyVersionSkip => "manifest-key-version-skip",
             Self::ManifestReintroductionRequired => "manifest-reintroduction-required",
             Self::ManifestRollback => "manifest-rollback",
+            Self::ManifestUnsupportedSuite => "manifest-unsupported-suite",
+            Self::ManifestSuiteMismatch => "manifest-suite-mismatch",
+            Self::ManifestLegacyFormatRejected => "manifest-legacy-format-rejected",
+            Self::ManifestKeyReuse => "manifest-key-reuse",
             Self::RevisionReplay => "revision-replay",
             Self::KeyMigrationPending => "key-migration-pending",
             Self::RewrapChangedPayload => "rewrap-changed-payload",
@@ -208,6 +232,10 @@ impl SubmissionError {
                 | Self::ManifestKeyVersionSkip
                 | Self::ManifestReintroductionRequired
                 | Self::ManifestRollback
+                | Self::ManifestUnsupportedSuite
+                | Self::ManifestSuiteMismatch
+                | Self::ManifestLegacyFormatRejected
+                | Self::ManifestKeyReuse
         )
     }
 }
@@ -866,24 +894,45 @@ pub struct PinnedApproverTrust {
     pub organization_id: Uuid,
     pub key_version: u32,
     pub manifest_revision: u64,
-    pub signing_public_key: [u8; 32],
+    /// `palladin-ed25519-v1` for v1/v2 manifests, the hybrid suite once a v3 manifest is pinned.
+    pub signing_key_suite: SignatureSuite,
+    pub signing_public_key: Vec<u8>,
     /// The message key with the suite its signed manifest publishes.
     pub message_public_key: RecipientPublicKey,
 }
 
 impl PinnedApproverTrust {
+    fn signing_key(&self) -> SigningKeyPublication {
+        approver_signing_key(
+            self.signing_key_suite,
+            self.key_version,
+            &self.signing_public_key,
+        )
+    }
+
     #[must_use]
     pub fn signing_key_fingerprint(&self) -> [u8; 32] {
-        compute_key_fingerprint(
-            &self.signing_public_key,
-            RecipientKeyKind::OrganizationApproverSigning,
-        )
+        self.signing_key_suite
+            .fingerprint(&self.signing_public_key, APPROVER_SIGNING_KEY_KIND)
     }
 
     #[must_use]
     pub fn message_key_fingerprint(&self) -> [u8; 32] {
         self.message_public_key
             .fingerprint(RecipientKeyKind::OrganizationApproverMessage)
+    }
+}
+
+fn approver_signing_key(
+    suite: SignatureSuite,
+    key_version: u32,
+    public_key: &[u8],
+) -> SigningKeyPublication {
+    SigningKeyPublication {
+        signature_suite_id: suite.id().to_owned(),
+        key_kind: APPROVER_SIGNING_KEY_KIND,
+        key_version,
+        public_key: URL_SAFE_NO_PAD.encode(public_key),
     }
 }
 
@@ -894,22 +943,48 @@ pub struct OrganizationApproverManifest {
     pub manifest_revision: u64,
     message_public_key: RecipientPublicKey,
     message_key_fingerprint: [u8; 32],
-    signing_public_key: [u8; 32],
+    /// Ed25519 for the frozen schemas v1 and v2; the hybrid suite for v3.
+    signing_key_suite: SignatureSuite,
+    signing_public_key: Vec<u8>,
     signing_key_fingerprint: [u8; 32],
     previous_signing_key_fingerprint: Option<[u8; 32]>,
-    signature: [u8; 64],
-    continuity_signature: Option<[u8; 64]>,
+    /// v3 only: the suite of the key the continuity signature is made with.
+    previous_signing_key_suite_id: Option<String>,
+    signature: String,
+    continuity_signature: Option<String>,
     unsigned_canonical: Vec<u8>,
 }
 
 impl OrganizationApproverManifest {
     pub fn from_value(value: &Value) -> Result<Self, SubmissionError> {
         let object = value.as_object().ok_or(SubmissionError::InvalidField)?;
-        let successor = object.get("schema").and_then(Value::as_str) == Some(MANIFEST_SCHEMA_V2);
-        if successor {
+        let schema = object.get("schema").and_then(Value::as_str);
+        let hybrid = schema == Some(MANIFEST_SCHEMA_V3);
+        let signing_key_suite = if hybrid {
+            let required = [MANIFEST_REQUIRED_FIELDS.as_slice(), &MANIFEST_V3_FIELDS].concat();
+            check_fields(object, &required, &MANIFEST_V3_CONTINUITY_FIELDS)?;
+            let continuity = MANIFEST_V3_CONTINUITY_FIELDS
+                .iter()
+                .filter(|field| object.contains_key(**field))
+                .count();
+            if continuity != 0 && continuity != MANIFEST_V3_CONTINUITY_FIELDS.len() {
+                return Err(SubmissionError::MissingField);
+            }
+            check_header(object, MANIFEST_SCHEMA_V3)?;
+            let signed_with = signature_suite(object, "signatureSuiteId")?;
+            let signing_key_suite = signature_suite(object, "signingKeySuiteId")?;
+            if signed_with != signing_key_suite {
+                return Err(SubmissionError::ManifestSuiteMismatch);
+            }
+            if signing_key_suite == SignatureSuite::Ed25519V1 {
+                return Err(SubmissionError::ManifestUnsupportedSuite);
+            }
+            signing_key_suite
+        } else if schema == Some(MANIFEST_SCHEMA_V2) {
             let required = [MANIFEST_REQUIRED_FIELDS.as_slice(), &["messageKeySuiteId"]].concat();
             check_fields(object, &required, &MANIFEST_CONDITIONAL_FIELDS)?;
             check_header(object, MANIFEST_SCHEMA_V2)?;
+            SignatureSuite::Ed25519V1
         } else {
             check_fields(
                 object,
@@ -917,8 +992,9 @@ impl OrganizationApproverManifest {
                 &MANIFEST_CONDITIONAL_FIELDS,
             )?;
             check_header(object, MANIFEST_SCHEMA_V1)?;
-        }
-        let message_key_suite = successor
+            SignatureSuite::Ed25519V1
+        };
+        let message_key_suite = (schema != Some(MANIFEST_SCHEMA_V1))
             .then(|| suite(object, "messageKeySuiteId"))
             .transpose()?
             .unwrap_or(WrapperSuite::LEGACY);
@@ -929,6 +1005,20 @@ impl OrganizationApproverManifest {
         if !is_instant(text(object, "issuedAt")?) {
             return Err(SubmissionError::InvalidField);
         }
+        // The frozen formats keep their exact Ed25519 signature encoding; a hybrid signature is
+        // bounded here and its exact suite length is checked when it is verified.
+        let signature_field = |field: &str| -> Result<String, SubmissionError> {
+            if hybrid {
+                base64_bounded(
+                    object,
+                    field,
+                    SignatureSuite::Ed25519MlDsa65V1.signature_bytes(),
+                )?;
+            } else {
+                base64_array::<64>(object, field)?;
+            }
+            Ok(text(object, field)?.to_owned())
+        };
         let mut unsigned = object.clone();
         for field in SIGNATURE_FIELDS {
             unsigned.remove(field);
@@ -947,16 +1037,25 @@ impl OrganizationApproverManifest {
             )
             .map_err(|_| SubmissionError::InvalidField)?,
             message_key_fingerprint: base64_array(object, "messageKeyFingerprint")?,
-            signing_public_key: base64_array(object, "signingPublicKey")?,
+            signing_key_suite,
+            signing_public_key: base64_exact(
+                object,
+                "signingPublicKey",
+                signing_key_suite.public_key_bytes(),
+            )?,
             signing_key_fingerprint: base64_array(object, "signingKeyFingerprint")?,
             previous_signing_key_fingerprint: object
                 .contains_key("previousSigningKeyFingerprint")
                 .then(|| base64_array(object, "previousSigningKeyFingerprint"))
                 .transpose()?,
-            signature: base64_array(object, "signature")?,
+            previous_signing_key_suite_id: object
+                .contains_key("previousSigningKeySuiteId")
+                .then(|| text(object, "previousSigningKeySuiteId").map(str::to_owned))
+                .transpose()?,
+            signature: signature_field("signature")?,
             continuity_signature: object
                 .contains_key("continuitySignature")
-                .then(|| base64_array(object, "continuitySignature"))
+                .then(|| signature_field("continuitySignature"))
                 .transpose()?,
             unsigned_canonical: canonical_json(&Value::Object(unsigned))?,
         })
@@ -967,19 +1066,28 @@ impl OrganizationApproverManifest {
         self.signing_key_fingerprint
     }
 
+    fn signing_key(&self) -> SigningKeyPublication {
+        approver_signing_key(
+            self.signing_key_suite,
+            self.key_version,
+            &self.signing_public_key,
+        )
+    }
+
+    /// Verifies with `key` in its own suite.
     fn verify_signature(
         &self,
         profile: SignatureProfile,
-        signature: &[u8; 64],
-        public_key: &[u8; 32],
+        signature: &str,
+        key: &SigningKeyPublication,
         error: SubmissionError,
     ) -> Result<(), SubmissionError> {
-        verify_domain_signature(
-            profile,
-            PROTOCOL_VERSION,
-            &self.unsigned_canonical,
-            public_key,
+        verify_with_key(
+            key,
+            &key.signature_suite_id,
             signature,
+            profile.context(),
+            &profile.transcript(&self.unsigned_canonical),
         )
         .map_err(|_| error)
     }
@@ -989,7 +1097,8 @@ impl OrganizationApproverManifest {
             organization_id: self.organization_id,
             key_version: self.key_version,
             manifest_revision: self.manifest_revision,
-            signing_public_key: self.signing_public_key,
+            signing_key_suite: self.signing_key_suite,
+            signing_public_key: self.signing_public_key.clone(),
             message_public_key: self.message_public_key.clone(),
         }
     }
@@ -1013,70 +1122,101 @@ pub fn verify_approver_manifest_chain(
         if manifest.organization_id != organization_id {
             return Err(SubmissionError::ManifestOrganizationMismatch);
         }
-        if compute_key_fingerprint(
-            &manifest.signing_public_key,
-            RecipientKeyKind::OrganizationApproverSigning,
-        ) != manifest.signing_key_fingerprint
-            || manifest
-                .message_public_key
-                .fingerprint(RecipientKeyKind::OrganizationApproverMessage)
-                != manifest.message_key_fingerprint
+        if manifest
+            .message_public_key
+            .fingerprint(RecipientKeyKind::OrganizationApproverMessage)
+            != manifest.message_key_fingerprint
         {
             return Err(SubmissionError::ManifestFingerprintMismatch);
         }
-        manifest.verify_signature(
-            SignatureProfile::ApproverManifest,
-            &manifest.signature,
-            &manifest.signing_public_key,
-            SubmissionError::ManifestSignatureInvalid,
-        )?;
-        // Continuity is present only on the manifest that introduces a key version by rotation.
-        let has_continuity = manifest.continuity_signature.is_some();
-        if has_continuity != manifest.previous_signing_key_fingerprint.is_some()
-            || (has_continuity && manifest.key_version == 1)
+        current = Some(advance_approver_pin(current.as_ref(), manifest)?);
+    }
+    Ok(current)
+}
+
+/// The signing key rules for one manifest after `current` (client-signing-keys v1 for the hybrid
+/// schema); the caller has bound the message key to its fingerprint.
+fn advance_approver_pin(
+    current: Option<&PinnedApproverTrust>,
+    manifest: &OrganizationApproverManifest,
+) -> Result<PinnedApproverTrust, SubmissionError> {
+    // Once a hybrid key is pinned, the frozen schemas are history only.
+    if manifest.signing_key_suite == SignatureSuite::Ed25519V1
+        && current.is_some_and(|pin| pin.signing_key_suite != SignatureSuite::Ed25519V1)
+    {
+        return Err(SubmissionError::ManifestLegacyFormatRejected);
+    }
+    let signing_key = manifest.signing_key();
+    if manifest
+        .signing_key_suite
+        .fingerprint(&manifest.signing_public_key, APPROVER_SIGNING_KEY_KIND)
+        != manifest.signing_key_fingerprint
+    {
+        return Err(SubmissionError::ManifestFingerprintMismatch);
+    }
+    manifest.verify_signature(
+        SignatureProfile::ApproverManifest,
+        &manifest.signature,
+        &signing_key,
+        SubmissionError::ManifestSignatureInvalid,
+    )?;
+    // Continuity is present only on the manifest that introduces a key version by rotation.
+    let has_continuity = manifest.continuity_signature.is_some();
+    if has_continuity != manifest.previous_signing_key_fingerprint.is_some()
+        || (has_continuity && manifest.key_version == 1)
+    {
+        return Err(SubmissionError::ManifestContinuityInvalid);
+    }
+    let Some(pin) = current else {
+        return Ok(manifest.pin());
+    };
+    if manifest.manifest_revision <= pin.manifest_revision {
+        return Err(SubmissionError::ManifestRollback);
+    }
+    if manifest.key_version == pin.key_version {
+        if manifest.signing_key_fingerprint != pin.signing_key_fingerprint()
+            || manifest.signing_key_suite != pin.signing_key_suite
+            || has_continuity
+        {
+            return Err(SubmissionError::ManifestSignatureInvalid);
+        }
+        // A different message key needs a rotation; it must never replace a pinned one.
+        if manifest.message_public_key != pin.message_public_key {
+            return Err(SubmissionError::ManifestFingerprintMismatch);
+        }
+    } else if Some(manifest.key_version) == pin.key_version.checked_add(1) {
+        if !has_continuity {
+            return Err(SubmissionError::ManifestReintroductionRequired);
+        }
+        let (Some(previous), Some(continuity)) = (
+            manifest.previous_signing_key_fingerprint,
+            manifest.continuity_signature.as_ref(),
+        ) else {
+            return Err(SubmissionError::ManifestContinuityInvalid);
+        };
+        let pinned_key = pin.signing_key();
+        if previous != pin.signing_key_fingerprint()
+            || (manifest.signing_key_suite != SignatureSuite::Ed25519V1
+                && manifest.previous_signing_key_suite_id.as_deref()
+                    != Some(pinned_key.signature_suite_id.as_str()))
         {
             return Err(SubmissionError::ManifestContinuityInvalid);
         }
-        let Some(pin) = current.as_ref() else {
-            current = Some(manifest.pin());
-            continue;
-        };
-        if manifest.manifest_revision <= pin.manifest_revision {
-            return Err(SubmissionError::ManifestRollback);
+        if manifest.signing_key_suite != SignatureSuite::Ed25519V1
+            && ed25519_component(&signing_key) == ed25519_component(&pinned_key)
+        {
+            return Err(SubmissionError::ManifestKeyReuse);
         }
-        if manifest.key_version == pin.key_version {
-            if manifest.signing_key_fingerprint != pin.signing_key_fingerprint() || has_continuity {
-                return Err(SubmissionError::ManifestSignatureInvalid);
-            }
-            // A different message key needs a rotation; it must never replace a pinned one.
-            if manifest.message_key_fingerprint != pin.message_key_fingerprint() {
-                return Err(SubmissionError::ManifestFingerprintMismatch);
-            }
-        } else if Some(manifest.key_version) == pin.key_version.checked_add(1) {
-            if !has_continuity {
-                return Err(SubmissionError::ManifestReintroductionRequired);
-            }
-            let (Some(previous), Some(continuity)) = (
-                manifest.previous_signing_key_fingerprint,
-                manifest.continuity_signature.as_ref(),
-            ) else {
-                return Err(SubmissionError::ManifestContinuityInvalid);
-            };
-            if previous != pin.signing_key_fingerprint() {
-                return Err(SubmissionError::ManifestContinuityInvalid);
-            }
-            manifest.verify_signature(
-                SignatureProfile::ApproverContinuity,
-                continuity,
-                &pin.signing_public_key,
-                SubmissionError::ManifestContinuityInvalid,
-            )?;
-        } else {
-            return Err(SubmissionError::ManifestKeyVersionSkip);
-        }
-        current = Some(manifest.pin());
+        manifest.verify_signature(
+            SignatureProfile::ApproverContinuity,
+            continuity,
+            &pinned_key,
+            SubmissionError::ManifestContinuityInvalid,
+        )?;
+    } else {
+        return Err(SubmissionError::ManifestKeyVersionSkip);
     }
-    Ok(current)
+    Ok(manifest.pin())
 }
 
 /// Explicit operator re-trust of a re-bootstrapped approver key.
@@ -1632,6 +1772,14 @@ fn positive_u32(object: &Map<String, Value>, key: &str) -> Result<u32, Submissio
     }
 }
 
+fn signature_suite(
+    object: &Map<String, Value>,
+    field: &str,
+) -> Result<SignatureSuite, SubmissionError> {
+    SignatureSuite::from_id(text(object, field)?)
+        .map_err(|_| SubmissionError::ManifestUnsupportedSuite)
+}
+
 fn suite(object: &Map<String, Value>, field: &str) -> Result<WrapperSuite, SubmissionError> {
     WrapperSuite::from_id(text(object, field)?).map_err(|_| SubmissionError::InvalidField)
 }
@@ -1817,5 +1965,128 @@ mod instant_tests {
         ] {
             assert!(!is_instant(invalid), "{invalid}");
         }
+    }
+}
+
+/// palladin-protocol `contracts/client-signing-keys/v1` approver vectors. The fixture's message
+/// keys are synthetic bytes without matching fingerprints, so these vectors exercise the signing
+/// key rules after the message key binding that `verify_approver_manifest_chain` enforces first.
+#[cfg(test)]
+mod client_signing_key_vector_tests {
+    use super::*;
+
+    const FIXTURE: &str = include_str!("../../../contracts/client-signing-keys/v1/fixture.json");
+
+    fn pin(vector: &Value) -> PinnedApproverTrust {
+        let pin = &vector["pin"];
+        let first = &vector["manifests"][0];
+        let decode = |value: &Value| URL_SAFE_NO_PAD.decode(value.as_str().unwrap()).unwrap();
+        PinnedApproverTrust {
+            organization_id: Uuid::parse_str(first["organizationId"].as_str().unwrap()).unwrap(),
+            key_version: u32::try_from(pin["keyVersion"].as_u64().unwrap()).unwrap(),
+            manifest_revision: pin["manifestRevision"].as_str().unwrap().parse().unwrap(),
+            signing_key_suite: SignatureSuite::from_id(pin["signatureSuiteId"].as_str().unwrap())
+                .unwrap(),
+            signing_public_key: decode(&pin["signingPublicKey"]),
+            message_public_key: RecipientPublicKey::new(
+                first["messageKeySuiteId"].as_str().unwrap(),
+                decode(&first["messagePublicKey"]),
+            )
+            .unwrap(),
+        }
+    }
+
+    fn verify(vector: &Value) -> Result<PinnedApproverTrust, SubmissionError> {
+        let mut current = pin(vector);
+        for manifest in vector["manifests"].as_array().unwrap() {
+            current = advance_approver_pin(
+                Some(&current),
+                &OrganizationApproverManifest::from_value(manifest)?,
+            )?;
+        }
+        Ok(current)
+    }
+
+    /// The submission runtime's own error vocabulary for each contract code.
+    fn runtime_codes(contract_code: &str) -> &'static [&'static str] {
+        match contract_code {
+            "malformed-object" => &[
+                "invalid-field",
+                "unknown-field",
+                "missing-field",
+                "unsupported-version",
+            ],
+            "malformed-publication" => &["invalid-field"],
+            "unsupported-suite" => &["manifest-unsupported-suite"],
+            "suite-mismatch" => &["manifest-suite-mismatch"],
+            "signer-mismatch" => &[
+                "manifest-fingerprint-mismatch",
+                "manifest-signature-invalid",
+            ],
+            "malformed-signature" | "verification-failed" => &["manifest-signature-invalid"],
+            "legacy-format-rejected" => &["manifest-legacy-format-rejected"],
+            "continuity-invalid" => &["manifest-continuity-invalid"],
+            "continuity-missing" => &["manifest-key-version-skip"],
+            "reintroduction-required" => &["manifest-reintroduction-required"],
+            "rollback-revision" => &["manifest-rollback"],
+            "key-reuse" => &["manifest-key-reuse"],
+            other => panic!("unmapped contract code {other}"),
+        }
+    }
+
+    fn vectors<'a>(fixture: &'a Value, set: &str) -> impl Iterator<Item = &'a Value> {
+        fixture[set]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|vector| vector["kind"] == "approverChain")
+    }
+
+    #[test]
+    fn positive_approver_vectors_verify_and_reproduce_the_transcript() {
+        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        let mut checked = 0;
+        for vector in vectors(&fixture, "vectors") {
+            let name = vector["name"].as_str().unwrap();
+            let last = vector["manifests"].as_array().unwrap().last().unwrap();
+            let reached = verify(vector).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(reached.signing_key_suite, SignatureSuite::Ed25519MlDsa65V1);
+            assert_eq!(
+                URL_SAFE_NO_PAD.encode(reached.signing_key_fingerprint()),
+                last["signingKeyFingerprint"].as_str().unwrap(),
+                "{name}"
+            );
+            if let Some(expected) = vector["transcriptHex"].as_str() {
+                let manifest =
+                    OrganizationApproverManifest::from_value(&vector["manifests"][0]).unwrap();
+                assert_eq!(
+                    hex::encode(
+                        SignatureProfile::ApproverManifest.transcript(&manifest.unsigned_canonical)
+                    ),
+                    expected,
+                    "{name}"
+                );
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 4);
+    }
+
+    #[test]
+    fn negative_approver_vectors_fail_with_their_contract_error() {
+        let fixture: Value = serde_json::from_str(FIXTURE).unwrap();
+        let mut checked = 0;
+        for vector in vectors(&fixture, "negative") {
+            let name = vector["name"].as_str().unwrap();
+            let expected = vector["expectedError"].as_str().unwrap();
+            let error = verify(vector).expect_err(name);
+            assert!(
+                runtime_codes(expected).contains(&error.code()),
+                "{name}: {} is not {expected}",
+                error.code()
+            );
+            checked += 1;
+        }
+        assert_eq!(checked, 17);
     }
 }

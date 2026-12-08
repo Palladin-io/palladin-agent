@@ -1,6 +1,7 @@
 use palladin_crypto::{
     AgentWrappedVaultKey, EncryptedCredential, EncryptedReasonEnvelope, MemberSecretEnvelope,
     ScriptExecutionEncryptedPackage, ScriptExecutionParameter, VaultEntryKeyEnvelope,
+    VaultSigningKeyChainItem,
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -639,7 +640,15 @@ pub struct VaultManifest {
     pub vault_id: String,
     pub agent_id: String,
     pub agent_x25519_fingerprint: String,
-    pub agent_ed25519_fingerprint: String,
+    /// Frozen format only; the hybrid format names the Agent signing key below instead.
+    #[serde(default)]
+    pub agent_ed25519_fingerprint: Option<String>,
+    #[serde(default)]
+    pub agent_signing_key_suite_id: Option<String>,
+    #[serde(default)]
+    pub agent_signing_key_version: Option<u32>,
+    #[serde(default)]
+    pub agent_signing_key_fingerprint: Option<String>,
     pub vault_signing_public_key: String,
     pub vault_signing_key_fingerprint: String,
     pub manifest_signing_key_version: u32,
@@ -662,6 +671,9 @@ pub struct VaultManifest {
 pub struct AgentVaultManifestItem {
     pub envelope: AgentVaultDiscoveryEnvelope,
     pub manifest: VaultManifest,
+    /// The Vault's append-only signing key history, base generation first.
+    #[serde(default)]
+    pub vault_signing_key_chain: Vec<VaultSigningKeyChainItem>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]

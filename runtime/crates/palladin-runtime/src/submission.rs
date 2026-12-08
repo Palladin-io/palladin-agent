@@ -8,9 +8,9 @@ use palladin_core::terminal::shorten_identifier;
 use palladin_credential::generator::{PasswordPolicy, PasswordPolicyError, generate_password};
 use palladin_crypto::{
     AgentEntrySubmission, AgentSigningAuthority, HybridSigningIdentity,
-    OrganizationApproverManifest, PinnedApproverTrust, RecipientPublicKey, SubmissionAuthority,
-    SubmissionBuildContext, SubmissionContent, SubmissionEntryType, SubmissionError,
-    SubmissionIdentity, SubmissionKind, SubmissionRecipient, SubmissionTarget,
+    OrganizationApproverManifest, PinnedApproverTrust, RecipientPublicKey, SignatureSuite,
+    SubmissionAuthority, SubmissionBuildContext, SubmissionContent, SubmissionEntryType,
+    SubmissionError, SubmissionIdentity, SubmissionKind, SubmissionRecipient, SubmissionTarget,
     approver_reintroduction_candidate, build_agent_submission, open_agent_submission,
     reintroduce_approver_manifest, rewrap_agent_submission, verify_approver_manifest_chain,
 };
@@ -773,18 +773,7 @@ impl RuntimeSession<'_> {
             .profile_signing
             .as_ref()
             .ok_or(RuntimeError::IntegrityViolation)?;
-        let next = PublicApproverTrustAnchor {
-            organization_id: pin.organization_id.to_string(),
-            key_version: pin.key_version,
-            manifest_revision: pin.manifest_revision.to_string(),
-            signing_public_key: URL_SAFE_NO_PAD.encode(pin.signing_public_key),
-            message_public_key: URL_SAFE_NO_PAD.encode(pin.message_public_key.as_bytes()),
-            // v1 pins keep their original commitment; only a published current suite is recorded.
-            message_key_suite_id: pin
-                .message_public_key
-                .can_seal()
-                .then(|| pin.message_public_key.suite_id().to_owned()),
-        };
+        let next = public_approver_anchor(pin);
         self.ensure_authorized()?;
         persistence.persist_approver_anchor(
             &self.profile.identity_id,
@@ -1073,16 +1062,38 @@ fn rejection_code(rejection: SubmissionRejection) -> SubmissionNotSaved {
     }
 }
 
+fn public_approver_anchor(pin: &PinnedApproverTrust) -> PublicApproverTrustAnchor {
+    PublicApproverTrustAnchor {
+        organization_id: pin.organization_id.to_string(),
+        key_version: pin.key_version,
+        manifest_revision: pin.manifest_revision.to_string(),
+        // An Ed25519 pin omits the suite so its commitment is unchanged.
+        signing_key_suite_id: (pin.signing_key_suite != SignatureSuite::Ed25519V1)
+            .then(|| pin.signing_key_suite.id().to_owned()),
+        signing_public_key: URL_SAFE_NO_PAD.encode(&pin.signing_public_key),
+        message_public_key: URL_SAFE_NO_PAD.encode(pin.message_public_key.as_bytes()),
+        // v1 pins keep their original commitment; only a published current suite is recorded.
+        message_key_suite_id: pin
+            .message_public_key
+            .can_seal()
+            .then(|| pin.message_public_key.suite_id().to_owned()),
+    }
+}
+
 fn pinned_approver(
     anchor: &PublicApproverTrustAnchor,
 ) -> Result<PinnedApproverTrust, RuntimeError> {
-    let decode = |value: &str| -> Result<[u8; 32], RuntimeError> {
-        URL_SAFE_NO_PAD
-            .decode(value)
-            .map_err(|_| RuntimeError::InvalidPublicConfig)?
-            .try_into()
-            .map_err(|_| RuntimeError::InvalidPublicConfig)
+    let signing_key_suite = match &anchor.signing_key_suite_id {
+        Some(suite) => {
+            SignatureSuite::from_id(suite).map_err(|_| RuntimeError::InvalidPublicConfig)?
+        }
+        None => SignatureSuite::Ed25519V1,
     };
+    let signing_public_key = URL_SAFE_NO_PAD
+        .decode(&anchor.signing_public_key)
+        .ok()
+        .filter(|key| key.len() == signing_key_suite.public_key_bytes())
+        .ok_or(RuntimeError::InvalidPublicConfig)?;
     Ok(PinnedApproverTrust {
         organization_id: parse_uuid(&anchor.organization_id)?,
         key_version: anchor.key_version,
@@ -1090,7 +1101,8 @@ fn pinned_approver(
             .manifest_revision
             .parse()
             .map_err(|_| RuntimeError::InvalidPublicConfig)?,
-        signing_public_key: decode(&anchor.signing_public_key)?,
+        signing_key_suite,
+        signing_public_key,
         message_public_key: RecipientPublicKey::from_publication(
             anchor.message_key_suite_id.as_deref(),
             URL_SAFE_NO_PAD

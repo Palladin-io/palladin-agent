@@ -15,6 +15,7 @@ mod signature_suite;
 mod signing;
 mod submission;
 mod suite;
+mod vault_signing;
 mod vault_v2;
 mod xwing;
 
@@ -48,10 +49,11 @@ pub use key_wrapper::{
 };
 pub use local_cache::{open_local_discovery_cache, seal_local_discovery_cache};
 pub use manifest::{
-    AgentIdentityBinding, MemberPairingConfirmation, PairingCandidate, PairingRelayStatus,
-    PairingTranscript, PairingVault, PinnedVaultTrust, TrustedVdkSet, VaultManifestV2,
-    confirm_pairing, confirm_pairing_from_relay, prepare_pairing, verify_current_manifest,
-    verify_manifest_update,
+    AgentIdentityBinding, AgentSigningKeyPins, MemberPairingConfirmation, PairingCandidate,
+    PairingRelayStatus, PairingTranscript, PairingVault, PinnedVaultTrust, TrustedVdkSet,
+    VaultManifestV2, confirm_pairing, confirm_pairing_from_relay, manifest_signing_key_pin,
+    prepare_pairing, vault_manifest_transcript, verify_current_manifest, verify_manifest_update,
+    verify_vault_manifest,
 };
 pub use pairing::{
     BrowserPairingContext, BrowserPairingEnvelope, browser_pairing_agent_key_identifier,
@@ -94,6 +96,11 @@ pub use suite::{
     CryptoSuiteRegistry, EncodedSuitePayload, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose,
     EnvelopeScope, InstantBinding, VAULT_XCHACHA_V1, XChaChaVaultSuite,
     compute_field_set_commitment,
+};
+pub use vault_signing::{
+    ClientSigningKeyError, VAULT_SIGNING_KEY_KIND, VaultSigningKeyChainItem, pin_signing_key,
+    vault_signing_key_continuity_transcript, verify_vault_producer_signature,
+    walk_vault_signing_key_chain,
 };
 pub use vault_v2::{
     ALGORITHM_SUITE, AadField, AadProfile, AadValue, EnvelopeHeader, HkdfContext, PROTOCOL_VERSION,
