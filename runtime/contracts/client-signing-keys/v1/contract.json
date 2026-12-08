@@ -88,13 +88,18 @@
       "context": "PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:",
       "transcript": "context || u16be(2) || RFC8785-UTF8(object without producerSignature)",
       "addedFields": ["signatureSuiteId"],
-      "keyBinding": "vaultSigningKeyVersion and vaultSigningKeyFingerprint equal the pinned Vault signing key"
+      "keyBinding": "vaultSigningKeyVersion and vaultSigningKeyFingerprint equal the pinned Vault signing key",
+      "frozenCanonicalization": {
+        "rule": "The frozen Ed25519 format keeps the transcript every producer and verifier used before this contract: each descriptor field and scope identifier below that is absent from the wrapper is written as JSON null. The wire object itself never carries an explicit null (key-wrapper v1 absentFields). The hybrid format omits absent fields.",
+        "descriptorFields": ["memberKeyGeneration", "parentDescriptorHash"],
+        "scopeFields": ["agentId", "entryId", "grantOrRequestId", "memberId"]
+      }
     },
     "scriptExecutionPackage": {
       "context": "PLDNV2SIG:SCRIPT-EXECUTION-PACKAGE:",
       "transcript": "context || u16be(2) || RFC8785-UTF8(direct transport fields without producerSignature)",
       "addedFields": ["signatureSuiteId"],
-      "transportAad": "signatureSuiteId is a direct transport field and therefore part of the package transport AAD",
+      "transportAad": "signatureSuiteId is a direct transport field and therefore part of the package transport AAD: transportAad = RFC8785-UTF8(direct transport fields without encodedPackageCiphertext and producerSignature), parentDescriptorHash = SHA-256(ASCII(PLDNSCRIPTAAD1) || transportAad). The hybrid vector publishes both.",
       "keyBinding": "vaultSigningKeyVersion and vaultSigningKeyFingerprint equal the pinned Vault signing key",
       "migration": "The transport AAD binds the signing key version and fingerprint, so moving a package to a new signing key rebuilds it as an in-place refresh (packageRevision + 1, fresh package DEK) instead of re-signing the old ciphertext."
     },

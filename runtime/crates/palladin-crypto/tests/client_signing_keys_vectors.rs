@@ -7,11 +7,13 @@ use palladin_crypto::{
     CryptoError, OrganizationApproverManifest, PinnedApproverTrust, PinnedSigningKey,
     PinnedVaultTrust, RecipientPublicKey, ScriptExecutionEncryptedPackage, SignatureProfile,
     SignatureSuite, SigningKeyPublication, SubmissionError, VaultManifestV2,
-    VaultSigningKeyChainItem, pin_signing_key, vault_manifest_transcript,
-    vault_signing_key_continuity_transcript, verify_agent_wrapped_vault_key_producer,
-    verify_approver_manifest_chain, verify_current_manifest, verify_vault_manifest,
-    verify_vault_producer_signature, walk_vault_signing_key_chain,
+    VaultSigningKeyChainItem, pin_signing_key, sign_with_suite, signing_public_key,
+    vault_manifest_transcript, vault_signing_key_continuity_transcript,
+    verify_agent_wrapped_vault_key_producer, verify_approver_manifest_chain,
+    verify_current_manifest, verify_vault_manifest, verify_vault_producer_signature,
+    walk_vault_signing_key_chain,
 };
+use secrecy::SecretSlice;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -64,12 +66,6 @@ fn agent_keys(fixture: &Value, vector: &Value) -> ([u8; 32], AgentSigningKeyPins
     )
 }
 
-fn without(object: &Value, field: &str) -> Vec<u8> {
-    let mut object = object.as_object().expect("object").clone();
-    object.remove(field);
-    serde_jcs::to_vec(&Value::Object(object)).expect("canonical")
-}
-
 fn walk(fixture: &Value, vector: &Value) -> Result<SigningKeyPublication, ClientSigningKeyError> {
     let chain: Vec<VaultSigningKeyChainItem> =
         parse(vector.get("chain").unwrap_or(&fixture["vaultChain"]));
@@ -101,17 +97,51 @@ fn producer(kind: &str) -> SignatureProfile {
     }
 }
 
+/// The producer object decoded into its production type and canonicalized by it.
+struct Producer {
+    signature_suite_id: Option<String>,
+    vault_signing_key_version: u32,
+    vault_signing_key_fingerprint: String,
+    producer_signature: String,
+    canonical: Vec<u8>,
+}
+
+fn producer_object(vector: &Value) -> Producer {
+    let object = vector["object"].clone();
+    match vector["kind"].as_str().expect("kind") {
+        "agentWrappedVaultKey" => {
+            let wrapped: AgentWrappedVaultKey = parse(&object);
+            Producer {
+                canonical: wrapped.producer_canonical().expect("canonical").to_vec(),
+                signature_suite_id: wrapped.signature_suite_id,
+                vault_signing_key_version: wrapped.vault_signing_key_version,
+                vault_signing_key_fingerprint: wrapped.vault_signing_key_fingerprint,
+                producer_signature: wrapped.producer_signature,
+            }
+        }
+        _ => {
+            let package: ScriptExecutionEncryptedPackage = parse(&object);
+            Producer {
+                canonical: package.producer_canonical().expect("canonical"),
+                signature_suite_id: package.signature_suite_id,
+                vault_signing_key_version: package.vault_signing_key_version,
+                vault_signing_key_fingerprint: package.vault_signing_key_fingerprint,
+                producer_signature: package.producer_signature,
+            }
+        }
+    }
+}
+
 fn verify_producer(fixture: &Value, vector: &Value) -> Result<(), ClientSigningKeyError> {
-    let object = &vector["object"];
-    let text = |field: &str| object[field].as_str().expect(field);
+    let object = producer_object(vector);
     verify_vault_producer_signature(
         &vault_key(fixture, vector),
         producer(vector["kind"].as_str().expect("kind")),
-        object["signatureSuiteId"].as_str(),
-        u32::try_from(object["vaultSigningKeyVersion"].as_u64().expect("version")).expect("u32"),
-        text("vaultSigningKeyFingerprint"),
-        text("producerSignature"),
-        &without(object, "producerSignature"),
+        object.signature_suite_id.as_deref(),
+        object.vault_signing_key_version,
+        &object.vault_signing_key_fingerprint,
+        &object.producer_signature,
+        &object.canonical,
     )
 }
 
@@ -217,11 +247,11 @@ fn manifest_identity(
 fn vendored_files_match_pinned_digests() {
     assert_eq!(
         hex::encode(Sha256::digest(FIXTURE.as_bytes())),
-        "2e41c13dc141face025b88d76fcfa5ee0ed233b4ecfdb0c22daedfe2dd2c39f4"
+        "50015a348073656c69a2d9027bdc32da45f34ae849ab0f998bd157a4e3c08f94"
     );
     assert_eq!(
         hex::encode(Sha256::digest(CONTRACT.as_bytes())),
-        "4fe42dad64b99627a7ba0354a6175ac3237d222385aa915f7ef6bb27a4c7b58c"
+        "8ca7c259cc0ecd1ac23ad0b07d1b1849a8cad36f341609977df08344809c3c4c"
     );
 }
 
@@ -328,7 +358,7 @@ fn every_positive_vector_verifies_and_reproduces_its_transcript() {
                     };
                     let mut transcript = context.as_bytes().to_vec();
                     transcript.extend_from_slice(&2_u16.to_be_bytes());
-                    transcript.extend_from_slice(&without(&vector["object"], "producerSignature"));
+                    transcript.extend_from_slice(&producer_object(vector).canonical);
                     assert_eq!(hex::encode(&transcript), expected, "{name}");
                 }
             }
@@ -340,7 +370,7 @@ fn every_positive_vector_verifies_and_reproduces_its_transcript() {
 fn every_negative_vector_fails_with_its_contract_error() {
     let fixture = fixture();
     let negatives = fixture["negative"].as_array().expect("negative");
-    assert_eq!(negatives.len(), 58);
+    assert_eq!(negatives.len(), 59);
     for vector in negatives {
         let name = vector["name"].as_str().expect("name");
         let expected = vector["expectedError"].as_str().expect("error");
@@ -490,4 +520,127 @@ fn agent_wrapped_vault_key_vectors_verify_through_the_production_type() {
             "explicit null {field} must be malformed"
         );
     }
+}
+
+/// An Ed25519 anchor never takes a different suite or key from a manifest: a hybrid manifest at
+/// the pinned version, or at the next version without a chain item or with an invalid proof, is
+/// rejected; the valid chain item moves the pin.
+#[test]
+fn ed25519_anchor_moves_to_a_hybrid_key_only_through_a_valid_chain_item() {
+    let fixture = fixture();
+    let vector = named(&fixture, "manifest-hybrid-current-agent-key");
+    let manifest: VaultManifestV2 = parse(&vector["manifest"]);
+    let identity = manifest_identity(&fixture, vector, &manifest);
+    let (_, vault_id) = scope(&fixture);
+    let ed25519: SigningKeyPublication = parse(&fixture["vaultKeys"]["1"]);
+    let chain: Vec<VaultSigningKeyChainItem> = parse(&fixture["vaultChain"]);
+    let anchor = PinnedVaultTrust::new(vault_id, ed25519.clone(), 14, 6).expect("anchor");
+
+    let same_version = PinnedVaultTrust::new(
+        vault_id,
+        SigningKeyPublication {
+            key_version: manifest.manifest_signing_key_version,
+            ..ed25519
+        },
+        14,
+        6,
+    )
+    .expect("Ed25519 anchor at the manifest's version");
+    assert_eq!(
+        verify_current_manifest(&manifest, &identity, &same_version, &chain),
+        Err(CryptoError::AuthenticationFailed)
+    );
+    assert_eq!(
+        verify_current_manifest(&manifest, &identity, &anchor, &chain[..1]),
+        Err(CryptoError::AuthenticationFailed)
+    );
+    let mut forged = chain.clone();
+    forged[1].continuity_signature = chain[2].continuity_signature.clone();
+    assert_eq!(
+        verify_current_manifest(&manifest, &identity, &anchor, &forged),
+        Err(CryptoError::AuthenticationFailed)
+    );
+
+    let advanced =
+        verify_current_manifest(&manifest, &identity, &anchor, &chain).expect("valid chain item");
+    assert_eq!(
+        advanced.signing_key,
+        parse::<SigningKeyPublication>(&fixture["vaultKeys"]["2"])
+    );
+}
+
+/// A FULL grant wrapper stored before client-signing-keys v1, as the backend serves it today
+/// (absent fields omitted), verifies with its Ed25519 producer signature over the null form.
+#[test]
+fn stored_ed25519_wrapper_verifies_over_the_legacy_null_transcript() {
+    let seed = SecretSlice::from(vec![0x5a_u8; 32]);
+    let vault_signing_key = SigningKeyPublication {
+        signature_suite_id: "palladin-ed25519-v1".to_owned(),
+        key_kind: 3,
+        key_version: 4,
+        public_key: URL_SAFE_NO_PAD
+            .encode(signing_public_key("palladin-ed25519-v1", &seed).expect("public key")),
+    };
+    let fingerprint = pin_signing_key(&vault_signing_key)
+        .expect("pin")
+        .fingerprint;
+    let descriptor = |nulls: bool| {
+        let mut descriptor = serde_json::json!({
+            "protocolVersion": 2,
+            "wrapperSuiteId": "palladin-x25519-sealed-box-v1",
+            "purpose": 5,
+            "scope": {
+                "organizationId": "00112233-4455-4677-8899-aabbccddeeff",
+                "vaultId": "11112222-3333-4444-8555-666677778888",
+                "grantOrRequestId": "12345678-1234-4234-8234-1234567890ab",
+                "agentId": "fedcba98-7654-4321-8765-abcdefabcdef"
+            },
+            "resourceRevision": "7",
+            "wrappedKeyVersion": 3,
+            "recipientKeyKind": 1,
+            "recipientKeyVersion": 2,
+            "recipientFingerprint": URL_SAFE_NO_PAD.encode([0x41_u8; 32])
+        });
+        if nulls {
+            descriptor["memberKeyGeneration"] = Value::Null;
+            descriptor["parentDescriptorHash"] = Value::Null;
+            descriptor["scope"]["entryId"] = Value::Null;
+            descriptor["scope"]["memberId"] = Value::Null;
+        }
+        serde_json::json!({
+            "wrappedVaultKey": {
+                "descriptor": descriptor,
+                "encodedSealedKeyPackage": URL_SAFE_NO_PAD.encode([0x31_u8; 120])
+            },
+            "vaultSigningKeyVersion": 4,
+            "vaultSigningKeyFingerprint": fingerprint
+        })
+    };
+    let sign = |unsigned: &Value| {
+        let mut transcript = b"PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:".to_vec();
+        transcript.extend_from_slice(&2_u16.to_be_bytes());
+        transcript.extend_from_slice(&serde_jcs::to_vec(unsigned).expect("canonical"));
+        sign_with_suite(
+            "palladin-ed25519-v1",
+            &seed,
+            "PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:",
+            &transcript,
+        )
+        .expect("signature")
+    };
+    let wire = |signature: String| -> AgentWrappedVaultKey {
+        let mut wire = descriptor(false);
+        wire["producerSignature"] = Value::String(signature);
+        parse(&wire)
+    };
+
+    verify_agent_wrapped_vault_key_producer(&wire(sign(&descriptor(true))), &vault_signing_key)
+        .expect("legacy null transcript");
+    assert_eq!(
+        verify_agent_wrapped_vault_key_producer(
+            &wire(sign(&descriptor(false))),
+            &vault_signing_key
+        ),
+        Err(CryptoError::AuthenticationFailed)
+    );
 }

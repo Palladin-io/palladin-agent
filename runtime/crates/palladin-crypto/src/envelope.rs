@@ -171,10 +171,15 @@ struct UnsignedAgentWrappedVaultKey<'a> {
     wrapped_vault_key: Value,
 }
 
-/// The transmitted wrapper with every absent descriptor field and unselected scope identifier
-/// omitted, as its producer signed it (key-wrapper v1 `absentFields`).
-fn transmitted_wrapper(wrapper: &AgentVaultKeyWrapper) -> Result<Value, CryptoError> {
+/// The wrapper as its producer signed it. The successor format omits every absent descriptor
+/// field and unselected scope identifier (key-wrapper v1 `absentFields`). The frozen Ed25519 format
+/// keeps the transcript every stored wrapper was signed over: those fields written as `null`
+/// (client-signing-keys v1 `frozenCanonicalization`), although the wire never carries a `null`.
+fn signed_wrapper(wrapper: &AgentVaultKeyWrapper, frozen: bool) -> Result<Value, CryptoError> {
     let mut value = serde_json::to_value(wrapper).map_err(|_| CryptoError::InvalidEncoding)?;
+    if frozen {
+        return Ok(value);
+    }
     let descriptor = value
         .get_mut("descriptor")
         .and_then(Value::as_object_mut)
@@ -188,20 +193,27 @@ fn transmitted_wrapper(wrapper: &AgentVaultKeyWrapper) -> Result<Value, CryptoEr
     Ok(value)
 }
 
+impl AgentWrappedVaultKey {
+    /// RFC 8785 bytes of the object without `producerSignature`, as its producer signed it.
+    pub fn producer_canonical(&self) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+        let wrapped_vault_key =
+            signed_wrapper(&self.wrapped_vault_key, self.signature_suite_id.is_none())?;
+        serde_jcs::to_vec(&UnsignedAgentWrappedVaultKey {
+            signature_suite_id: self.signature_suite_id.as_deref(),
+            vault_signing_key_version: self.vault_signing_key_version,
+            vault_signing_key_fingerprint: &self.vault_signing_key_fingerprint,
+            wrapped_vault_key,
+        })
+        .map(Zeroizing::new)
+        .map_err(|_| CryptoError::InvalidEncoding)
+    }
+}
+
 /// Verifies the producer signature with the pinned Vault signing key of the FULL grant's Vault.
 pub fn verify_agent_wrapped_vault_key_producer(
     value: &AgentWrappedVaultKey,
     vault_signing_key: &SigningKeyPublication,
 ) -> Result<(), CryptoError> {
-    let canonical = Zeroizing::new(
-        serde_jcs::to_vec(&UnsignedAgentWrappedVaultKey {
-            signature_suite_id: value.signature_suite_id.as_deref(),
-            vault_signing_key_version: value.vault_signing_key_version,
-            vault_signing_key_fingerprint: &value.vault_signing_key_fingerprint,
-            wrapped_vault_key: transmitted_wrapper(&value.wrapped_vault_key)?,
-        })
-        .map_err(|_| CryptoError::InvalidEncoding)?,
-    );
     verify_vault_producer_signature(
         vault_signing_key,
         SignatureProfile::AgentWrappedVaultKey,
@@ -209,7 +221,7 @@ pub fn verify_agent_wrapped_vault_key_producer(
         value.vault_signing_key_version,
         &value.vault_signing_key_fingerprint,
         &value.producer_signature,
-        &canonical,
+        &value.producer_canonical()?,
     )
     .map_err(|_| CryptoError::AuthenticationFailed)
 }
@@ -2787,11 +2799,10 @@ mod tests {
         CredentialEnvelopeContext, CryptoError, DecryptedCredential, EncryptedCredential,
         FullCredentialEnvelopeContext, FullScriptMemberSecretContext, GrantEnvelopeBinding,
         GrantEnvelopeDescriptor, GrantEnvelopeScope, MemberSecretBinding, MemberSecretDescriptor,
-        MemberSecretEnvelope, UnsignedAgentWrappedVaultKey, VaultEntryKeyDescriptor,
-        VaultEntryKeyEnvelope, VaultKeyBinding, WrappedGrantDek, WrappedGrantDekDescriptor,
-        decrypt_full_credential_at, decrypt_full_script_member_secret,
-        normalize_full_member_secret, normalize_grant_payload, parse_nonzero_u64, parse_uuid,
-        to_descriptor, transmitted_wrapper, verify_agent_wrapped_vault_key_producer,
+        MemberSecretEnvelope, VaultEntryKeyDescriptor, VaultEntryKeyEnvelope, VaultKeyBinding,
+        WrappedGrantDek, WrappedGrantDekDescriptor, decrypt_full_credential_at,
+        decrypt_full_script_member_secret, normalize_full_member_secret, normalize_grant_payload,
+        parse_nonzero_u64, parse_uuid, to_descriptor, verify_agent_wrapped_vault_key_producer,
     };
     use crate::{
         AgentEncryptionKeys, Ed25519Identity, EncryptionIdentity, EnvelopeBinding,
@@ -2842,13 +2853,7 @@ mod tests {
             key_version: 5,
             public_key: URL_SAFE_NO_PAD.encode(signer.public_key()),
         };
-        let canonical = serde_jcs::to_vec(&UnsignedAgentWrappedVaultKey {
-            signature_suite_id: None,
-            vault_signing_key_version: wrapped.vault_signing_key_version,
-            vault_signing_key_fingerprint: &wrapped.vault_signing_key_fingerprint,
-            wrapped_vault_key: transmitted_wrapper(&wrapped.wrapped_vault_key).expect("wrapper"),
-        })
-        .expect("canonical wrapper");
+        let canonical = wrapped.producer_canonical().expect("canonical wrapper");
         let mut input = b"PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:".to_vec();
         input.extend_from_slice(&2_u16.to_be_bytes());
         input.extend_from_slice(&canonical);

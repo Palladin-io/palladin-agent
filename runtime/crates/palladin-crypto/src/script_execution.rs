@@ -634,30 +634,37 @@ fn validate_transport(
     Ok(())
 }
 
+impl ScriptExecutionEncryptedPackage {
+    /// RFC 8785 bytes of the direct transport fields without `producerSignature`.
+    pub fn producer_canonical(&self) -> Result<Vec<u8>, CryptoError> {
+        canonical_json(&ScriptExecutionUnsignedPackage {
+            contract_version: self.contract_version,
+            organization_id: &self.organization_id,
+            vault_id: &self.vault_id,
+            grant_id: &self.grant_id,
+            agent_id: &self.agent_id,
+            agent_access_epoch: self.agent_access_epoch,
+            script_entry_id: &self.script_entry_id,
+            script_revision: &self.script_revision,
+            package_revision: &self.package_revision,
+            recipient_agent_key_version: self.recipient_agent_key_version,
+            recipient_agent_key_fingerprint: &self.recipient_agent_key_fingerprint,
+            wrapper_suite_id: self.wrapper_suite_id.as_deref(),
+            vault_signing_key_version: self.vault_signing_key_version,
+            vault_signing_key_fingerprint: &self.vault_signing_key_fingerprint,
+            signature_suite_id: self.signature_suite_id.as_deref(),
+            manifest_digest: &self.manifest_digest,
+            scopes: &self.scopes,
+            encoded_package_ciphertext: &self.encoded_package_ciphertext,
+        })
+    }
+}
+
 fn verify_package_producer(
     package: &ScriptExecutionEncryptedPackage,
     expected: &ExpectedScriptExecutionPackageContext,
 ) -> Result<(), CryptoError> {
-    let unsigned = canonical_json(&ScriptExecutionUnsignedPackage {
-        contract_version: package.contract_version,
-        organization_id: &package.organization_id,
-        vault_id: &package.vault_id,
-        grant_id: &package.grant_id,
-        agent_id: &package.agent_id,
-        agent_access_epoch: package.agent_access_epoch,
-        script_entry_id: &package.script_entry_id,
-        script_revision: &package.script_revision,
-        package_revision: &package.package_revision,
-        recipient_agent_key_version: package.recipient_agent_key_version,
-        recipient_agent_key_fingerprint: &package.recipient_agent_key_fingerprint,
-        wrapper_suite_id: package.wrapper_suite_id.as_deref(),
-        vault_signing_key_version: package.vault_signing_key_version,
-        vault_signing_key_fingerprint: &package.vault_signing_key_fingerprint,
-        signature_suite_id: package.signature_suite_id.as_deref(),
-        manifest_digest: &package.manifest_digest,
-        scopes: &package.scopes,
-        encoded_package_ciphertext: &package.encoded_package_ciphertext,
-    })?;
+    let unsigned = package.producer_canonical()?;
     verify_vault_producer_signature(
         &expected.vault_signing_key,
         SignatureProfile::ScriptExecutionPackage,
@@ -1609,8 +1616,9 @@ mod tests {
         );
     }
 
-    /// The production package type and producer check accept the client-signing-keys v1 package
-    /// vectors and reject every negative one; an explicit `null` suite is malformed.
+    /// The production package type, transport AAD and producer check reproduce the
+    /// client-signing-keys v1 package vectors and reject every negative one; an explicit `null`
+    /// suite is malformed.
     #[test]
     fn client_signing_key_package_vectors_verify_through_the_production_path() {
         let fixture: Value = serde_json::from_str(include_str!(
@@ -1656,6 +1664,31 @@ mod tests {
         };
         let positive = of_kind("vectors");
         assert_eq!(positive.len(), 2);
+        let hybrid = positive
+            .iter()
+            .find(|vector| vector["name"] == "scriptExecutionPackage-hybrid")
+            .expect("hybrid vector");
+        let package: ScriptExecutionEncryptedPackage =
+            serde_json::from_value(hybrid["object"].clone()).expect("package");
+        let aad = transport_aad(&package).expect("transport AAD");
+        assert!(
+            std::str::from_utf8(&aad)
+                .expect("JSON")
+                .contains(r#""signatureSuiteId":"palladin-ed25519-mldsa65-v1""#)
+        );
+        assert_eq!(
+            hex::encode(aad.as_slice()),
+            hybrid["transportAadHex"].as_str().expect("AAD hex")
+        );
+        let mut parent_descriptor_hash = Sha256::new();
+        parent_descriptor_hash.update(TRANSPORT_AAD_DOMAIN);
+        parent_descriptor_hash.update(aad.as_slice());
+        assert_eq!(
+            hex::encode(parent_descriptor_hash.finalize()),
+            hybrid["parentDescriptorHashHex"]
+                .as_str()
+                .expect("hash hex")
+        );
         for vector in &positive {
             check(vector).unwrap_or_else(|error| panic!("{}: {error}", vector["name"]));
         }
