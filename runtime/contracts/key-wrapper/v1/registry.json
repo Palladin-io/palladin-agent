@@ -13,7 +13,7 @@
       "id": "palladin-xwing-v1",
       "status": "active",
       "specification": "suites/palladin-xwing-v1.json",
-      "purposes": [1, 2, 3, 4, 5, 6, 7, 8, 9]
+      "purposes": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
     },
     {
       "id": "palladin-x25519-sealed-box-v1",
@@ -39,7 +39,9 @@
   "reservedKeyKinds": [
     { "id": 2, "name": "agent-signing", "reason": "signature key; never a wrapper recipient" },
     { "id": 3, "name": "vault-signing", "reason": "signature key; never a wrapper recipient" },
-    { "id": 7, "name": "organization-approver-signing", "reason": "signature key; never a wrapper recipient" }
+    { "id": 7, "name": "organization-approver-signing", "reason": "signature key; never a wrapper recipient" },
+    { "id": 8, "name": "browser-host-signing", "reason": "signature key; never a wrapper recipient" },
+    { "id": 9, "name": "shared-unlock-proof-signing", "reason": "signature key; never a wrapper recipient" }
   ],
   "purposes": [
     { "id": 1, "name": "member-vault-key", "owner": "vault-v2", "scopeBitmap": 35, "recipientKeyKinds": [5], "memberKeyGeneration": "required", "parentDescriptorHash": "forbidden" },
@@ -50,7 +52,8 @@
     { "id": 6, "name": "script-execution-dek", "owner": "script-execution/v1", "scopeBitmap": 31, "recipientKeyKinds": [1], "memberKeyGeneration": "forbidden", "parentDescriptorHash": "required" },
     { "id": 7, "name": "submission-dek", "owner": "agent-submission/v1", "scopeBitmap": 25, "recipientKeyKinds": [1, 6], "memberKeyGeneration": "forbidden", "parentDescriptorHash": "required" },
     { "id": 8, "name": "approver-message-private-key", "owner": "agent-submission/v1", "scopeBitmap": 33, "recipientKeyKinds": [5], "memberKeyGeneration": "forbidden", "parentDescriptorHash": "forbidden" },
-    { "id": 9, "name": "approver-signing-private-key", "owner": "agent-submission/v1", "scopeBitmap": 33, "recipientKeyKinds": [5], "memberKeyGeneration": "forbidden", "parentDescriptorHash": "forbidden" }
+    { "id": 9, "name": "approver-signing-private-key", "owner": "agent-submission/v1", "scopeBitmap": 33, "recipientKeyKinds": [5], "memberKeyGeneration": "forbidden", "parentDescriptorHash": "forbidden" },
+    { "id": 10, "name": "approver-hybrid-signing-seed-root", "owner": "client-signing-keys/v1", "scopeBitmap": 33, "recipientKeyKinds": [5], "memberKeyGeneration": "forbidden", "parentDescriptorHash": "forbidden" }
   ],
   "descriptor": {
     "fields": [

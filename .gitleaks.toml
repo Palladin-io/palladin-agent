@@ -19,6 +19,8 @@ paths = [
   '''^runtime/contracts/signature-suite/v1/vectors\.json$''',
   '''^runtime/contracts/agent-request-signature/v2/fixture\.json$''',
   '''^runtime/contracts/agent-structure-signatures/v1/fixture\.json$''',
+  '''^runtime/contracts/client-signing-keys/v1/contract\.json$''',
+  '''^runtime/contracts/client-signing-keys/v1/fixture\.json$''',
   '''^runtime/contracts/inject-provider/v2/vectors\.json$''',
   '''^runtime/contracts/vault-v2/fixtures/v2/negative/corruption\.json$''',
   '''^runtime/contracts/vault-v2/fixtures/v2/vectors/envelopes\.json$''',

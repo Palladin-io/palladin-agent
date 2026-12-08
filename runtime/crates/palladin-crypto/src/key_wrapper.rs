@@ -140,9 +140,10 @@ impl WrapperSuite {
         }
     }
 
-    const fn allows_purpose(self, _purpose: WrapperPurpose) -> bool {
-        // Both registered suites currently serve every purpose 1..=9.
-        true
+    const fn allows_purpose(self, purpose: WrapperPurpose) -> bool {
+        // The read-only suite keeps purposes 1..=9; only the active suite wraps hybrid roots.
+        !matches!(purpose, WrapperPurpose::ApproverHybridSigningSeedRoot)
+            || matches!(self, Self::XWingV1)
     }
 
     /// Suite fingerprint of an authenticated recipient public key.
@@ -180,6 +181,7 @@ pub enum WrapperPurpose {
     SubmissionDek = 7,
     ApproverMessagePrivateKey = 8,
     ApproverSigningPrivateKey = 9,
+    ApproverHybridSigningSeedRoot = 10,
 }
 
 impl WrapperPurpose {
@@ -194,6 +196,7 @@ impl WrapperPurpose {
             7 => Self::SubmissionDek,
             8 => Self::ApproverMessagePrivateKey,
             9 => Self::ApproverSigningPrivateKey,
+            10 => Self::ApproverHybridSigningSeedRoot,
             _ => return Err(WrapperError::UnsupportedPurpose),
         })
     }
@@ -248,7 +251,9 @@ impl WrapperPurpose {
                 member_key_generation: Forbidden,
                 parent_descriptor_hash: Required,
             },
-            Self::ApproverMessagePrivateKey | Self::ApproverSigningPrivateKey => PurposeRule {
+            Self::ApproverMessagePrivateKey
+            | Self::ApproverSigningPrivateKey
+            | Self::ApproverHybridSigningSeedRoot => PurposeRule {
                 scope: SCOPE_ORGANIZATION | SCOPE_MEMBER,
                 recipient_key_kinds: &[MemberEncryption],
                 member_key_generation: Forbidden,
@@ -293,6 +298,8 @@ pub enum RecipientKeyKind {
     MemberEncryption = 5,
     OrganizationApproverMessage = 6,
     OrganizationApproverSigning = 7,
+    BrowserHostSigning = 8,
+    SharedUnlockProofSigning = 9,
 }
 
 impl RecipientKeyKind {
@@ -305,6 +312,8 @@ impl RecipientKeyKind {
             5 => Self::MemberEncryption,
             6 => Self::OrganizationApproverMessage,
             7 => Self::OrganizationApproverSigning,
+            8 => Self::BrowserHostSigning,
+            9 => Self::SharedUnlockProofSigning,
             _ => return Err(WrapperError::MalformedDescriptor),
         })
     }
@@ -1088,7 +1097,7 @@ mod tests {
             );
             checked += 1;
         }
-        assert_eq!(checked, 10);
+        assert_eq!(checked, 11);
     }
 
     #[test]

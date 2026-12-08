@@ -9,5 +9,6 @@ runtime/contracts/key-wrapper/v1/** text eol=lf
 runtime/contracts/agent-pairing/v2/** text eol=lf
 runtime/contracts/agent-request-signature/v2/** text eol=lf
 runtime/contracts/agent-structure-signatures/v1/** text eol=lf
+runtime/contracts/client-signing-keys/v1/** text eol=lf
 runtime/contracts/inject-provider/v2/** text eol=lf
 runtime/contracts/signature-suite/v1/** text eol=lf
