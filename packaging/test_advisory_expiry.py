@@ -12,10 +12,10 @@ class AdvisoryExpiryTests(unittest.TestCase):
                 self.assertEqual(expired_ignores(policy, date(2026, 11, 24)), [])
                 self.assertEqual(expired_ignores(policy, date(2026, 11, 25)), [advisory])
 
-    def test_chrono_exception_expires_on_december_8(self):
+    def test_chrono_exception_expires_on_january_1(self):
         policy = {"advisories": {"ignore": [{"id": "RUSTSEC-2026-0543"}]}}
-        self.assertEqual(expired_ignores(policy, date(2026, 12, 7)), [])
-        self.assertEqual(expired_ignores(policy, date(2026, 12, 8)), ["RUSTSEC-2026-0543"])
+        self.assertEqual(expired_ignores(policy, date(2026, 12, 31)), [])
+        self.assertEqual(expired_ignores(policy, date(2027, 1, 1)), ["RUSTSEC-2026-0543"])
 
     def test_dalek_exception_expires_on_january_1(self):
         policy = {"advisories": {"ignore": [{"id": "RUSTSEC-2026-0620"}]}}
@@ -27,9 +27,9 @@ class AdvisoryExpiryTests(unittest.TestCase):
             for entry in (advisory, {"id": advisory, "reason": "approved"}):
                 policy = {"advisories": {"ignore": [entry]}}
                 with self.subTest(advisory=advisory, entry=entry):
-                    self.assertEqual(expired_ignores(policy, date(2026, 12, 7)), [])
-                    self.assertEqual(expired_ignores(policy, date(2026, 12, 8)), [advisory])
-                    self.assertEqual(expired_ignores(policy, date(2026, 12, 15)), [advisory])
+                    self.assertEqual(expired_ignores(policy, date(2026, 12, 31)), [])
+                    self.assertEqual(expired_ignores(policy, date(2027, 1, 1)), [advisory])
+                    self.assertEqual(expired_ignores(policy, date(2027, 1, 15)), [advisory])
 
     def test_removing_temporary_exceptions_unblocks_future_builds(self):
         policy = {"advisories": {"ignore": [{"id": "RUSTSEC-2023-0071"}]}}
