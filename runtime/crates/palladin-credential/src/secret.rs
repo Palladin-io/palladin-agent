@@ -499,8 +499,34 @@ fn find_custom_field<'a>(
         })
 }
 
+// Only the exact pre-CVT-684 shape: bare lowercase UUID, string label/kind, optional
+// boolean includeInMemberIndex, and no other member. Canonical fields never qualify.
 fn is_legacy_mobile_custom_field(field: &Value) -> bool {
-    field.get("type").is_none() && field.get("kind").is_some()
+    let Some(object) = field.as_object() else {
+        return false;
+    };
+    let allowed = ["id", "label", "kind", "value", "includeInMemberIndex"];
+    object.keys().all(|key| allowed.contains(&key.as_str()))
+        && ["id", "label", "kind", "value"]
+            .iter()
+            .all(|key| object.contains_key(*key))
+        && object
+            .get("id")
+            .and_then(Value::as_str)
+            .is_some_and(is_bare_uuid)
+        && object.get("label").is_some_and(Value::is_string)
+        && object.get("kind").is_some_and(Value::is_string)
+        && object
+            .get("includeInMemberIndex")
+            .is_none_or(Value::is_boolean)
+}
+
+fn is_bare_uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(index, byte)| match index {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+        })
 }
 
 fn custom_field_type(field: &Value) -> Option<&str> {
@@ -1138,6 +1164,23 @@ mod tests {
                 invalid["id"]
             );
         }
+    }
+
+    #[test]
+    fn kind_fallback_applies_only_to_the_exact_legacy_shape() {
+        let member = br#"{"schema":"palladin.member-secret.v1","entryType":"credential","content":{"username":"u","password":"p","customFields":[{"id":"custom:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee","label":"Canonical","kind":"totp","value":"JBSWY3DPEHPK3PXP"},{"id":"bbbbbbbb-cccc-4ddd-8eee-ffffffffffff","label":"Null kind","kind":null,"value":"plain"}]},"agentFieldAccess":{"custom:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee":"onGrantValue","custom:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff":"onGrantValue"}}"#;
+        let canonical = resolve_script_reference_member_field(
+            member,
+            "custom:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        );
+        assert!(canonical.is_ok_and(|field| !field.is_totp));
+        assert!(
+            resolve_script_reference_member_field(
+                member,
+                "custom:bbbbbbbb-cccc-4ddd-8eee-ffffffffffff",
+            )
+            .is_err()
+        );
     }
 
     #[test]
