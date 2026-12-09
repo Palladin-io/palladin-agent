@@ -110,8 +110,8 @@ use local_cache::{open_local_discovery_cache, seal_local_discovery_cache};
 
 use palladin_credential::fields::{FieldSelector, resolve_field};
 use palladin_credential::secret::{
-    parse_member_script, parse_secret, resolve_grant_payload_field,
-    resolve_script_reference_member_field,
+    parse_member_script, parse_secret, resolve_script_reference_member_field,
+    resolve_script_reference_payload_field,
 };
 
 const DISCOVERY_SYNC_PAGE_SIZE: usize = 200;
@@ -6010,7 +6010,7 @@ impl RuntimeSession<'_> {
                 if entry.entry_revision != reference.entry_revision {
                     return Err(RuntimeError::InvalidScriptExecutionPackage);
                 }
-                let resolved = resolve_grant_payload_field(
+                let resolved = resolve_script_reference_payload_field(
                     entry.encoded_grant_payload.expose_for_crypto_operation(),
                     &reference.field_id,
                 )
