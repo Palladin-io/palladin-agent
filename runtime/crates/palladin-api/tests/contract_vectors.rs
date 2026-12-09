@@ -1,5 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use palladin_crypto::{Ed25519Identity, body_sha256_base64, canonical_request, sign_request};
+use palladin_api::{body_sha256_base64, canonical_request, sign_request};
+use palladin_crypto::Ed25519Identity;
 use serde::Deserialize;
 
 #[derive(Deserialize)]

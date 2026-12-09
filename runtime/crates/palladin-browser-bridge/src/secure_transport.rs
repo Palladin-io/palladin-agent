@@ -718,7 +718,9 @@ pub fn verify_host_ready(
     if ready.session_id != session_id(SESSION_ID_DOMAIN, &transcript, &ready.signature)? {
         return Err(SecureTransportError::InvalidHandshake);
     }
-    let shared = extension_kem.decapsulate(&kem_ciphertext);
+    let shared = extension_kem
+        .decapsulate(&kem_ciphertext)
+        .map_err(|_| SecureTransportError::InvalidKemCiphertext)?;
     let material = derive_session_material(&shared, &transcript, KEY_DERIVATION_INFO)?;
     Ok(HostSecureSession::from_material(
         ready.session_id,

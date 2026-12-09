@@ -29,7 +29,7 @@ hostname.workspace = true
 palladin-api = { path = "../palladin-api" }
 palladin-browser-bridge = { path = "../palladin-browser-bridge" }
 palladin-core = { path = "../palladin-core" }
-palladin-crypto = { path = "../palladin-crypto" }
+palladin-crypto.workspace = true
 palladin-credential = { path = "../palladin-credential" }
 palladin-inject = { path = "../palladin-inject" }
 palladin-platform = { path = "../palladin-platform" }

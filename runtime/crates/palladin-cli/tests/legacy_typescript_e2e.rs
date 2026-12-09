@@ -9,6 +9,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use palladin_api::canonical_request;
 use palladin_api::{AgentRegistrationResult, CredentialAccess};
 use palladin_cli::output::{
     RenderedOutput, render_connect, render_legacy_cleanup, render_legacy_cutover, render_status,
@@ -28,7 +29,7 @@ use palladin_crypto::{
     EnvelopeScope, GrantEnvelopeBinding, GrantEnvelopeDescriptor, GrantEnvelopeScope,
     HybridSigningIdentity, RecipientKeyKind, RecipientPublicKey, SigningKeyPublication,
     VAULT_XCHACHA_V1, WrappedGrantDek, WrapperContext, WrapperPurpose, XChaChaVaultSuite,
-    canonical_request, compute_field_set_commitment, compute_key_fingerprint, decrypt_credential,
+    compute_field_set_commitment, compute_key_fingerprint, decrypt_credential,
     signing_key_continuity_statement, verify_encryption_key_rotation,
 };
 use palladin_platform::secure_store::{SecretSlot, SecretStore, StoreError};

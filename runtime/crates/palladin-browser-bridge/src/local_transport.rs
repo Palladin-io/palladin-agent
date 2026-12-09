@@ -182,7 +182,10 @@ impl LocalClientHandshake {
         if ready.session_id != session_id(SESSION_ID_DOMAIN, &transcript, &ready.host_signature)? {
             return Err(SecureTransportError::InvalidHandshake);
         }
-        let shared = self.client_kem.decapsulate(&kem_ciphertext);
+        let shared = self
+            .client_kem
+            .decapsulate(&kem_ciphertext)
+            .map_err(|_| SecureTransportError::InvalidKemCiphertext)?;
         let material = derive_session_material(&shared, &transcript, KEY_DERIVATION_INFO)?;
         Ok(LocalSecureSession::from_material(
             ready.session_id,

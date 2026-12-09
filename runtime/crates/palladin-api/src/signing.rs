@@ -4,7 +4,7 @@ use base64::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::{
+use palladin_crypto::{
     CryptoError, Ed25519Identity, HybridSigningIdentity, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
 };
 
@@ -74,7 +74,7 @@ pub fn sign_request(
         return Err(CryptoError::InvalidSigningInput);
     }
     let canonical = canonical_request(method, path_with_query, timestamp, nonce_base64, body)?;
-    let signature = identity.sign(canonical.as_bytes());
+    let signature = temporary_ed25519_sign(identity, canonical.as_bytes());
     Ok(SignatureHeaders {
         agent_id: agent_id.to_owned(),
         timestamp,
@@ -131,11 +131,33 @@ pub fn sign_request_v2(
         nonce_base64,
         body,
     )?;
-    let signature = identity.sign(REQUEST_CONTEXT, transcript.as_bytes())?;
+    let private_key = secrecy::SecretSlice::from(identity.secure_storage_bytes().to_vec());
+    let signature = palladin_crypto::sign_with_suite(
+        SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+        &private_key,
+        REQUEST_CONTEXT,
+        transcript.as_bytes(),
+    )
+    .map_err(|_| CryptoError::InvalidSigningInput)?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(signature)
+        .map_err(|_| CryptoError::InvalidEncoding)?;
     Ok(VersionedSignatureHeaders {
         timestamp,
         nonce_base64: nonce_base64.to_owned(),
         signature_suite_id: SIGNATURE_SUITE_ED25519_MLDSA65_V1,
         signature_base64url: URL_SAFE_NO_PAD.encode(signature),
     })
+}
+
+// TEMPORARY until the core exposes request signing.
+fn temporary_ed25519_sign(identity: &Ed25519Identity, message: &[u8]) -> [u8; 64] {
+    use ed25519_dalek::Signer;
+    use secrecy::ExposeSecret;
+    let secret = identity.libsodium_secret_for_secure_storage();
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    seed.copy_from_slice(&secret.expose_secret()[..32]);
+    ed25519_dalek::SigningKey::from_bytes(&seed)
+        .sign(message)
+        .to_bytes()
 }

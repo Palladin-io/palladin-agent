@@ -9,6 +9,7 @@ mod browser_pairing;
 mod discovery;
 mod form_map_cache;
 mod integrity;
+mod local_cache;
 mod submission;
 pub mod version_policy;
 
@@ -70,9 +71,8 @@ use palladin_crypto::{
     browser_pairing_agent_key_identifier, confirm_pairing_from_relay, decode_base64url,
     decrypt_credential, decrypt_full_credential, decrypt_full_script_member_secret,
     encode_script_execution_parameters, key_fingerprint, manifest_signing_key_pin,
-    open_browser_pairing_credential, open_local_discovery_cache, open_script_execution_package,
-    pin_signing_key, prepare_pairing, seal_local_discovery_cache,
-    verify_agent_wrapped_vault_key_producer, verify_current_manifest,
+    open_browser_pairing_credential, open_script_execution_package, pin_signing_key,
+    prepare_pairing, verify_agent_wrapped_vault_key_producer, verify_current_manifest,
     verify_hybrid_profile_binding, verify_profile_binding,
 };
 use palladin_exec::{
@@ -106,6 +106,7 @@ use integrity::{
     SecretAllocation, SecretCopy, SecretDeletion, TRUST_OWNER_ID, TrustState, decode_trust_state,
     encode_trust_state, hex_digest, journal_path, load_journal, remove_journal, save_journal,
 };
+use local_cache::{open_local_discovery_cache, seal_local_discovery_cache};
 
 use palladin_credential::fields::{FieldSelector, resolve_field};
 use palladin_credential::secret::{

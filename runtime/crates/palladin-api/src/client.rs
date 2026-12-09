@@ -8,14 +8,16 @@ use palladin_core::{
 };
 use palladin_crypto::{
     AgentSigningIdentity, EncryptedReasonContext, EncryptedReasonEnvelope, EncryptionIdentity,
-    EncryptionKeyBinding, HybridSigningIdentity, REQUEST_SIGNATURE_VERSION,
-    browser_pairing_agent_key_identifier, encrypt_reason, generate_nonce_base64, sign_request,
-    sign_request_v2,
+    EncryptionKeyBinding, HybridSigningIdentity, browser_pairing_agent_key_identifier,
+    encrypt_reason,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Method, StatusCode, header::HeaderValue};
 use thiserror::Error;
 
+use crate::signing::{
+    REQUEST_SIGNATURE_VERSION, generate_nonce_base64, sign_request, sign_request_v2,
+};
 use crate::types::{
     AgentDiscoveryDeltaBody, AgentDiscoverySnapshotBody, AgentEncryptionKeyStatus,
     AgentRegistrationResult, AgentSigningKeyStatus, CreatePairingActivationBody, CredentialAccess,
@@ -1133,9 +1135,10 @@ mod tests {
     use palladin_core::{host::ApiHost, secret::OrganizationApiKey};
     use palladin_crypto::{
         AgentSigningIdentity, Ed25519Identity, EncryptionIdentity, HybridSigningIdentity,
-        PinnedSigningKey, canonical_request, canonical_request_v2,
-        signing_key_continuity_statement, verify_with_suite,
+        PinnedSigningKey, signing_key_continuity_statement, verify_with_suite,
     };
+
+    use crate::signing::{canonical_request, canonical_request_v2};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

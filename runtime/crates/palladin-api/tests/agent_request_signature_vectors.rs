@@ -7,10 +7,10 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use palladin_api::{canonical_request, canonical_request_v2};
 use palladin_crypto::{
     Ed25519Identity, HybridSigningIdentity, PinnedSigningKey, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
-    SigningKeyPublication, canonical_request, canonical_request_v2,
-    signing_key_continuity_statement, verify_with_suite,
+    SigningKeyPublication, signing_key_continuity_statement, verify_with_suite,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};

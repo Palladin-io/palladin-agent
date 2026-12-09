@@ -115,7 +115,7 @@ impl ExtensionPeer {
             .expect("ciphertext")
             .try_into()
             .expect("1120 bytes");
-        let shared = kem.decapsulate(&ciphertext);
+        let shared = kem.decapsulate(&ciphertext).expect("decapsulate");
         let mut material = [0; 112];
         Hkdf::<Sha256>::new(Some(&Sha256::digest(&transcript)), shared.as_ref())
             .expand(

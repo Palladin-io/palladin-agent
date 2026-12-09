@@ -2,9 +2,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::{
-    AgentEncryptionKeys, CryptoError, RecipientPublicKey, SecretBytes,
-    key_wrapper::{MAX_SELF_SEAL_OVERHEAD_BYTES, SELF_SEAL_OVERHEAD_BYTES, seal_to_self},
+use palladin_crypto::{
+    AgentEncryptionKeys, CryptoError, MAX_SELF_SEAL_OVERHEAD_BYTES, RecipientPublicKey,
+    SELF_SEAL_OVERHEAD_BYTES, SecretBytes, seal_to_self,
 };
 
 const CACHE_MAGIC: &[u8; 8] = b"PLDNCCH1";
@@ -80,10 +80,9 @@ fn binding_digest(binding: &[u8]) -> [u8; BINDING_DIGEST_BYTES] {
 
 #[cfg(test)]
 mod tests {
-    use crate::{
-        AgentEncryptionKeys, EncryptionIdentity, open_local_discovery_cache,
-        seal_local_discovery_cache,
-    };
+    use palladin_crypto::{AgentEncryptionKeys, EncryptionIdentity};
+
+    use super::{open_local_discovery_cache, seal_local_discovery_cache};
 
     fn keys(
         current: EncryptionIdentity,

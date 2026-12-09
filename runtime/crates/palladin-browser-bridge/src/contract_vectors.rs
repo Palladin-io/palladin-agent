@@ -159,11 +159,13 @@ fn extension_session_positive_vectors_verify_and_the_host_reproduces_them() {
         )
         .expect("transcript");
         assert_eq!(transcript.as_slice(), hex(&vector["transcriptHex"]));
-        let shared = extension_kem.decapsulate(
-            &raw(&vector["ready"]["kemCiphertext"])
-                .try_into()
-                .expect("ciphertext"),
-        );
+        let shared = extension_kem
+            .decapsulate(
+                &raw(&vector["ready"]["kemCiphertext"])
+                    .try_into()
+                    .expect("ciphertext"),
+            )
+            .expect("decapsulate");
         assert_eq!(shared.to_vec(), hex(&vector["sharedSecretHex"]));
 
         let mut hedged_extension = verify_host_ready(
@@ -339,7 +341,9 @@ fn browser_host_ipc_positive_vectors_verify_and_the_host_reproduces_them() {
         )
         .expect("session transcript");
         assert_eq!(transcript.as_slice(), hex(&vector["sessionTranscriptHex"]));
-        let shared = client_kem.decapsulate(&kem_ciphertext);
+        let shared = client_kem
+            .decapsulate(&kem_ciphertext)
+            .expect("decapsulate");
         assert_eq!(shared.to_vec(), hex(&vector["sharedSecretHex"]));
         let mut vector_host = local_transport::session_from_vector(
             vector["ready"]["sessionId"].as_str().expect("session id"),
@@ -431,6 +435,7 @@ fn frame_negative_vectors_fail_closed_on_a_fresh_vector_session() {
                 assert_eq!(
                     kem(&synthetic["clientKemSeedHex"])
                         .decapsulate(&raw(&ipc["ready"]["kemCiphertext"]).try_into().unwrap())
+                        .expect("decapsulate")
                         .to_vec(),
                     hex(&ipc["sharedSecretHex"])
                 );
