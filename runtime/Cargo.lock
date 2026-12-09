@@ -1892,7 +1892,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-api"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -1918,7 +1918,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-browser-bridge"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-cli"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -1980,7 +1980,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-core"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64",
  "fs2",
@@ -1999,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-credential"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "getrandom 0.4.3",
  "hmac 0.12.1",
@@ -2081,7 +2081,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-exec"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "command-group",
  "palladin-core",
@@ -2099,7 +2099,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-inject"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "futures-util",
  "getrandom 0.4.3",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-linux-broker"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "crypto_secretbox",
  "getrandom 0.4.3",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-linux-executor"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "command-group",
  "getrandom 0.4.3",
@@ -2165,14 +2165,14 @@ dependencies = [
 
 [[package]]
 name = "palladin-macos-keychain-helper"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "palladin-platform",
 ]
 
 [[package]]
 name = "palladin-mcp"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "palladin-api",
  "palladin-browser-bridge",
@@ -2208,7 +2208,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-platform"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "apple-native-keyring-store",
  "block2",
@@ -2246,7 +2246,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-runtime"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "base64",
  "chacha20poly1305",
@@ -2282,7 +2282,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-windows-broker"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "getrandom 0.4.3",
  "palladin-core",
@@ -2300,7 +2300,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-windows-executor"
-version = "0.0.22"
+version = "0.0.23"
 dependencies = [
  "getrandom 0.4.3",
  "secrecy",
