@@ -1250,19 +1250,38 @@ mod tests {
         .expect("jcs")
     }
 
-    // palladin-protocol script-execution v1 referenceModeCases (modeBinding).
+    // palladin-protocol script-execution v1 (e39d1ed, byte-identical to the core's pin):
+    // every producible referenceModeCases payload resolves through the Script reference path.
+    #[test]
+    fn script_reference_mode_vectors_resolve() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/script-execution/v1/fixtures.json"
+        ))
+        .expect("fixture");
+        let cases = fixture["referenceModeCases"].as_array().expect("cases");
+        let mut resolved_cases = 0;
+        for case in cases.iter().filter(|case| case["fields"].is_array()) {
+            let payload = serde_jcs::to_vec(&serde_json::json!({
+                "schema": "palladin.grant-payload.v1",
+                "entryType": case["memberSecret"]["entryType"],
+                "fields": case["fields"],
+            }))
+            .expect("jcs");
+            for field in case["fields"].as_array().expect("fields") {
+                let id = field["id"].as_str().expect("id");
+                let resolved = resolve_script_reference_payload_field(&payload, id)
+                    .unwrap_or_else(|_| panic!("{}", case["name"]));
+                assert!(resolved.value.expose_secret() == field["value"].as_str().expect("value"));
+            }
+            resolved_cases += 1;
+        }
+        assert_eq!(resolved_cases, 4);
+    }
+
     #[test]
     fn script_references_accept_discovery_fields_only_as_runtime_values() {
         for (entry_type, id, kind, mode) in [
-            ("credential", "credential.username", "text", "runtime"),
-            ("credential", "credential.urlDomain", "text", "runtime"),
-            ("credential", "credential.username", "text", "value"),
-            (
-                "key",
-                "custom:0190a3c4-7777-7aaa-8bbb-000000000007",
-                "text",
-                "runtime",
-            ),
+            ("credential", "notes", "multiline", "runtime"),
             (
                 "creditCard",
                 "creditCard.cardNumber",
