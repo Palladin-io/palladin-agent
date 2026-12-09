@@ -8,9 +8,9 @@ Vault protocol 2 parsing and cryptographic operations live in the shared
 `palladin-crypto` Rust core from the
 [palladin-crypto](https://github.com/Palladin-io/palladin-crypto) repository,
 the same core the web, extension and mobile clients use. ML-DSA-65 comes from its
-vendored mldsa-native build (`palladin-mldsa`). Request signing and the sealed local
-discovery cache stay in this workspace (`palladin-api`, `palladin-runtime`) on top
-of the core API. The core rejects unknown protocol/suite values and
+vendored mldsa-native build (`palladin-mldsa`). The core also owns Agent request
+signing (`agent_request`); the sealed local discovery cache stays in
+`palladin-runtime` on top of the core's `seal_to_self`. The core rejects unknown protocol/suite values and
 stale revision, key-version, or Member-generation checkpoints before opening a
 payload. It constructs the registered binary AAD internally, derives projection
 keys with HKDF-SHA-256, opens XChaCha20-Poly1305 and libsodium sealed-box

@@ -9,7 +9,6 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use palladin_api::canonical_request;
 use palladin_api::{AgentRegistrationResult, CredentialAccess};
 use palladin_cli::output::{
     RenderedOutput, render_connect, render_legacy_cleanup, render_legacy_cutover, render_status,
@@ -23,6 +22,7 @@ use palladin_core::legacy_typescript::{LegacyTypeScriptRepository, LegacyTypeScr
 use palladin_core::profiles::ProfileRepository;
 use palladin_core::secret::OrganizationApiKey;
 use palladin_credential::wait::WaitOptions;
+use palladin_crypto::agent_request::canonical_request;
 use palladin_crypto::{
     AgentEncryptionKeys, CredentialEnvelopeContext, CryptoError, EncodedSuitePayload,
     EncryptedCredential, EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose,

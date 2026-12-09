@@ -15,15 +15,15 @@ use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Method, StatusCode, header::HeaderValue};
 use thiserror::Error;
 
-use crate::signing::{
-    REQUEST_SIGNATURE_VERSION, generate_nonce_base64, sign_request, sign_request_v2,
-};
 use crate::types::{
     AgentDiscoveryDeltaBody, AgentDiscoverySnapshotBody, AgentEncryptionKeyStatus,
     AgentRegistrationResult, AgentSigningKeyStatus, CreatePairingActivationBody, CredentialAccess,
     CredentialRequestBody, EncryptionKeyRotationBody, GetCredentialOptions, RegistrationBody,
     ReportCredentialStaleInput, SigningKeyPublicationBody, SigningKeyRotationBody,
     StaleRequestBody, StartBrowserPairingBody,
+};
+use palladin_crypto::agent_request::{
+    REQUEST_SIGNATURE_VERSION, generate_nonce_base64, sign_request, sign_request_v2,
 };
 
 mod submissions;
@@ -1138,7 +1138,7 @@ mod tests {
         PinnedSigningKey, signing_key_continuity_statement, verify_with_suite,
     };
 
-    use crate::signing::{canonical_request, canonical_request_v2};
+    use palladin_crypto::agent_request::{canonical_request, canonical_request_v2};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 

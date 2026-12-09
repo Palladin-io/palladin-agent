@@ -1896,8 +1896,6 @@ version = "0.0.23"
 dependencies = [
  "base64",
  "ed25519-dalek",
- "getrandom 0.4.3",
- "hex",
  "palladin-browser-bridge",
  "palladin-core",
  "palladin-crypto",
@@ -1908,12 +1906,10 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
- "sha2 0.10.9",
  "thiserror",
  "tokio",
  "uuid",
  "webpki-roots",
- "zeroize",
 ]
 
 [[package]]
@@ -2023,7 +2019,7 @@ dependencies = [
 [[package]]
 name = "palladin-crypto"
 version = "0.18.0-rc.5"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=40af8dbfd7301a99a307daef6b1865041cb46df1#40af8dbfd7301a99a307daef6b1865041cb46df1"
+source = "git+https://github.com/Palladin-io/palladin-crypto?rev=2136077f3d4619ab5b6706bfc141c1a1b8905a20#2136077f3d4619ab5b6706bfc141c1a1b8905a20"
 dependencies = [
  "base64",
  "blake2",
@@ -2058,7 +2054,7 @@ dependencies = [
 [[package]]
 name = "palladin-crypto-primitives"
 version = "0.18.0-rc.5"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=40af8dbfd7301a99a307daef6b1865041cb46df1#40af8dbfd7301a99a307daef6b1865041cb46df1"
+source = "git+https://github.com/Palladin-io/palladin-crypto?rev=2136077f3d4619ab5b6706bfc141c1a1b8905a20#2136077f3d4619ab5b6706bfc141c1a1b8905a20"
 dependencies = [
  "argon2",
  "bip39",
@@ -2198,7 +2194,7 @@ dependencies = [
 [[package]]
 name = "palladin-mldsa"
 version = "0.18.0-rc.5"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=40af8dbfd7301a99a307daef6b1865041cb46df1#40af8dbfd7301a99a307daef6b1865041cb46df1"
+source = "git+https://github.com/Palladin-io/palladin-crypto?rev=2136077f3d4619ab5b6706bfc141c1a1b8905a20#2136077f3d4619ab5b6706bfc141c1a1b8905a20"
 dependencies = [
  "cc",
  "getrandom 0.4.3",

@@ -5130,7 +5130,7 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=40af8dbfd7301a99a307daef6b1865041cb46df1#40af8dbfd7301a99a307daef6b1865041cb46df1"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=2136077f3d4619ab5b6706bfc141c1a1b8905a20#2136077f3d4619ab5b6706bfc141c1a1b8905a20"
         }
       ]
     },
@@ -5154,7 +5154,7 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=40af8dbfd7301a99a307daef6b1865041cb46df1#40af8dbfd7301a99a307daef6b1865041cb46df1"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=2136077f3d4619ab5b6706bfc141c1a1b8905a20#2136077f3d4619ab5b6706bfc141c1a1b8905a20"
         }
       ]
     },
@@ -5286,7 +5286,7 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=40af8dbfd7301a99a307daef6b1865041cb46df1#40af8dbfd7301a99a307daef6b1865041cb46df1"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=2136077f3d4619ab5b6706bfc141c1a1b8905a20#2136077f3d4619ab5b6706bfc141c1a1b8905a20"
         }
       ]
     },
