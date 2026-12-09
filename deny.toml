@@ -16,6 +16,11 @@ ignore = [
     # code is never compiled. Owner approved 2026-12-02 through 2026-12-31 UTC;
     # CI fails from 2027-01-01 until the dalek 5.1 migration lands.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled on stable; expires 2027-01-01 UTC; dalek 5.1 migration" },
+    # proc-macro-error2 is a compile-time proc-macro dependency of hax-lib (libcrux's
+    # verification annotations, via libcrux-intrinsics -> core-models) under the shared
+    # palladin-crypto core. It emits no runtime code. Approved 2026-12-08 through 2027-03-30 UTC;
+    # CI fails from 2027-03-31. Remove as soon as libcrux drops it. Mirrors palladin-crypto.
+    { id = "RUSTSEC-2026-0173", reason = "Unmaintained compile-time proc macro under libcrux-ml-kem's hax-lib; no runtime code; expires 2027-03-31 UTC" },
     { id = "RUSTSEC-2023-0071", reason = "Public-key verification only in production; no private RSA operation is exposed to remote timing observation" },
 ]
 
@@ -32,7 +37,13 @@ allow = [
     "MPL-2.0",
     "Unicode-3.0",
 ]
-exceptions = []
+# CC0-1.0 only for bip39 (BIP-39 English word list) and its bitcoin_hashes / hex-conservative
+# dependencies, pulled in by the shared palladin-crypto core. Mirrors palladin-crypto.
+exceptions = [
+    { crate = "bip39", allow = ["CC0-1.0"] },
+    { crate = "bitcoin_hashes", allow = ["CC0-1.0"] },
+    { crate = "hex-conservative", allow = ["CC0-1.0"] },
+]
 
 [licenses.private]
 ignore = false
@@ -57,7 +68,9 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Temporary: the unpublished CVT-690 palladin-crypto core, pinned by exact rev in
+# runtime/Cargo.toml. Remove together with the git dependency once the release is on crates.io.
+allow-git = ["https://github.com/Palladin-io/palladin-crypto"]
 
 [sources.allow-org]
 github = []

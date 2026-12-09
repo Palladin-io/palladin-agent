@@ -16,11 +16,31 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## Apache-2.0
 
+- [clang-sys 1.9.1](https://github.com/KyleMayes/clang-sys)
+- [core-models 0.0.7](https://github.com/cryspen/libcrux)
+- [hax-lib-macros-types 0.3.7](https://github.com/hacspec/hax)
+- [hax-lib-macros-types 0.4.2](https://github.com/cryspen/hax)
+- [hax-lib-macros 0.3.7](https://github.com/hacspec/hax)
+- [hax-lib-macros 0.4.2](https://github.com/cryspen/hax)
+- [hax-lib 0.3.7](https://github.com/hacspec/hax)
+- [hax-lib 0.4.2](https://github.com/cryspen/hax)
+- [libcrux-intrinsics 0.0.10](https://github.com/cryspen/libcrux)
+- [libcrux-ml-kem 0.0.12](https://github.com/cryspen/libcrux)
+- [libcrux-platform 0.0.4](https://github.com/cryspen/libcrux)
+- [libcrux-secrets 0.0.8](https://github.com/cryspen/libcrux)
+- [libcrux-sha3 0.0.12](https://github.com/cryspen/libcrux)
+- [libcrux-traits 0.0.10](https://github.com/cryspen/libcrux)
+- [palladin-crypto-primitives 0.18.0-rc.5](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-crypto 0.18.0-rc.5](https://github.com/Palladin-io/palladin-crypto)
 - [rmcp 3.12.1](https://github.com/modelcontextprotocol/rust-sdk/)
 - [rpassword 7.5.4](https://github.com/conradkleinespel/rpassword)
 - [rtoolbox 0.0.5](https://github.com/conradkleinespel/rtoolbox)
 - [sync_wrapper 1.0.2](https://github.com/Actyx/sync_wrapper)
 - [unicode-general-category 1.1.0](https://github.com/yeslogic/unicode-general-category)
+
+## Apache-2.0 AND (Apache-2.0 OR ISC OR MIT)
+
+- [palladin-mldsa 0.18.0-rc.5](https://github.com/Palladin-io/palladin-crypto)
 
 ## Apache-2.0 AND ISC
 
@@ -52,31 +72,24 @@ artifact-specific SPDX SBOM for every published native package.
 - [crypto_secretbox 0.1.1](https://github.com/RustCrypto/nacl-compat/tree/master/crypto_secretbox)
 - [ctutils 0.4.8](https://github.com/RustCrypto/utils)
 - [der 0.7.10](https://github.com/RustCrypto/formats/tree/master/der)
-- [der 0.8.3](https://github.com/RustCrypto/formats)
 - [ed25519 2.2.3](https://github.com/RustCrypto/signatures/tree/master/ed25519)
 - [equivalent 1.0.2](https://github.com/indexmap-rs/equivalent)
 - [fastrand 2.5.0](https://github.com/smol-rs/fastrand)
 - [idna_adapter 1.2.2](https://github.com/hsivonen/idna_adapter)
 - [indexmap 2.14.0](https://github.com/indexmap-rs/indexmap)
 - [keccak 0.2.2](https://github.com/RustCrypto/sponges)
-- [kem 0.3.0](https://github.com/RustCrypto/traits)
 - [linux-keyutils 0.2.5](https://github.com/landhb/linux-keyutils)
-- [ml-dsa 0.1.2](https://github.com/RustCrypto/signatures)
-- [ml-kem 0.3.4](https://github.com/RustCrypto/KEMs)
-- [module-lattice 0.2.4](https://github.com/RustCrypto/KEMs)
 - [pem-rfc7468 0.7.0](https://github.com/RustCrypto/formats/tree/master/pem-rfc7468)
 - [pin-project-lite 0.2.17](https://github.com/taiki-e/pin-project-lite)
 - [pkcs1 0.7.5](https://github.com/RustCrypto/formats/tree/master/pkcs1)
 - [pkcs8 0.10.2](https://github.com/RustCrypto/formats/tree/master/pkcs8)
-- [pkcs8 0.11.0](https://github.com/RustCrypto/formats)
 - [poly1305 0.8.0](https://github.com/RustCrypto/universal-hashes)
 - [portable-atomic-util 0.2.8](https://github.com/taiki-e/portable-atomic-util)
 - [portable-atomic 1.15.0](https://github.com/taiki-e/portable-atomic)
+- [rustc-hash 2.1.4](https://github.com/rust-lang/rustc-hash)
 - [secrecy 0.10.3](https://github.com/iqlusioninc/crates/tree/main/secrecy)
 - [signature 2.2.0](https://github.com/RustCrypto/traits/tree/master/signature)
-- [signature 3.0.0](https://github.com/RustCrypto/traits)
 - [spki 0.7.3](https://github.com/RustCrypto/formats/tree/master/spki)
-- [spki 0.8.1](https://github.com/RustCrypto/formats)
 - [utf8_iter 1.0.4](https://github.com/hsivonen/utf8_iter)
 - [utf8parse 0.2.2](https://github.com/alacritty/vte)
 - [uuid 1.24.0](https://github.com/uuid-rs/uuid)
@@ -89,6 +102,10 @@ artifact-specific SPDX SBOM for every published native package.
 - [rustix 1.1.6](https://github.com/bytecodealliance/rustix)
 - [wasi 0.11.1+wasi-snapshot-preview1](https://github.com/bytecodealliance/wasi)
 
+## Apache-2.0/MIT
+
+- [cexpr 0.6.0](https://github.com/jethrogb/rust-cexpr)
+
 ## BSD-2-Clause OR Apache-2.0 OR MIT
 
 - [zerocopy-derive 0.8.55](https://github.com/google/zerocopy)
@@ -96,10 +113,17 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## BSD-3-Clause
 
+- [bindgen 0.73.2](https://github.com/rust-lang/rust-bindgen)
 - [curve25519-dalek 4.1.3](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
 - [ed25519-dalek 2.2.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
 - [subtle 2.6.1](https://github.com/dalek-cryptography/subtle)
 - [x25519-dalek 2.0.1](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek)
+
+## CC0-1.0
+
+- [bip39 2.2.2](https://github.com/rust-bitcoin/rust-bip39/)
+- [bitcoin_hashes 0.14.101](https://github.com/rust-bitcoin/rust-bitcoin)
+- [hex-conservative 0.2.3](https://github.com/rust-bitcoin/hex-conservative)
 
 ## CC0-1.0 OR MIT-0 OR Apache-2.0
 
@@ -111,6 +135,7 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## ISC
 
+- [libloading 0.8.9](https://github.com/nagisa/rust_libloading/)
 - [rustls-webpki 0.103.16](https://github.com/rustls/webpki)
 - [untrusted 0.7.1](https://github.com/briansmith/untrusted)
 - [untrusted 0.9.0](https://github.com/briansmith/untrusted)
@@ -128,6 +153,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [block2 0.6.2](https://github.com/madsmtm/objc2)
 - [bytes 1.12.1](https://github.com/tokio-rs/bytes)
 - [cfg_aliases 0.2.2](https://github.com/katharostech/cfg_aliases)
+- [crabgrind 0.4.0](https://github.com/2dav/crabgrind)
 - [data-encoding 2.11.1](https://github.com/ia0/data-encoding)
 - [endi 1.1.1](https://github.com/zeenix/endi)
 - [fs_extra 1.3.0](https://github.com/webdesus/fs_extra)
@@ -185,6 +211,8 @@ artifact-specific SPDX SBOM for every published native package.
 - [anstyle-wincon 3.0.11](https://github.com/rust-cli/anstyle.git)
 - [anstyle 1.0.14](https://github.com/rust-cli/anstyle.git)
 - [apple-native-keyring-store 1.0.1](https://github.com/open-source-cooperative/apple-native-keyring-store.git)
+- [argon2 0.5.3](https://github.com/RustCrypto/password-hashes/tree/master/argon2)
+- [arrayvec 0.7.9](https://github.com/bluss/arrayvec)
 - [asn1-rs-derive 0.6.0](https://github.com/rusticata/asn1-rs.git)
 - [asn1-rs 0.7.2](https://github.com/rusticata/asn1-rs.git)
 - [async-trait 0.1.91](https://github.com/dtolnay/async-trait)
@@ -198,6 +226,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [cbc 0.2.1](https://github.com/RustCrypto/block-modes)
 - [cc 1.4.0](https://github.com/rust-lang/cc-rs)
 - [cfg-if 1.0.4](https://github.com/rust-lang/cfg-if)
+- [chacha20 0.10.2](https://github.com/RustCrypto/stream-ciphers)
 - [cipher 0.4.4](https://github.com/RustCrypto/traits)
 - [cipher 0.5.2](https://github.com/RustCrypto/traits)
 - [clap_builder 4.6.6](https://github.com/clap-rs/clap)
@@ -235,6 +264,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [futures 0.3.33](https://github.com/rust-lang/futures-rs)
 - [getrandom 0.2.17](https://github.com/rust-random/getrandom)
 - [getrandom 0.4.3](https://github.com/rust-random/getrandom)
+- [glob 0.3.4](https://github.com/rust-lang/glob)
 - [hashbrown 0.17.1](https://github.com/rust-lang/hashbrown)
 - [heck 0.5.0](https://github.com/withoutboats/heck)
 - [hex 0.4.3](https://github.com/KokaKiwi/rust-hex)
@@ -271,16 +301,21 @@ artifact-specific SPDX SBOM for every published native package.
 - [once_cell 1.21.4](https://github.com/matklad/once_cell)
 - [opaque-debug 0.3.1](https://github.com/RustCrypto/utils)
 - [ordered-stream 0.2.0](https://github.com/danieldg/ordered-stream)
+- [password-hash 0.5.0](https://github.com/RustCrypto/traits/tree/master/password-hash)
 - [pastey 0.2.3](https://github.com/as1100k/pastey)
 - [percent-encoding 2.3.2](https://github.com/servo/rust-url/)
 - [pkg-config 0.3.34](https://github.com/rust-lang/pkg-config-rs)
 - [powerfmt 0.2.0](https://github.com/jhpratt/powerfmt)
 - [ppv-lite86 0.2.21](https://github.com/cryptocorrosion/cryptocorrosion)
+- [prettyplease 0.3.0](https://github.com/dtolnay/prettyplease)
+- [proc-macro-error-attr2 2.0.0](https://github.com/GnomedDev/proc-macro-error-2)
+- [proc-macro-error2 2.0.1](https://github.com/GnomedDev/proc-macro-error-2)
 - [proc-macro2 1.0.107](https://github.com/dtolnay/proc-macro2)
 - [quote 1.0.47](https://github.com/dtolnay/quote)
 - [rand_chacha 0.3.1](https://github.com/rust-random/rand)
 - [rand_core 0.10.1](https://github.com/rust-random/rand_core)
 - [rand_core 0.6.4](https://github.com/rust-random/rand)
+- [rand 0.10.4](https://github.com/rust-random/rand)
 - [rand 0.8.7](https://github.com/rust-random/rand)
 - [rcgen 0.14.10](https://github.com/rustls/rcgen)
 - [ref-cast-impl 1.0.26](https://github.com/dtolnay/ref-cast)
