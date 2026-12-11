@@ -9341,6 +9341,33 @@ mod tests {
         (identity, anchor, chain, manifest)
     }
 
+    // A Vault created by the current web client signs its first manifest with a hybrid key.
+    #[test]
+    fn first_manifest_of_a_hybrid_vault_pins_the_hybrid_signing_key() {
+        let (identity, _, _, manifest) = hybrid_vault_rotation_fixture();
+        let pinned = prepare_manifest_anchors(
+            &[],
+            7,
+            std::slice::from_ref(&manifest),
+            &BTreeMap::new(),
+            &identity,
+        )
+        .expect("hybrid first pin");
+        assert_eq!(
+            pinned[0].vault_signing_key_suite_id.as_deref(),
+            Some("palladin-ed25519-mldsa65-v1")
+        );
+        assert_eq!(
+            pinned[0].vault_signing_public_key,
+            manifest.vault_signing_public_key
+        );
+        let trust = pinned_vault_trust(&pinned[0]).expect("persisted anchor reopens");
+        assert_eq!(
+            trust.signing_key.signature_suite_id,
+            "palladin-ed25519-mldsa65-v1"
+        );
+    }
+
     #[test]
     fn rotated_vault_signing_key_advances_the_anchor_only_through_its_chain() {
         let (identity, anchor, chain, manifest) = hybrid_vault_rotation_fixture();
