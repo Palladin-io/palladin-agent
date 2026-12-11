@@ -49,7 +49,7 @@ linux-keyutils-keyring-store = "1.0.0"
 nix = { version = "0.31.3", default-features = false, features = ["fs", "process", "socket", "time", "user"] }
 # Shared Palladin crypto core. Pinned to an exact commit of the unpublished CVT-690 branch;
 # must move to the published `=x.y.z` release before this pull request merges.
-palladin-crypto = { git = "https://github.com/Palladin-io/palladin-crypto", rev = "b2255d586db90450a2e961654b16698cb1ebea71" }
+palladin-crypto = { git = "https://github.com/Palladin-io/palladin-crypto", rev = "0a8333be48ea91b427e8a462fb0261377a67b8c0" }
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }

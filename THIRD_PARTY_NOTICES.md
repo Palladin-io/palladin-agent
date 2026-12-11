@@ -30,8 +30,8 @@ artifact-specific SPDX SBOM for every published native package.
 - [libcrux-secrets 0.0.8](https://github.com/cryspen/libcrux)
 - [libcrux-sha3 0.0.12](https://github.com/cryspen/libcrux)
 - [libcrux-traits 0.0.10](https://github.com/cryspen/libcrux)
-- [palladin-crypto-primitives 0.18.0-rc.5](https://github.com/Palladin-io/palladin-crypto)
-- [palladin-crypto 0.18.0-rc.5](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-crypto-primitives 0.19.0-rc.1](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-crypto 0.19.0-rc.1](https://github.com/Palladin-io/palladin-crypto)
 - [rmcp 3.12.1](https://github.com/modelcontextprotocol/rust-sdk/)
 - [rpassword 7.5.4](https://github.com/conradkleinespel/rpassword)
 - [rtoolbox 0.0.5](https://github.com/conradkleinespel/rtoolbox)
@@ -40,7 +40,7 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## Apache-2.0 AND (Apache-2.0 OR ISC OR MIT)
 
-- [palladin-mldsa 0.18.0-rc.5](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-mldsa 0.19.0-rc.1](https://github.com/Palladin-io/palladin-crypto)
 
 ## Apache-2.0 AND ISC
 
@@ -180,6 +180,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [spin 0.9.9](https://github.com/mvdnes/spin-rs.git)
 - [strsim 0.11.1](https://github.com/rapidfuzz/strsim-rs)
 - [synstructure 0.13.2](https://github.com/mystor/synstructure)
+- [synstructure 0.14.0](https://github.com/mystor/synstructure)
 - [tokio-macros 2.7.1](https://github.com/tokio-rs/tokio)
 - [tokio-util 0.7.19](https://github.com/tokio-rs/tokio)
 - [tokio 1.53.3](https://github.com/tokio-rs/tokio)
@@ -431,24 +432,24 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## Unicode-3.0
 
-- [icu_collections 2.2.0](https://github.com/unicode-org/icu4x)
-- [icu_locale_core 2.2.0](https://github.com/unicode-org/icu4x)
-- [icu_normalizer_data 2.2.0](https://github.com/unicode-org/icu4x)
-- [icu_normalizer 2.2.0](https://github.com/unicode-org/icu4x)
-- [icu_properties_data 2.2.0](https://github.com/unicode-org/icu4x)
-- [icu_properties 2.2.0](https://github.com/unicode-org/icu4x)
-- [icu_provider 2.2.0](https://github.com/unicode-org/icu4x)
+- [icu_collections 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_locale_core 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_normalizer_data 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_normalizer 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_properties_data 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_properties 2.4.0](https://github.com/unicode-org/icu4x)
+- [icu_provider 2.4.0](https://github.com/unicode-org/icu4x)
 - [litemap 0.8.2](https://github.com/unicode-org/icu4x)
 - [potential_utf 0.1.5](https://github.com/unicode-org/icu4x)
-- [tinystr 0.8.3](https://github.com/unicode-org/icu4x)
-- [writeable 0.6.3](https://github.com/unicode-org/icu4x)
-- [yoke-derive 0.8.2](https://github.com/unicode-org/icu4x)
-- [yoke 0.8.3](https://github.com/unicode-org/icu4x)
+- [tinystr 0.8.5](https://github.com/unicode-org/icu4x)
+- [writeable 0.6.4](https://github.com/unicode-org/icu4x)
+- [yoke-derive 0.8.4](https://github.com/unicode-org/icu4x)
+- [yoke 0.8.4](https://github.com/unicode-org/icu4x)
 - [zerofrom-derive 0.1.7](https://github.com/unicode-org/icu4x)
 - [zerofrom 0.1.8](https://github.com/unicode-org/icu4x)
-- [zerotrie 0.2.4](https://github.com/unicode-org/icu4x)
-- [zerovec-derive 0.11.3](https://github.com/unicode-org/icu4x)
-- [zerovec 0.11.6](https://github.com/unicode-org/icu4x)
+- [zerotrie 0.2.5](https://github.com/unicode-org/icu4x)
+- [zerovec-derive 0.11.7](https://github.com/unicode-org/icu4x)
+- [zerovec 0.11.9](https://github.com/unicode-org/icu4x)
 
 ## Unlicense OR MIT
 

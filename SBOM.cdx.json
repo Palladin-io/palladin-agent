@@ -3305,11 +3305,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/icu_collections@2.2.0",
+      "bom-ref": "pkg:cargo/icu_collections@2.4.0",
       "type": "library",
       "name": "icu_collections",
-      "version": "2.2.0",
-      "purl": "pkg:cargo/icu_collections@2.2.0",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_collections@2.4.0",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -3333,11 +3333,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/icu_locale_core@2.2.0",
+      "bom-ref": "pkg:cargo/icu_locale_core@2.4.0",
       "type": "library",
       "name": "icu_locale_core",
-      "version": "2.2.0",
-      "purl": "pkg:cargo/icu_locale_core@2.2.0",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_locale_core@2.4.0",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -3361,11 +3361,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/icu_normalizer_data@2.2.0",
+      "bom-ref": "pkg:cargo/icu_normalizer_data@2.4.0",
       "type": "library",
       "name": "icu_normalizer_data",
-      "version": "2.2.0",
-      "purl": "pkg:cargo/icu_normalizer_data@2.2.0",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_normalizer_data@2.4.0",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -3389,11 +3389,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/icu_normalizer@2.2.0",
+      "bom-ref": "pkg:cargo/icu_normalizer@2.4.0",
       "type": "library",
       "name": "icu_normalizer",
-      "version": "2.2.0",
-      "purl": "pkg:cargo/icu_normalizer@2.2.0",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_normalizer@2.4.0",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -3417,11 +3417,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/icu_properties_data@2.2.0",
+      "bom-ref": "pkg:cargo/icu_properties_data@2.4.0",
       "type": "library",
       "name": "icu_properties_data",
-      "version": "2.2.0",
-      "purl": "pkg:cargo/icu_properties_data@2.2.0",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_properties_data@2.4.0",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -3445,11 +3445,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/icu_properties@2.2.0",
+      "bom-ref": "pkg:cargo/icu_properties@2.4.0",
       "type": "library",
       "name": "icu_properties",
-      "version": "2.2.0",
-      "purl": "pkg:cargo/icu_properties@2.2.0",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_properties@2.4.0",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -3473,11 +3473,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/icu_provider@2.2.0",
+      "bom-ref": "pkg:cargo/icu_provider@2.4.0",
       "type": "library",
       "name": "icu_provider",
-      "version": "2.2.0",
-      "purl": "pkg:cargo/icu_provider@2.2.0",
+      "version": "2.4.0",
+      "purl": "pkg:cargo/icu_provider@2.4.0",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -5111,11 +5111,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/palladin-crypto-primitives@0.18.0-rc.5",
+      "bom-ref": "pkg:cargo/palladin-crypto-primitives@0.19.0-rc.1",
       "type": "library",
       "name": "palladin-crypto-primitives",
-      "version": "0.18.0-rc.5",
-      "purl": "pkg:cargo/palladin-crypto-primitives@0.18.0-rc.5",
+      "version": "0.19.0-rc.1",
+      "purl": "pkg:cargo/palladin-crypto-primitives@0.19.0-rc.1",
       "licenses": [
         {
           "expression": "Apache-2.0"
@@ -5130,16 +5130,16 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=b2255d586db90450a2e961654b16698cb1ebea71#b2255d586db90450a2e961654b16698cb1ebea71"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=0a8333be48ea91b427e8a462fb0261377a67b8c0#0a8333be48ea91b427e8a462fb0261377a67b8c0"
         }
       ]
     },
     {
-      "bom-ref": "pkg:cargo/palladin-crypto@0.18.0-rc.5",
+      "bom-ref": "pkg:cargo/palladin-crypto@0.19.0-rc.1",
       "type": "library",
       "name": "palladin-crypto",
-      "version": "0.18.0-rc.5",
-      "purl": "pkg:cargo/palladin-crypto@0.18.0-rc.5",
+      "version": "0.19.0-rc.1",
+      "purl": "pkg:cargo/palladin-crypto@0.19.0-rc.1",
       "licenses": [
         {
           "expression": "Apache-2.0"
@@ -5154,7 +5154,7 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=b2255d586db90450a2e961654b16698cb1ebea71#b2255d586db90450a2e961654b16698cb1ebea71"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=0a8333be48ea91b427e8a462fb0261377a67b8c0#0a8333be48ea91b427e8a462fb0261377a67b8c0"
         }
       ]
     },
@@ -5267,11 +5267,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/palladin-mldsa@0.18.0-rc.5",
+      "bom-ref": "pkg:cargo/palladin-mldsa@0.19.0-rc.1",
       "type": "library",
       "name": "palladin-mldsa",
-      "version": "0.18.0-rc.5",
-      "purl": "pkg:cargo/palladin-mldsa@0.18.0-rc.5",
+      "version": "0.19.0-rc.1",
+      "purl": "pkg:cargo/palladin-mldsa@0.19.0-rc.1",
       "licenses": [
         {
           "expression": "Apache-2.0 AND (Apache-2.0 OR ISC OR MIT)"
@@ -5286,7 +5286,7 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=b2255d586db90450a2e961654b16698cb1ebea71#b2255d586db90450a2e961654b16698cb1ebea71"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=0a8333be48ea91b427e8a462fb0261377a67b8c0#0a8333be48ea91b427e8a462fb0261377a67b8c0"
         }
       ]
     },
@@ -7519,6 +7519,30 @@
       ]
     },
     {
+      "bom-ref": "pkg:cargo/synstructure@0.14.0",
+      "type": "library",
+      "name": "synstructure",
+      "version": "0.14.0",
+      "purl": "pkg:cargo/synstructure@0.14.0",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/mystor/synstructure"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
       "bom-ref": "pkg:cargo/tempfile@3.27.0",
       "type": "library",
       "name": "tempfile",
@@ -7671,11 +7695,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/tinystr@0.8.3",
+      "bom-ref": "pkg:cargo/tinystr@0.8.5",
       "type": "library",
       "name": "tinystr",
-      "version": "0.8.3",
-      "purl": "pkg:cargo/tinystr@0.8.3",
+      "version": "0.8.5",
+      "purl": "pkg:cargo/tinystr@0.8.5",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -9375,11 +9399,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/writeable@0.6.3",
+      "bom-ref": "pkg:cargo/writeable@0.6.4",
       "type": "library",
       "name": "writeable",
-      "version": "0.6.3",
-      "purl": "pkg:cargo/writeable@0.6.3",
+      "version": "0.6.4",
+      "purl": "pkg:cargo/writeable@0.6.4",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -9483,11 +9507,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/yoke-derive@0.8.2",
+      "bom-ref": "pkg:cargo/yoke-derive@0.8.4",
       "type": "library",
       "name": "yoke-derive",
-      "version": "0.8.2",
-      "purl": "pkg:cargo/yoke-derive@0.8.2",
+      "version": "0.8.4",
+      "purl": "pkg:cargo/yoke-derive@0.8.4",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -9507,11 +9531,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/yoke@0.8.3",
+      "bom-ref": "pkg:cargo/yoke@0.8.4",
       "type": "library",
       "name": "yoke",
-      "version": "0.8.3",
-      "purl": "pkg:cargo/yoke@0.8.3",
+      "version": "0.8.4",
+      "purl": "pkg:cargo/yoke@0.8.4",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -9771,11 +9795,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zerotrie@0.2.4",
+      "bom-ref": "pkg:cargo/zerotrie@0.2.5",
       "type": "library",
       "name": "zerotrie",
-      "version": "0.2.4",
-      "purl": "pkg:cargo/zerotrie@0.2.4",
+      "version": "0.2.5",
+      "purl": "pkg:cargo/zerotrie@0.2.5",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -9799,11 +9823,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zerovec-derive@0.11.3",
+      "bom-ref": "pkg:cargo/zerovec-derive@0.11.7",
       "type": "library",
       "name": "zerovec-derive",
-      "version": "0.11.3",
-      "purl": "pkg:cargo/zerovec-derive@0.11.3",
+      "version": "0.11.7",
+      "purl": "pkg:cargo/zerovec-derive@0.11.7",
       "licenses": [
         {
           "expression": "Unicode-3.0"
@@ -9823,11 +9847,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zerovec@0.11.6",
+      "bom-ref": "pkg:cargo/zerovec@0.11.9",
       "type": "library",
       "name": "zerovec",
-      "version": "0.11.6",
-      "purl": "pkg:cargo/zerovec@0.11.6",
+      "version": "0.11.9",
+      "purl": "pkg:cargo/zerovec@0.11.9",
       "licenses": [
         {
           "expression": "Unicode-3.0"
