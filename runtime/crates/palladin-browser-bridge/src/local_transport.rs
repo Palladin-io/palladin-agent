@@ -20,13 +20,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::secure_transport::{
     BrowserHostIdentity, Encapsulation, HOST_SIGNATURE_BYTES, HOST_SIGNATURE_SUITE, KemCiphertext,
-    KemPublicKey, MAX_SECURE_PLAINTEXT_BYTES, MaterialOffset, NONCE_BYTES, SESSION_ID_BYTES,
-    SESSION_MATERIAL_BYTES, SESSION_SUITE, SecureTransportError, append_item, decode_array,
-    decode_frame_ciphertext, decode_message, decode_vec, derive_session_material, directional_keys,
-    frame_aad, frame_nonce, parse_sequence, session_id, verify_host_signature,
+    KemPublicKey, MaterialOffset, NONCE_BYTES, SESSION_ID_BYTES, SESSION_MATERIAL_BYTES,
+    SESSION_SUITE, SecureTransportError, append_item, decode_array, decode_frame_ciphertext,
+    decode_message, decode_vec, derive_session_material, directional_keys, frame_aad, frame_nonce,
+    parse_sequence, session_id, verify_host_signature,
 };
 
 pub const LOCAL_TRANSPORT_PROTOCOL: &str = "palladin.browser-host-ipc.v2";
+/// Largest IPC plaintext whose worst-case secure frame (base64url ciphertext with tag, 20-digit
+/// sequence) fits the 1 MiB outer frame.
+pub(crate) const MAX_LOCAL_PLAINTEXT_BYTES: usize = 786_290;
 
 const OPEN_CONTEXT: &str = "PLDNV2SIG:BROWSER-HOST-IPC-OPEN:";
 const SESSION_CONTEXT: &str = "PLDNV2SIG:BROWSER-HOST-IPC-SESSION:";
@@ -309,7 +312,7 @@ impl LocalSecureSession {
         let plaintext = Zeroizing::new(
             serde_json::to_vec(message).map_err(|_| SecureTransportError::InvalidMessage)?,
         );
-        if plaintext.is_empty() || plaintext.len() > MAX_SECURE_PLAINTEXT_BYTES {
+        if plaintext.is_empty() || plaintext.len() > MAX_LOCAL_PLAINTEXT_BYTES {
             return Err(SecureTransportError::InvalidMessage);
         }
         let sequence = self.send_sequence;
@@ -354,7 +357,7 @@ impl LocalSecureSession {
         {
             return Err(SecureTransportError::InvalidFrame);
         }
-        let ciphertext = decode_frame_ciphertext(&frame.ciphertext)?;
+        let ciphertext = decode_frame_ciphertext(&frame.ciphertext, MAX_LOCAL_PLAINTEXT_BYTES)?;
         let sequence = self.receive_sequence;
         let cipher = XChaCha20Poly1305::new(Key::from_slice(self.receive_key.as_ref()));
         let plaintext = Zeroizing::new(
@@ -473,6 +476,13 @@ pub(crate) fn session_transcript(
         append_item(&mut transcript, item)?;
     }
     Ok(transcript)
+}
+
+#[cfg(test)]
+impl LocalSecureSession {
+    pub(crate) fn set_send_sequence_for_test(&mut self, sequence: u64) {
+        self.send_sequence = sequence;
+    }
 }
 
 #[cfg(test)]

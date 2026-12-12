@@ -46,7 +46,9 @@ pub(crate) const NONCE_BYTES: usize = 32;
 pub(crate) const SESSION_ID_BYTES: usize = 32;
 pub(crate) const SESSION_MATERIAL_BYTES: usize = 112;
 const MAX_EXTENSION_ORIGIN_BYTES: usize = 128;
-pub(crate) const MAX_SECURE_PLAINTEXT_BYTES: usize = 768 * 1024;
+/// Largest extension-channel plaintext whose worst-case secure frame (base64url ciphertext with
+/// tag, 20-digit sequence) still fits Chrome Native Messaging's 1 MB host message limit.
+pub(crate) const MAX_SECURE_PLAINTEXT_BYTES: usize = 786_291;
 
 pub(crate) type KemPublicKey = [u8; XWING_PUBLIC_KEY_BYTES];
 pub(crate) type KemCiphertext = [u8; XWING_CIPHERTEXT_BYTES];
@@ -364,7 +366,7 @@ impl HostSecureSession {
         {
             return Err(SecureTransportError::InvalidFrame);
         }
-        let ciphertext = decode_frame_ciphertext(&frame.ciphertext)?;
+        let ciphertext = decode_frame_ciphertext(&frame.ciphertext, MAX_SECURE_PLAINTEXT_BYTES)?;
         let sequence = self.receive_sequence;
         let nonce = frame_nonce(self.receive_nonce_base, sequence);
         let aad = frame_aad(
@@ -559,11 +561,14 @@ pub(crate) fn frame_aad(domain: &[u8], session_id: &str, label: &[u8], sequence:
     aad
 }
 
-pub(crate) fn decode_frame_ciphertext(value: &str) -> Result<Vec<u8>, SecureTransportError> {
+pub(crate) fn decode_frame_ciphertext(
+    value: &str,
+    max_plaintext_bytes: usize,
+) -> Result<Vec<u8>, SecureTransportError> {
     let ciphertext = URL_SAFE_NO_PAD
         .decode(value)
         .map_err(|_| SecureTransportError::InvalidFrame)?;
-    if ciphertext.len() <= 16 || ciphertext.len() > MAX_SECURE_PLAINTEXT_BYTES + 16 {
+    if ciphertext.len() <= 16 || ciphertext.len() > max_plaintext_bytes + 16 {
         return Err(SecureTransportError::InvalidFrame);
     }
     Ok(ciphertext)
@@ -730,6 +735,13 @@ pub fn verify_host_ready(
 }
 
 #[cfg(test)]
+impl HostSecureSession {
+    pub(crate) fn set_send_sequence_for_test(&mut self, sequence: u64) {
+        self.send_sequence = sequence;
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn session_from_vector(
     session_id: &str,
     shared: &[u8; 32],
@@ -811,7 +823,13 @@ mod tests {
         let mut tampered = extension
             .seal(&json!({"type":"inject.result","outcome":"injected"}))
             .expect("seal");
-        tampered.ciphertext.replace_range(..1, "A");
+        // Always a different first character, so the frame is really tampered.
+        let first = if tampered.ciphertext.starts_with('A') {
+            "B"
+        } else {
+            "A"
+        };
+        tampered.ciphertext.replace_range(..1, first);
         assert_eq!(
             host.open::<Value>(&tampered),
             Err(SecureTransportError::Authentication)

@@ -47,7 +47,9 @@
     "nonce": "Copy the direction's 24-byte nonce base and XOR its final eight bytes with u64be(sequence).",
     "aad": "UTF8(\"palladin.inject-provider.v2\\u0000secure-frame\\u0000\") || UTF8(sessionId) || 0x00 || ASCII(\"host-to-extension\" | \"extension-to-host\") || 0x00 || u64be(sequence)",
     "aead": "XChaCha20-Poly1305; ciphertext includes the 16-byte tag",
-    "maximumPlaintextBytes": 786432
+    "maximumPlaintextBytes": 786291,
+    "maximumFrameBytes": 1048576,
+    "plaintextBound": "Chrome Native Messaging delivers a message from the native host of at most 1 MB (maximumFrameBytes of JSON, excluding the length prefix). maximumPlaintextBytes is the largest plaintext whose secure frame fits it in the worst case: ciphertext of plaintext + 16 tag bytes as unpadded base64url, a 20-digit sequence and the listed fields. Both directions use the same bound."
   },
   "errors": {
     "unsupported-protocol": "A frame names another protocol, including any palladin.inject-provider.v1 session frame. The extension reports it as an outdated native host; the host closes the port.",

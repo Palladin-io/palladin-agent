@@ -9,7 +9,8 @@
   "kemCiphertextBytes": 1120,
   "nonceBytes": 32,
   "hostSigningKey": "Same key as contract.json hostSigningKey: palladin-ed25519-mldsa65-v1, keyKind 8, keyVersion 1, loaded by both peers directly from OS secure storage. Neither peer accepts a key from the socket.",
-  "framing": "Four-byte little-endian length-prefixed JSON, as Chrome Native Messaging; outer frames at most 1 MiB.",
+  "framing": "Four-byte little-endian length-prefixed JSON, as Chrome Native Messaging; the JSON of an outer frame is at most maximumFrameBytes, excluding the length prefix.",
+  "maximumFrameBytes": 1048576,
   "encoding": "Binary JSON fields are canonical unpadded base64url of their exact length. item(x) = u32be(byteLength(x)) || x.",
   "messages": {
     "session.open": ["protocol", "type", "clientNonce", "clientKemPublicKey", "clientSignature"],
@@ -39,7 +40,8 @@
     "nonce": "Copy the direction's 24-byte nonce base and XOR its final eight bytes with u64be(sequence).",
     "aad": "UTF8(\"palladin.browser-host-ipc.v2\\u0000secure-frame\\u0000\") || UTF8(sessionId) || 0x00 || ASCII(\"host-to-client\" | \"client-to-host\") || 0x00 || u64be(sequence)",
     "aead": "XChaCha20-Poly1305; ciphertext includes the 16-byte tag",
-    "maximumPlaintextBytes": 786432
+    "maximumPlaintextBytes": 786290,
+    "plaintextBound": "The largest plaintext whose secure frame fits maximumFrameBytes in the worst case: ciphertext of plaintext + 16 tag bytes as unpadded base64url, a 20-digit sequence and the listed fields."
   },
   "injectForward": "The CLI's final Inject command is a secure-frame plaintext {protocol: palladin.browser-host-ipc.v2, type: inject.forward, notAfterMonotonicNs, request}. request is the complete, unchanged palladin.inject-provider.v1 application inject message; the host unwraps it before sealing it into the extension session. notAfterMonotonicNs only narrows authorization: the host rejects expired or more than five minutes ahead values and checks it again immediately before the extension write.",
   "sessionError": "Before a session exists the host answers a session.open of any other protocol, including v1, with {protocol: palladin.browser-host-ipc.v2, type: session.error, code: unsupported-protocol} and closes. The error carries no other data and is never sent after a session is established.",

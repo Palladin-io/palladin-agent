@@ -5,6 +5,7 @@ use palladin_crypto::{XWingKeyPair, xwing_encapsulate_deterministic};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::framing::MAX_FRAME_BYTES;
 use crate::local_transport::{
     self, LOCAL_TRANSPORT_PROTOCOL, LocalClientHandshake, LocalSecureFrame, LocalSessionError,
     accept_local_client_with,
@@ -89,11 +90,20 @@ fn implementation_matches_both_contracts() {
         assert_eq!(contract["sessionSuite"], SESSION_SUITE);
         assert_eq!(contract["kemPublicKeyBytes"], 1216);
         assert_eq!(contract["kemCiphertextBytes"], 1120);
-        assert_eq!(
-            contract["secureFrames"]["maximumPlaintextBytes"],
-            MAX_SECURE_PLAINTEXT_BYTES
-        );
     }
+    assert_eq!(
+        extension["secureFrames"]["maximumPlaintextBytes"],
+        MAX_SECURE_PLAINTEXT_BYTES
+    );
+    assert_eq!(
+        extension["secureFrames"]["maximumFrameBytes"],
+        MAX_FRAME_BYTES
+    );
+    assert_eq!(
+        ipc["secureFrames"]["maximumPlaintextBytes"],
+        local_transport::MAX_LOCAL_PLAINTEXT_BYTES
+    );
+    assert_eq!(ipc["maximumFrameBytes"], MAX_FRAME_BYTES);
     let host_key = &extension["hostSigningKey"];
     assert_eq!(host_key["signatureSuiteId"], HOST_SIGNATURE_SUITE);
     assert_eq!(host_key["keyKind"], 8);
@@ -453,4 +463,63 @@ fn frame_negative_vectors_fail_closed_on_a_fresh_vector_session() {
             item["name"]
         );
     }
+}
+
+// A JSON string of `bytes` serialized bytes: the quotes plus `bytes - 2` ASCII characters.
+fn plaintext_of(bytes: usize) -> Value {
+    Value::String("a".repeat(bytes - 2))
+}
+
+#[test]
+fn largest_secure_frames_fit_the_outer_frame_with_a_20_digit_sequence() {
+    let shared = [7_u8; 32];
+    let mut host = secure_transport::session_from_vector("session", &shared, b"transcript", false);
+    host.set_send_sequence_for_test(10_u64.pow(19));
+    let frame = host
+        .seal(&plaintext_of(MAX_SECURE_PLAINTEXT_BYTES))
+        .expect("maximum extension plaintext");
+    assert_eq!(frame.sequence.len(), 20);
+    assert!(serde_json::to_vec(&frame).expect("frame").len() <= MAX_FRAME_BYTES);
+    assert_eq!(
+        host.seal(&plaintext_of(MAX_SECURE_PLAINTEXT_BYTES + 1))
+            .err(),
+        Some(SecureTransportError::InvalidMessage)
+    );
+
+    let mut client = local_transport::session_from_vector("session", &shared, b"transcript", true);
+    client.set_send_sequence_for_test(10_u64.pow(19));
+    let frame = client
+        .seal(&plaintext_of(local_transport::MAX_LOCAL_PLAINTEXT_BYTES))
+        .expect("maximum IPC plaintext");
+    assert_eq!(frame.sequence.len(), 20);
+    assert!(serde_json::to_vec(&frame).expect("frame").len() <= MAX_FRAME_BYTES);
+    assert_eq!(
+        client
+            .seal(&plaintext_of(
+                local_transport::MAX_LOCAL_PLAINTEXT_BYTES + 1
+            ))
+            .err(),
+        Some(SecureTransportError::InvalidMessage)
+    );
+}
+
+#[test]
+fn readers_reject_ciphertext_above_the_channel_bound() {
+    let oversized = |max: usize| URL_SAFE_NO_PAD.encode(vec![0_u8; max + 17]);
+    assert_eq!(
+        secure_transport::decode_frame_ciphertext(
+            &oversized(MAX_SECURE_PLAINTEXT_BYTES),
+            MAX_SECURE_PLAINTEXT_BYTES
+        )
+        .err(),
+        Some(SecureTransportError::InvalidFrame)
+    );
+    assert_eq!(
+        secure_transport::decode_frame_ciphertext(
+            &oversized(local_transport::MAX_LOCAL_PLAINTEXT_BYTES),
+            local_transport::MAX_LOCAL_PLAINTEXT_BYTES
+        )
+        .err(),
+        Some(SecureTransportError::InvalidFrame)
+    );
 }

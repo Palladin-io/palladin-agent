@@ -2,7 +2,7 @@
 
 Byte-identical vendored copy of `contracts/inject-provider/v2` from the public
 [palladin-protocol](https://github.com/Palladin-io/palladin-protocol) repository
-(commit `d8b947a00afc0822c2c9039a0c9ebd2250cad030`). That repository is the
+(commit `5898579f2053d84da759070cb9a39e0fda3736c1`). That repository is the
 normative specification; do not edit these files, replace them only from a new
 upstream commit.
 

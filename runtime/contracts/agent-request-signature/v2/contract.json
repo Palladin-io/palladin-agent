@@ -42,13 +42,14 @@
     "rule": "Accepted only while the subject's current signing key is palladin-ed25519-v1. It carries no domain, version, suite or subject."
   },
   "verification": [
+    "0. X-Agent-Timestamp must be unsigned decimal seconds without leading zeroes and X-Agent-Nonce canonical padded standard base64 of exactly 16 bytes: malformed-header, before any signature or replay check.",
     "1. The signing key is the subject's current key from authoritative state, never from headers.",
     "2. Without X-Agent-Signature-Version the request uses the unversioned format: legacy-format-rejected when the current key is not palladin-ed25519-v1.",
     "3. A version other than 2: unsupported-version.",
     "4. Version 2 with a current key that is not the hybrid key: key-role.",
     "5. X-Agent-Signature-Suite differs from the current key's suite: suite-mismatch.",
     "6. Signature-suite v1 verification with the current key as both publication and pinned anchor, the request context and the transcript: its error codes (malformed-signature, verification-failed).",
-    "7. Timestamp window and nonce replay checks."
+    "7. Timestamp window and nonce replay: |now - timestamp| greater than the verifier's clock-skew window is timestamp-out-of-window (a verifier may check it before step 6); a nonce already accepted for the same subject within the window is nonce-replayed. A nonce is recorded only after a valid signature, per subject."
   ],
   "successor": {
     "fields": ["signatureSuiteId", "keyVersion", "publicKey", "continuitySignature"],
@@ -57,7 +58,8 @@
     "subject": "The Agent id for a rotation of an enrolled Agent; the pairing id for browser pairing (agent-pairing v2 startFields signingKey). A proof never transfers between subjects.",
     "continuitySignature": "Ed25519 by the Agent's Ed25519 key over the continuity statement, canonical unpadded base64url of 64 bytes",
     "verification": [
-      "1. signatureSuiteId must be palladin-ed25519-mldsa65-v1 and keyVersion 2: unsupported-successor.",
+      "0. Exactly the listed fields, none missing and none added: malformed-publication.",
+    "1. signatureSuiteId must be palladin-ed25519-mldsa65-v1 and keyVersion 2: unsupported-successor.",
       "2. publicKey must be canonical unpadded base64url of exactly 1984 bytes: malformed-publication.",
       "3. The Ed25519 component (the last 32 bytes) must differ from the Ed25519 key: reused-ed25519.",
       "4. continuitySignature must be canonical unpadded base64url of 64 bytes: malformed-continuity.",
@@ -76,6 +78,9 @@
     "malformed-publication",
     "reused-ed25519",
     "malformed-continuity",
-    "invalid-continuity"
+    "invalid-continuity",
+    "timestamp-out-of-window",
+    "nonce-replayed",
+    "malformed-header"
   ]
 }

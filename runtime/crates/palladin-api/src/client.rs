@@ -1541,6 +1541,22 @@ mod tests {
         );
         assert_eq!(payload["signingKey"]["keyVersion"], 2);
         assert_eq!(payload["signingKey"]["publicKey"], publication.public_key);
+        let mut successor_fields = payload["signingKey"]
+            .as_object()
+            .expect("successor")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        successor_fields.sort_unstable();
+        assert_eq!(
+            successor_fields,
+            [
+                "continuitySignature",
+                "keyVersion",
+                "publicKey",
+                "signatureSuiteId"
+            ]
+        );
         let pairing_uuid = uuid::Uuid::parse_str(pairing_id).expect("pairing id");
         let continuity = URL_SAFE_NO_PAD
             .decode(
@@ -1566,6 +1582,15 @@ mod tests {
             .parse::<u64>()
             .expect("timestamp");
         let nonce = header_value(headers, "x-agent-nonce");
+        // agent-request-signature v2 step 0: plain decimal seconds and canonical padded base64
+        // of exactly 16 bytes, or the backend rejects the header before any signature check.
+        assert_eq!(
+            header_value(headers, "x-agent-timestamp"),
+            timestamp.to_string()
+        );
+        let nonce_bytes = STANDARD.decode(nonce).expect("nonce");
+        assert_eq!(nonce_bytes.len(), 16);
+        assert_eq!(STANDARD.encode(&nonce_bytes), nonce);
         assert_eq!(header_value(headers, "x-agent-signature-version"), "2");
         assert_eq!(
             header_value(headers, "x-agent-signature-suite"),

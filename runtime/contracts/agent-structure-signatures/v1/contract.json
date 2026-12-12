@@ -64,7 +64,7 @@
       "rewrap": "A re-wrap by an Agent whose current key is hybrid is a v3 submission even when the stored submission is v1 or v2. Identity and encodedPayload stay byte-identical; the schema may move from v1 or v2 to v3 but never back."
     },
     "encryptedReason": {
-      "fields": "The EncryptedReason envelope plus top-level signatureSuiteId (string) and agentSigningKeyVersion (JSON integer, 1 to 4294967295). Both are present or both are absent; their absence is the frozen Ed25519 format.",
+      "fields": "The EncryptedReason envelope plus top-level signatureSuiteId (string) and agentSigningKeyVersion (JSON integer, 1 to 4294967295). Both are present or both are absent; their absence is the frozen Ed25519 format, and exactly one of them present fails as malformed-signature before the transcript is built.",
       "addedFields": [
         "signatureSuiteId",
         "agentSigningKeyVersion"
@@ -86,6 +86,7 @@
       "context": "PLDNV2SIG:AGENT-ENCRYPTION-KEY-ROTATION:",
       "transcript": "ASCII(context) || u16be(protocolVersion) || u16be(len(signatureSuiteId)) || ASCII(signatureSuiteId) || u32be(signingKeyVersion) || agentId[16] || previousFingerprint[32] || u16be(len(nextWrapperSuiteId)) || ASCII(nextWrapperSuiteId) || nextFingerprint[32]",
       "transcriptParts": "agentId is the authenticated Agent id (RFC 9562 byte order); the fingerprints are key-wrapper v1 recipient fingerprints of key kind agent-encryption for the current and the next encryption key. signingKeyVersion is the pinned signing key version.",
+      "requestFieldsRule": "A request has exactly requestFields, without signatureSuiteId in the frozen format; a missing or unknown field fails as malformed-signature before the transcript is built.",
       "frozenStatement": "ASCII(palladin.agent-encryption-key-rotation.v1) || 0x00 || u16be(protocolVersion) || agentId[16] || previousFingerprint[32] || u16be(len(nextWrapperSuiteId)) || ASCII(nextWrapperSuiteId) || nextFingerprint[32], Ed25519; the request has no signatureSuiteId"
     }
   },

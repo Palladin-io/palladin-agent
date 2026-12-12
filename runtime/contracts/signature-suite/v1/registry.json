@@ -63,7 +63,8 @@
     "fields": [
       { "name": "signatureSuiteId", "type": "registered suite id", "rule": "inside the signed transcript of every new structure" },
       { "name": "signature", "type": "base64url-bytes", "rule": "exact suite signatureBytes" }
-    ]
+    ],
+    "exactFields": "A missing or unknown envelope field fails as malformed-signature before the suite is resolved."
   },
   "rules": [
     "The verification suite is the suite of the pinned signing key publication, never the signatureSuiteId claimed by the envelope; a mismatch fails as suite-mismatch.",
