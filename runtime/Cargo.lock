@@ -2019,7 +2019,7 @@ dependencies = [
 [[package]]
 name = "palladin-crypto"
 version = "0.19.0-rc.1"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=0a8333be48ea91b427e8a462fb0261377a67b8c0#0a8333be48ea91b427e8a462fb0261377a67b8c0"
+source = "git+https://github.com/Palladin-io/palladin-crypto?rev=ef7b2b34a98e698317ef1e6f5a04409983d1260e#ef7b2b34a98e698317ef1e6f5a04409983d1260e"
 dependencies = [
  "base64",
  "bip39",
@@ -2055,7 +2055,7 @@ dependencies = [
 [[package]]
 name = "palladin-crypto-primitives"
 version = "0.19.0-rc.1"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=0a8333be48ea91b427e8a462fb0261377a67b8c0#0a8333be48ea91b427e8a462fb0261377a67b8c0"
+source = "git+https://github.com/Palladin-io/palladin-crypto?rev=ef7b2b34a98e698317ef1e6f5a04409983d1260e#ef7b2b34a98e698317ef1e6f5a04409983d1260e"
 dependencies = [
  "argon2",
  "bip39",
@@ -2195,7 +2195,7 @@ dependencies = [
 [[package]]
 name = "palladin-mldsa"
 version = "0.19.0-rc.1"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=0a8333be48ea91b427e8a462fb0261377a67b8c0#0a8333be48ea91b427e8a462fb0261377a67b8c0"
+source = "git+https://github.com/Palladin-io/palladin-crypto?rev=ef7b2b34a98e698317ef1e6f5a04409983d1260e#ef7b2b34a98e698317ef1e6f5a04409983d1260e"
 dependencies = [
  "cc",
  "getrandom 0.4.3",
