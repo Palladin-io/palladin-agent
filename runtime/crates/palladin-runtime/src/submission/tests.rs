@@ -362,7 +362,6 @@ fn test_session<'a>(
         lease: lease(),
         operation,
         consumed: AtomicBool::new(false),
-        pairing_activation_id: None,
         discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
         manifest_persistence: Some(persistence),
         profile_signing: Some(AgentSigningIdentity::new(agent_signing(), None)),

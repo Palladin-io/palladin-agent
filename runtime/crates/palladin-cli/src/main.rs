@@ -5,9 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use palladin_api::{
-    AgentPairingStatus, CredentialMethod, ReportCredentialStaleInput, StaleReasonCode,
-};
+use palladin_api::{CredentialMethod, ReportCredentialStaleInput, StaleReasonCode};
 use palladin_browser_bridge::{InjectionFormDefinition, ProviderId};
 use palladin_cli::args::{
     AgentsCommand, BrowserCommand, CharacterClassArg, Cli, Commands, ConnectArgs, ExecArgs,
@@ -69,7 +67,6 @@ use palladin_windows_broker::BrokerSecretStore;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const EXIT_FAILURE: u8 = 1;
@@ -219,7 +216,6 @@ async fn main() -> ExitCode {
         }
         Commands::PairAgent(args) => pair_agent(&service, cli.id.as_deref(), args).await,
         Commands::Status => status(&service, cli.id.as_deref(), runtime_storage_tier).await,
-        Commands::Pair => pair(&service, cli.id.as_deref()).await,
         Commands::Disconnect { purge, confirm } => disconnect(
             &service,
             cli.id.as_deref(),
@@ -788,7 +784,6 @@ const fn environment_requirement(command: &Commands) -> EnvironmentRequirement {
         | Commands::Connect(_)
         | Commands::PairAgent(_)
         | Commands::Status
-        | Commands::Pair
         | Commands::Disconnect { .. }
         | Commands::Search(_)
         | Commands::Get(_)
@@ -1185,105 +1180,6 @@ async fn status(
     ));
     emit_output(render_encryption_key_migration(outcome.encryption_key));
     exit_code
-}
-
-async fn pair(service: &RuntimeService<RuntimeSecretStore>, profile: Option<&str>) -> ExitCode {
-    let hostname = match operating_system_hostname() {
-        Ok(hostname) => hostname,
-        Err(error) => return fail(error),
-    };
-    let connection = match OperationConnection::new() {
-        Ok(connection) => connection,
-        Err(error) => return fail(&error.to_string()),
-    };
-    let activation_id = match pairing_activation_id() {
-        Ok(activation_id) => activation_id,
-        Err(error) => return fail(&error.to_string()),
-    };
-    let mut session = match service
-        .open_session(
-            profile,
-            &hostname,
-            &connection,
-            OperationDescriptor::PairVaults {
-                activation_id: activation_id.clone(),
-            },
-        )
-        .await
-    {
-        Ok(session) => session,
-        Err(error) => return fail(&error.to_string()),
-    };
-    let candidate = match session.create_pairing_activation(&activation_id).await {
-        Ok(candidate) => candidate,
-        Err(error) => return fail(&error.to_string()),
-    };
-    println!(
-        "Pairing activation: {}",
-        palladin_core::terminal::shorten_identifier(&activation_id)
-    );
-    println!(
-        "Verification code: {}",
-        candidate.short_authentication_string()
-    );
-    println!("Approve the matching code in Palladin. Waiting for confirmation...");
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let response = match session.get_pairing_status(&activation_id).await {
-            Ok(response) => response,
-            Err(RuntimeError::OperationAuthorizationExpired) => {
-                drop(session);
-                let renewed = match service
-                    .open_session(
-                        profile,
-                        &hostname,
-                        &connection,
-                        OperationDescriptor::PairVaults {
-                            activation_id: activation_id.clone(),
-                        },
-                    )
-                    .await
-                {
-                    Ok(session) => session,
-                    Err(error) => return fail(&error.to_string()),
-                };
-                if let Err(error) = renewed.resume_pairing_polling(&activation_id) {
-                    return fail(&error.to_string());
-                }
-                session = renewed;
-                continue;
-            }
-            Err(error) => return fail(&error.to_string()),
-        };
-        if response.status == AgentPairingStatus::Pending {
-            continue;
-        }
-        let confirmed =
-            match candidate.confirm_from_relay(response, time::OffsetDateTime::now_utc()) {
-                Ok(confirmed) => confirmed,
-                Err(error) => return fail(&error.to_string()),
-            };
-        drop(session);
-        let config =
-            match service.persist_pairing_anchors(profile, &hostname, &connection, confirmed) {
-                Ok(config) => config,
-                Err(error) => return fail(&error.to_string()),
-            };
-        println!(
-            "Pairing complete: {} vault(s) trusted.",
-            config.vault_trust_anchors.len()
-        );
-        return ExitCode::SUCCESS;
-    }
-}
-
-fn pairing_activation_id() -> Result<String, RuntimeError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| RuntimeError::RandomGenerationFailed)?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(Uuid::from_bytes(bytes).to_string())
 }
 
 async fn search(

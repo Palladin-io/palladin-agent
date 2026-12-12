@@ -17,10 +17,9 @@ use thiserror::Error;
 
 use crate::types::{
     AgentDiscoveryDeltaBody, AgentDiscoverySnapshotBody, AgentEncryptionKeyStatus,
-    AgentRegistrationResult, AgentSigningKeyStatus, CreatePairingActivationBody, CredentialAccess,
-    CredentialRequestBody, EncryptionKeyRotationBody, GetCredentialOptions, RegistrationBody,
-    ReportCredentialStaleInput, SigningKeyPublicationBody, SigningKeyRotationBody,
-    StaleRequestBody, StartBrowserPairingBody,
+    AgentRegistrationResult, AgentSigningKeyStatus, CredentialAccess, CredentialRequestBody,
+    EncryptionKeyRotationBody, GetCredentialOptions, RegistrationBody, ReportCredentialStaleInput,
+    SigningKeyPublicationBody, SigningKeyRotationBody, StaleRequestBody, StartBrowserPairingBody,
 };
 use palladin_crypto::agent_request::{
     REQUEST_SIGNATURE_VERSION, generate_nonce_base64, sign_request, sign_request_v2,
@@ -358,6 +357,7 @@ impl ApiClient {
         name: Option<&str>,
         agent_type: Option<&str>,
         signing_public_key: Option<&[u8; 32]>,
+        encryption_key: Option<&EncryptionIdentity>,
     ) -> Result<AgentRegistrationResult, ApiError> {
         let mut extra = Vec::new();
         if let Some(name) = name {
@@ -368,6 +368,14 @@ impl ApiClient {
         }
         if let Some(public_key) = signing_public_key {
             extra.push(("X-Agent-Signing-Key", header(&STANDARD.encode(public_key))?));
+        }
+        // An unknown Agent is enrolled only with an X-Wing key whose fingerprint is `X-Agent-Key`.
+        if let Some(key) = encryption_key.filter(|key| key.is_current_suite()) {
+            extra.push(("X-Agent-Encryption-Key-Suite", header(key.suite_id())?));
+            extra.push((
+                "X-Agent-Encryption-Key",
+                header(&STANDARD.encode(key.public_key()))?,
+            ));
         }
 
         let response = match self.send(Method::GET, "/api/agent/me", None, &extra).await {
@@ -573,35 +581,6 @@ impl ApiClient {
             .send(Method::GET, "/api/agent/encryption-key", None, &[])
             .await?;
         decode_bounded_success_with_limit(response, MAX_PAIRING_RESPONSE_BYTES).await
-    }
-
-    pub async fn create_pairing_activation(
-        &self,
-        activation_id: &str,
-    ) -> Result<crate::AgentPairingActivationResponse, ApiError> {
-        let body = serde_json::to_vec(&CreatePairingActivationBody { activation_id })
-            .map_err(|_| ApiError::InvalidInput)?;
-        let response = self
-            .send(
-                Method::POST,
-                "/api/agent/pairing/activations",
-                Some(body),
-                &[("X-Palladin-Vault-Protocol", HeaderValue::from_static("2"))],
-            )
-            .await?;
-        decode_bounded_success(response).await
-    }
-
-    pub async fn get_pairing_status(
-        &self,
-        activation_id: &str,
-    ) -> Result<crate::AgentPairingStatusResponse, ApiError> {
-        let path = format!(
-            "/api/agent/pairing/activations/{}",
-            encode_component(activation_id)
-        );
-        let response = self.send(Method::GET, &path, None, &[]).await?;
-        decode_bounded_success(response).await
     }
 
     pub async fn get_form_discovery_map(
@@ -1665,32 +1644,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pairing_client_sends_protocol_gate_and_decodes_fail_closed_status() {
-        let activation = r#"{"activationId":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa","organizationId":"11111111-1111-4111-8111-111111111111","agentId":"55555555-5555-4555-8555-555555555555","agentAccessEpoch":3,"agentX25519Fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","agentEd25519Fingerprint":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","expiresAt":"2026-07-26T19:00:00Z","candidateManifests":[]}"#;
-        let status = r#"{"activationId":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa","status":"confirmed","expiresAt":"2026-07-26T19:00:00Z","confirmedPairingDigest":"ccccccccccccccccccccccccccccccccccccccccccc"}"#;
-        let (host, requests) = response_server(vec![(200, activation), (200, status)]).await;
-        let api = client(&host, vec![7; 32], Duration::from_secs(1));
-        let created = api
-            .create_pairing_activation("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
-            .await
-            .expect("activation");
-        assert_eq!(created.agent_access_epoch, 3);
-        let polled = api
-            .get_pairing_status("aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa")
-            .await
-            .expect("status");
-        assert_eq!(polled.status, crate::AgentPairingStatus::Confirmed);
-        let requests = requests.lock().expect("requests");
-        assert!(requests[0].contains("x-palladin-vault-protocol: 2"));
-        assert!(
-            requests[0].ends_with(r#"{"activationId":"aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"}"#)
-        );
-        assert!(requests[1].starts_with(
-            "GET /api/agent/pairing/activations/aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa HTTP/1.1"
-        ));
-    }
-
-    #[tokio::test]
     async fn discovery_sync_sends_frozen_headers_and_decodes_exact_pages() {
         let snapshot = r#"{"snapshotBaseSequence":"12","items":[{"entryId":"33333333-3333-4333-8333-333333333333","kind":"head","agentDiscoveryRevision":"7","agentDiscovery":{"descriptor":{"protocolVersion":2,"cryptoSuiteId":"palladin-vault-xchacha-v1","purpose":"agentDiscovery","scope":{"organizationId":"11111111-1111-4111-8111-111111111111","vaultId":"22222222-2222-4222-8222-222222222222","entryId":"33333333-3333-4333-8333-333333333333","grantOrRequestId":null,"agentId":null,"memberId":null},"resourceRevision":"7","keyVersion":3,"memberKeyGeneration":5,"binding":{}},"encodedSuitePayload":"ciphertext"}}],"nextCursor":"next"}"#;
         let delta = r#"{"deltaUpperBound":"14","appliedThroughSequence":"14","items":[{"entryId":"33333333-3333-4333-8333-333333333333","kind":"tombstone","agentDiscoveryRevision":null,"agentDiscovery":null}],"continuationCursor":null}"#;
@@ -1947,24 +1900,6 @@ mod tests {
     async fn protocol_control_responses_enforce_the_response_byte_budget() {
         let oversized = Box::leak("x".repeat(MAX_BOUNDED_RESPONSE_BYTES + 1).into_boxed_str());
         let (host, _) = response_server(vec![(200, oversized)]).await;
-        let api = client(&host, vec![18; 32], Duration::from_secs(2));
-        assert_eq!(
-            api.create_pairing_activation("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-                .await
-                .expect_err("oversized pairing activation"),
-            ApiError::SizeLimitExceeded
-        );
-
-        let (host, _) = response_server(vec![(200, oversized)]).await;
-        let api = client(&host, vec![19; 32], Duration::from_secs(2));
-        assert_eq!(
-            api.get_pairing_status("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
-                .await
-                .expect_err("oversized pairing status"),
-            ApiError::SizeLimitExceeded
-        );
-
-        let (host, _) = response_server(vec![(200, oversized)]).await;
         let api = client(&host, vec![20; 32], Duration::from_secs(2));
         assert_eq!(
             api.get_grant_status("vault", "grant")
@@ -1994,7 +1929,7 @@ mod tests {
             vec![10; 32],
             Duration::from_millis(20),
         )
-        .register_agent(None, None, None)
+        .register_agent(None, None, None, None)
         .await
         .expect("clean transport result");
         assert_eq!(
@@ -2006,7 +1941,7 @@ mod tests {
 
         let (host, _) = response_server(vec![(503, ""), (503, ""), (503, "")]).await;
         let http_result = client(&host, vec![11; 32], Duration::from_secs(1))
-            .register_agent(None, None, None)
+            .register_agent(None, None, None, None)
             .await
             .expect("clean HTTP result");
         assert_eq!(

@@ -31,7 +31,7 @@ The npm package is a small Node.js dispatcher. It never reads, receives, or stor
 The native runtime keeps these concepts separate:
 
 - an API key belongs to the organization and may be shared by multiple Agents;
-- every Agent has its own `agentId`, X25519 private key, and Ed25519 private key;
+- every Agent has its own `agentId`, X-Wing encryption private key, and Ed25519 private key;
 - public profile files contain only the API host, opaque secret references, Agent ID, public keys, and integrity commitments/signatures.
 
 A small trust state in OS secure storage commits the complete public registry. Each profile config is committed by the registry and signed by that Agent's signing key: Ed25519, or the hybrid Ed25519 + ML-DSA-65 key once the Agent has registered it (profile schema 4). The runtime verifies this chain before reading any Agent private key or organization API key. Public recovery metadata cannot authorize a secret deletion unless its digest is pinned by an in-progress secure-store transition.
@@ -191,7 +191,7 @@ API keys in argv or environment variables are rejected. Connecting a second prof
 | `palladin mcp serve` | Serve Palladin tools over MCP stdio. |
 | `palladin security upgrade` | Explicitly migrate pre-production schema v2 state and secret slots to integrity-bound schema v3. |
 | `palladin security legacy-status` | Inspect legacy TypeScript state without opening config or private-key contents. |
-| `palladin security legacy-cutover --confirm-pre-production-reset` | In a dev build, archive legacy TypeScript profiles and generate fresh native X25519/Ed25519 identities. |
+| `palladin security legacy-cutover --confirm-pre-production-reset` | In a dev build, archive legacy TypeScript profiles and generate fresh native X-Wing/Ed25519 identities. |
 | `palladin security legacy-cleanup <cutoverId> --confirm` | In a dev build, delete the archived TypeScript files and exact legacy OS credential entries after every fresh Agent is enrolled. |
 | `palladin purge --confirm` | Explicitly remove native profiles and their known secret slots in standalone tiers; Linux Hardened requires the root-owned administrative purge. |
 
@@ -199,7 +199,7 @@ API keys in argv or environment variables are rejected. Connecting a second prof
 
 Legacy TypeScript builds stored an organization API key in plaintext `config.json` and could store exportable Agent keys in Login Keychain, Credential Manager, Secret Service, environment variables, or `0600` files. Treat every identity and organization key used by those builds as potentially exposed.
 
-The native cutover does not import any old private key, API key, `agentId`, host, grant, or config value. It reads only bounded registry metadata and filesystem metadata, atomically archives `.palladin` or the earlier `.claw-vault` root, and creates a fresh X25519/Ed25519 identity for every validated profile alias. Unknown files, links, unsafe permissions, ambiguous roots, malformed registries, and alias collisions fail before cleanup.
+The native cutover does not import any old private key, API key, `agentId`, host, grant, or config value. It reads only bounded registry metadata and filesystem metadata, atomically archives `.palladin` or the earlier `.claw-vault` root, and creates a fresh X-Wing/Ed25519 identity for every validated profile alias. Unknown files, links, unsafe permissions, ambiguous roots, malformed registries, and alias collisions fail before cleanup.
 
 This workflow is intentionally available only in pre-production/dev builds:
 
@@ -276,7 +276,7 @@ substitute a method that was not granted.
 
 GRANULAR delivery opens one exact per-Entry grant envelope. FULL delivery instead receives one
 `AgentWrappedVaultKey` for the grant together with the requested Entry's current encrypted key and
-MemberSecret. The complete 32-byte Vault key is sealed to this Agent's X25519 identity and bound to
+MemberSecret. The complete 32-byte Vault key is sealed to this Agent's encryption key and bound to
 the Organization, Vault, Grant, Agent access epoch, recipient key version/fingerprint and Vault-key
 version. It is opened only inside the native Rust crypto boundary, zeroized after deriving the Entry
 key, and never crosses into the Node launcher, MCP result, child process or browser extension.

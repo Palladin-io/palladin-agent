@@ -312,9 +312,9 @@ async fn explicit_profile_purge_preserves_shared_organization_key_until_last_age
         .purge_profile(Some("first"), "fixture-host", &operation_connection())
         .expect("purge default profile");
     assert_eq!(removed.identity_id, first.identity_id);
-    assert!(!store.contains(&first.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(!store.contains(&first.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(!store.contains(&first.identity_id, SecretSlot::Ed25519SecretKey));
-    assert!(store.contains(&second.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&second.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&second.identity_id, SecretSlot::Ed25519SecretKey));
     assert!(store.contains(&organization_id, SecretSlot::OrganizationApiKey));
     assert!(store.contains(TRUST_OWNER, SecretSlot::VersionPolicyTrustStateV1));
@@ -353,7 +353,7 @@ fn trust_state_reads_n_minus_one_writes_n_and_future_schema_fails_without_mutati
     let service = service(root.path(), store.clone());
     service.registry().expect("bootstrap");
     let profile = service.create_profile("build", None).expect("profile");
-    let encryption_before = store.secret(&profile.identity_id, SecretSlot::X25519PrivateKey);
+    let encryption_before = store.secret(&profile.identity_id, SecretSlot::EncryptionKeyV4);
     let signing_before = store.secret(&profile.identity_id, SecretSlot::Ed25519SecretKey);
 
     let mut previous: serde_json::Value =
@@ -378,10 +378,10 @@ fn trust_state_reads_n_minus_one_writes_n_and_future_schema_fails_without_mutati
         serde_json::from_slice(&store.secret(TRUST_OWNER, SecretSlot::IntegrityTrustStateV1))
             .expect("current trust JSON");
     assert_eq!(current["trust_schema_version"], serde_json::json!(2));
-    assert!(store.contains(&profile.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&profile.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&profile.identity_id, SecretSlot::Ed25519SecretKey));
     assert!(
-        store.secret(&profile.identity_id, SecretSlot::X25519PrivateKey) == encryption_before,
+        store.secret(&profile.identity_id, SecretSlot::EncryptionKeyV4) == encryption_before,
         "trust migration must preserve the existing X25519 slot bytes"
     );
     assert!(
@@ -407,7 +407,7 @@ fn trust_state_reads_n_minus_one_writes_n_and_future_schema_fails_without_mutati
         std::fs::read(root.path().join("registry.json")).expect("registry after rejection"),
         registry_before
     );
-    assert!(store.contains(&profile.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&profile.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&profile.identity_id, SecretSlot::Ed25519SecretKey));
 }
 
@@ -542,7 +542,7 @@ fn rename_changes_only_alias_and_partial_delete_is_recoverable() {
     service.rename_profile("first", "renamed").expect("rename");
     let renamed = service.resolve_profile(Some("renamed")).expect("renamed");
     assert_eq!(renamed.identity_id, first.identity_id);
-    assert!(store.contains(&first.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&first.identity_id, SecretSlot::EncryptionKeyV4));
 
     service
         .set_default_profile("second")
@@ -555,7 +555,7 @@ fn rename_changes_only_alias_and_partial_delete_is_recoverable() {
     );
     let registry = service.repository().load_registry().expect("registry");
     assert!(!registry.agents.iter().any(|agent| agent.name == "renamed"));
-    assert!(!store.contains(&first.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(!store.contains(&first.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&first.identity_id, SecretSlot::Ed25519SecretKey));
     assert!(service.integrity_recovery_pending());
 
@@ -573,7 +573,7 @@ fn failed_identity_creation_keeps_a_durable_cleanup_record_until_recovered() {
     let store = MemoryStore::default();
     let service = service(root.path(), store.clone());
     store.fail_set(SecretSlot::Ed25519SecretKey);
-    store.fail_delete_slot(SecretSlot::X25519PrivateKey);
+    store.fail_delete_slot(SecretSlot::EncryptionKeyV4);
 
     assert!(service.create_profile("broken", None).is_err());
     assert_eq!(
@@ -585,14 +585,14 @@ fn failed_identity_creation_keeps_a_durable_cleanup_record_until_recovered() {
             .len(),
         0
     );
-    assert_eq!(store.count_slot(SecretSlot::X25519PrivateKey), 1);
+    assert_eq!(store.count_slot(SecretSlot::EncryptionKeyV4), 1);
     assert!(service.integrity_recovery_pending());
 
     store.clear_failure();
     service
         .recover_pending_operations()
         .expect("recover creation");
-    assert_eq!(store.count_slot(SecretSlot::X25519PrivateKey), 0);
+    assert_eq!(store.count_slot(SecretSlot::EncryptionKeyV4), 0);
     assert_eq!(store.count_slot(SecretSlot::Ed25519SecretKey), 0);
     assert!(!service.integrity_recovery_pending());
 }
@@ -859,7 +859,7 @@ fn an_unpinned_public_journal_can_never_authorize_secret_deletion() {
     service
         .registry()
         .expect("committed state ignores forged journal");
-    assert!(store.contains(&profile.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&profile.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(
         !store
             .operations()
@@ -1127,7 +1127,7 @@ async fn explicit_purge_removes_native_shared_and_identity_slots() {
         .purge("fixture-host", &operation_connection())
         .expect("purge");
     assert_eq!(store.count_slot(SecretSlot::OrganizationApiKey), 0);
-    assert_eq!(store.count_slot(SecretSlot::X25519PrivateKey), 0);
+    assert_eq!(store.count_slot(SecretSlot::EncryptionKeyV4), 0);
     assert_eq!(store.count_slot(SecretSlot::Ed25519SecretKey), 0);
     assert!(!store.contains(TRUST_OWNER, SecretSlot::VersionPolicyTrustStateV1));
     assert!(!store.contains(
@@ -1151,7 +1151,7 @@ fn purge_rejects_unexpected_public_artifacts_before_any_secret_deletion() {
             .purge("fixture-host", &operation_connection())
             .is_err()
     );
-    assert!(store.contains(&profile.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&profile.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&profile.identity_id, SecretSlot::Ed25519SecretKey));
     assert!(
         !store
@@ -1172,13 +1172,13 @@ fn purge_recovery_preflights_again_before_replaying_any_mutation() {
     let store = MemoryStore::default();
     let service = service(root.path(), store.clone());
     let profile = service.create_profile("build", None).expect("profile");
-    store.fail_delete(&profile.identity_id, SecretSlot::X25519PrivateKey);
+    store.fail_delete(&profile.identity_id, SecretSlot::EncryptionKeyV4);
     assert!(
         service
             .purge("fixture-host", &operation_connection())
             .is_err()
     );
-    assert!(store.contains(&profile.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&profile.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&profile.identity_id, SecretSlot::Ed25519SecretKey));
 
     write_private_fixture(&root.path().join("unexpected.txt"), b"preserve after crash");
@@ -1191,7 +1191,7 @@ fn purge_recovery_preflights_again_before_replaying_any_mutation() {
         std::fs::read(root.path().join("registry.json")).expect("registry after replay rejection"),
         registry_before
     );
-    assert!(store.contains(&profile.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(store.contains(&profile.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&profile.identity_id, SecretSlot::Ed25519SecretKey));
     assert_eq!(
         std::fs::read(root.path().join("unexpected.txt")).expect("unexpected artifact"),
@@ -1226,7 +1226,7 @@ async fn partial_purge_is_journaled_and_retried_before_public_data_is_removed() 
             .purge("fixture-host", &operation_connection())
             .is_err()
     );
-    assert!(!store.contains(&profile.identity_id, SecretSlot::X25519PrivateKey));
+    assert!(!store.contains(&profile.identity_id, SecretSlot::EncryptionKeyV4));
     assert!(store.contains(&profile.identity_id, SecretSlot::Ed25519SecretKey));
     assert!(service.integrity_recovery_pending());
     assert!(root_path.exists());
@@ -1234,7 +1234,7 @@ async fn partial_purge_is_journaled_and_retried_before_public_data_is_removed() 
     store.clear_failure();
     service.recover_pending_operations().expect("recover purge");
     assert_eq!(store.count_slot(SecretSlot::OrganizationApiKey), 0);
-    assert_eq!(store.count_slot(SecretSlot::X25519PrivateKey), 0);
+    assert_eq!(store.count_slot(SecretSlot::EncryptionKeyV4), 0);
     assert_eq!(store.count_slot(SecretSlot::Ed25519SecretKey), 0);
     assert!(!root_path.exists());
 }
@@ -1363,7 +1363,7 @@ async fn typescript_cutover_creates_fresh_profiles_and_resumes_cleanup_without_r
     let archive = home.path().join(".palladin-typescript-legacy");
     assert!(archive.join("agents/Default/config.json").is_file());
     assert_eq!(runtime.registry().expect("registry").default, "default");
-    assert_eq!(store.count_slot(SecretSlot::X25519PrivateKey), 2);
+    assert_eq!(store.count_slot(SecretSlot::EncryptionKeyV4), 2);
     assert_eq!(store.count_slot(SecretSlot::Ed25519SecretKey), 2);
     assert_eq!(store.count_slot(SecretSlot::OrganizationApiKey), 0);
     assert!(store.operations().iter().all(|operation| !matches!(
@@ -1540,7 +1540,7 @@ fn interrupted_typescript_cutover_restarts_with_the_same_plan_and_fresh_identity
     assert!(first.cutover_legacy_typescript(true).is_err());
     let archive = home.path().join(".palladin-typescript-legacy");
     assert!(archive.join("config.json").is_file());
-    assert_eq!(store.count_slot(SecretSlot::X25519PrivateKey), 0);
+    assert_eq!(store.count_slot(SecretSlot::EncryptionKeyV4), 0);
     assert_eq!(store.count_slot(SecretSlot::Ed25519SecretKey), 0);
 
     store.clear_failure();
@@ -1551,7 +1551,7 @@ fn interrupted_typescript_cutover_restarts_with_the_same_plan_and_fresh_identity
     assert_eq!(outcome.profiles, 1);
     assert_eq!(outcome.created, 1);
     assert_eq!(outcome.profile_names, ["default"]);
-    assert_eq!(store.count_slot(SecretSlot::X25519PrivateKey), 1);
+    assert_eq!(store.count_slot(SecretSlot::EncryptionKeyV4), 1);
     assert_eq!(store.count_slot(SecretSlot::Ed25519SecretKey), 1);
     assert!(store.operations().iter().all(|operation| !matches!(
         operation,
@@ -1992,7 +1992,8 @@ async fn generated_submission_pins_the_approver_in_signed_profile_and_never_reve
     let root = tempfile::tempdir().expect("root");
     let store = MemoryStore::default();
     let service = service(root.path(), store.clone());
-    service.create_profile("build", None).expect("profile");
+    let created = service.create_profile("build", None).expect("profile");
+    replace_with_legacy_x25519_key(&store, &created.identity_id);
     let (host, requests, _) = submission_router().await;
     service
         .connect(
@@ -2625,6 +2626,25 @@ async fn key_upgrade_router(
     (format!("http://{address}"), directory, requests)
 }
 
+/// An Agent enrolled with X25519 before CVT-690; every new profile starts with X-Wing.
+fn replace_with_legacy_x25519_key(store: &MemoryStore, identity_id: &str) -> String {
+    let legacy = X25519Identity::generate().expect("legacy key");
+    store
+        .set(
+            identity_id,
+            SecretSlot::X25519PrivateKey,
+            legacy.private_key_for_secure_storage(),
+        )
+        .expect("legacy slot");
+    store
+        .delete(identity_id, SecretSlot::EncryptionKeyV4)
+        .expect("X-Wing slot");
+    base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        legacy.public_key(),
+    )
+}
+
 #[tokio::test]
 async fn active_agent_upgrades_to_x_wing_and_deletes_the_previous_key_only_when_unused() {
     const AGENT: &str = "0c0c0c0c-0c0c-4c0c-8c0c-0c0c0c0c0c0c";
@@ -2632,6 +2652,7 @@ async fn active_agent_upgrades_to_x_wing_and_deletes_the_previous_key_only_when_
     let store = MemoryStore::default();
     let service = service(root.path(), store.clone());
     let created = service.create_profile("build", None).expect("profile");
+    let legacy_public_key = replace_with_legacy_x25519_key(&store, &created.identity_id);
     let (host, directory, requests) = key_upgrade_router(AGENT).await;
     directory
         .lock()
@@ -2657,7 +2678,7 @@ async fn active_agent_upgrades_to_x_wing_and_deletes_the_previous_key_only_when_
     // deferred without changing it, and the stored candidate is reused on retry.
     assert_eq!(
         legacy_key.config.encryption_public_key.as_deref(),
-        Some(created.encryption_public_key.as_str())
+        Some(legacy_public_key.as_str())
     );
     assert!(store.contains(&created.identity_id, SecretSlot::EncryptionKeyV4));
 
@@ -2680,7 +2701,7 @@ async fn active_agent_upgrades_to_x_wing_and_deletes_the_previous_key_only_when_
     assert_eq!(public_key(&bodies[0]), public_key(&bodies[1]));
     assert_eq!(
         upgraded.config.previous_encryption_public_key.as_deref(),
-        Some(created.encryption_public_key.as_str())
+        Some(legacy_public_key.as_str())
     );
     let current = base64::Engine::decode(
         &base64::engine::general_purpose::STANDARD,
@@ -2731,7 +2752,7 @@ async fn active_agent_upgrades_to_x_wing_and_deletes_the_previous_key_only_when_
     assert_eq!(completed.config.previous_encryption_public_key, None);
     assert_eq!(
         completed.config.registration_public_key.as_deref(),
-        Some(created.encryption_public_key.as_str())
+        Some(legacy_public_key.as_str())
     );
     assert!(!store.contains(&created.identity_id, SecretSlot::X25519PrivateKey));
     assert!(store.contains(&created.identity_id, SecretSlot::EncryptionKeyV4));
@@ -2740,8 +2761,7 @@ async fn active_agent_upgrades_to_x_wing_and_deletes_the_previous_key_only_when_
     let current = status().await.expect("current status");
     assert_eq!(current.encryption_key, EncryptionKeyMigration::Current);
     let after = requests.lock().expect("requests").clone();
-    let identifier =
-        format!("x-agent-key: {}\r\n", created.encryption_public_key).to_ascii_lowercase();
+    let identifier = format!("x-agent-key: {}\r\n", legacy_public_key).to_ascii_lowercase();
     assert!(
         after
             .iter()

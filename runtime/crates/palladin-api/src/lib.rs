@@ -13,7 +13,6 @@ pub use palladin_browser_bridge::FormDiscoveryMap;
 pub use types::{
     AgentDiscoveryDeltaResponse, AgentDiscoveryEnvelope, AgentDiscoveryEnvelopeDescriptor,
     AgentDiscoverySnapshotResponse, AgentDiscoverySyncItem, AgentEncryptionKeyStatus,
-    AgentPairingActivationResponse, AgentPairingStatus, AgentPairingStatusResponse,
     AgentRegistrationResult, AgentSigningKeyStatus, AgentVaultDiscoveryEnvelope,
     AgentVaultManifestItem, AgentVaultManifestsResponse, AgentVisibleField,
     ApprovedCredentialMethods, BrowserPairingCredentialEnvelopeResponse,
