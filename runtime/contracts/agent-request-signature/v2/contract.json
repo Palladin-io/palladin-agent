@@ -1,0 +1,86 @@
+{
+  "contract": "palladin-agent-request-signature",
+  "contractVersion": 2,
+  "status": "candidate",
+  "protocolVersion": 2,
+  "summary": "Authentication of Agent requests to the Palladin API with the hybrid Agent request signing key, the registration of that key as the successor of the Agent's Ed25519 key, and the frozen roles of both keys.",
+  "signatureSuiteContract": "signature-suite/v1",
+  "keys": {
+    "keyKind": 2,
+    "ed25519": {
+      "signatureSuiteId": "palladin-ed25519-v1",
+      "keyVersion": 1,
+      "role": "Signs the continuity statement of its hybrid successor and, only until the Agent registers that successor, the frozen formats of agent-structure-signatures/v1 (AgentEntrySubmission v1/v2, EncryptedReason without signatureSuiteId, the encryption key rotation statement v1). Never authenticates a versioned request.",
+      "retirement": "Read-only once the hybrid key is registered: it verifies the frozen objects accepted before the rotation and signs nothing new."
+    },
+    "hybrid": {
+      "signatureSuiteId": "palladin-ed25519-mldsa65-v1",
+      "keyVersion": 2,
+      "role": "Authenticates every request with format version 2, signs the Agent's local profile and every hybrid format of agent-structure-signatures/v1. Never signs a frozen Ed25519 structure.",
+      "generation": "A fresh key pair. Its Ed25519 component must differ from the Agent's Ed25519 key (RFC 10073 Section 9.3)."
+    }
+  },
+  "request": {
+    "headers": {
+      "X-Agent-Id": "subject id, informational; the verifier uses its authenticated subject",
+      "X-Agent-Timestamp": "unsigned decimal Unix seconds",
+      "X-Agent-Nonce": "canonical padded standard base64 of 16 random bytes",
+      "X-Agent-Signature-Version": "2",
+      "X-Agent-Signature-Suite": "signature suite id of the signing key",
+      "X-Agent-Signature": "canonical unpadded base64url of the exact suite signature (3373 bytes, 4498 characters)"
+    },
+    "context": "PLDNV2SIG:AGENT-REQUEST:",
+    "transcript": "UTF-8 of the lines joined by LF (0x0a), no trailing LF: context || '2', signatureSuiteId, subjectId, METHOD, pathWithQuery, timestamp, nonce, bodySha256",
+    "subjectId": "The verifier's authoritative subject: the Agent id resolved from the authenticated Agent identity, or the pairing id of a browser pairing. Lowercase 8-4-4-4-12 hexadecimal.",
+    "method": "ASCII letters, upper-cased",
+    "pathWithQuery": "The exact request target path and query as sent; starts with a single '/'; no CR or LF",
+    "bodySha256": "canonical padded standard base64 of SHA-256 of the exact body bytes (empty body included)",
+    "replay": "A verifier rejects a timestamp outside its clock-skew window and a nonce it has already accepted for the same subject within the window."
+  },
+  "unversionedFormat": {
+    "transcript": "METHOD LF pathWithQuery LF timestamp LF nonce LF bodySha256, Ed25519, canonical padded standard base64 signature",
+    "rule": "Accepted only while the subject's current signing key is palladin-ed25519-v1. It carries no domain, version, suite or subject."
+  },
+  "verification": [
+    "0. X-Agent-Timestamp must be unsigned decimal seconds without leading zeroes and X-Agent-Nonce canonical padded standard base64 of exactly 16 bytes: malformed-header, before any signature or replay check.",
+    "1. The signing key is the subject's current key from authoritative state, never from headers.",
+    "2. Without X-Agent-Signature-Version the request uses the unversioned format: legacy-format-rejected when the current key is not palladin-ed25519-v1.",
+    "3. A version other than 2: unsupported-version.",
+    "4. Version 2 with a current key that is not the hybrid key: key-role.",
+    "5. X-Agent-Signature-Suite differs from the current key's suite: suite-mismatch.",
+    "6. Signature-suite v1 verification with the current key as both publication and pinned anchor, the request context and the transcript: its error codes (malformed-signature, verification-failed).",
+    "7. Timestamp window and nonce replay: |now - timestamp| greater than the verifier's clock-skew window is timestamp-out-of-window (a verifier may check it before step 6); a nonce already accepted for the same subject within the window is nonce-replayed. A nonce is recorded only after a valid signature, per subject."
+  ],
+  "successor": {
+    "fields": ["signatureSuiteId", "keyVersion", "publicKey", "continuitySignature"],
+    "continuityStatement": "ASCII(palladin.agent-signing-key-continuity.v1) || 0x00 || u16be(protocolVersion) || subjectId[16] || previousFingerprint[32] || u16be(len(nextSuiteId)) || ASCII(nextSuiteId) || u32be(nextKeyVersion) || nextFingerprint[32]",
+    "fingerprints": "signature-suite v1 fingerprints for key kind 2: previous = palladin-ed25519-v1 keyVersion 1 (frozen fingerprint without suite), next = the successor publication",
+    "subject": "The Agent id for a rotation of an enrolled Agent; the pairing id for browser pairing (agent-pairing v2 startFields signingKey). A proof never transfers between subjects.",
+    "continuitySignature": "Ed25519 by the Agent's Ed25519 key over the continuity statement, canonical unpadded base64url of 64 bytes",
+    "verification": [
+      "0. Exactly the listed fields, none missing and none added: malformed-publication.",
+    "1. signatureSuiteId must be palladin-ed25519-mldsa65-v1 and keyVersion 2: unsupported-successor.",
+      "2. publicKey must be canonical unpadded base64url of exactly 1984 bytes: malformed-publication.",
+      "3. The Ed25519 component (the last 32 bytes) must differ from the Ed25519 key: reused-ed25519.",
+      "4. continuitySignature must be canonical unpadded base64url of 64 bytes: malformed-continuity.",
+      "5. The Ed25519 key must verify continuitySignature over the statement for the authoritative subject: invalid-continuity."
+    ],
+    "idempotency": "Registering the current hybrid key again succeeds without change. Any other successor after a hybrid key exists is a conflict."
+  },
+  "errors": [
+    "legacy-format-rejected",
+    "unsupported-version",
+    "key-role",
+    "suite-mismatch",
+    "malformed-signature",
+    "verification-failed",
+    "unsupported-successor",
+    "malformed-publication",
+    "reused-ed25519",
+    "malformed-continuity",
+    "invalid-continuity",
+    "timestamp-out-of-window",
+    "nonce-replayed",
+    "malformed-header"
+  ]
+}

@@ -20,7 +20,7 @@ palladin-api = { path = "../palladin-api" }
 palladin-browser-bridge = { path = "../palladin-browser-bridge" }
 palladin-core = { path = "../palladin-core" }
 palladin-credential = { path = "../palladin-credential" }
-palladin-crypto = { path = "../palladin-crypto" }
+palladin-crypto.workspace = true
 palladin-exec = { path = "../palladin-exec" }
 palladin-platform = { path = "../palladin-platform" }
 reqwest.workspace = true

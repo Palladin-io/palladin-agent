@@ -34,7 +34,7 @@ The native runtime keeps these concepts separate:
 - every Agent has its own `agentId`, X25519 private key, and Ed25519 private key;
 - public profile files contain only the API host, opaque secret references, Agent ID, public keys, and integrity commitments/signatures.
 
-A small trust state in OS secure storage commits the complete public registry. Each profile config is committed by the registry and signed by that Agent's Ed25519 identity. The runtime verifies this chain before reading any Agent private key or organization API key. Public recovery metadata cannot authorize a secret deletion unless its digest is pinned by an in-progress secure-store transition.
+A small trust state in OS secure storage commits the complete public registry. Each profile config is committed by the registry and signed by that Agent's signing key: Ed25519, or the hybrid Ed25519 + ML-DSA-65 key once the Agent has registered it (profile schema 4). The runtime verifies this chain before reading any Agent private key or organization API key. Public recovery metadata cannot authorize a secret deletion unless its digest is pinned by an in-progress secure-store transition.
 
 The macOS Hardened build uses a provisioned Data Protection Keychain access group. Items are non-synchronizable and `AfterFirstUnlockThisDeviceOnly`. Agent operations do not show an operating-system approval prompt and keep working while the screen is locked, so a remote Agent can run with nobody at the Mac after its first unlock since boot; any process of that user can launch the intact signed runtime and act as the Agent within its backend grants. From 0.0.18, items without a user-presence requirement written by 0.0.14 or earlier, including shared trust state and the browser host identity, and Agent identities, are upgraded in place the first time the runtime reads shared state while the Mac is unlocked; run `palladin agents list` once after upgrading, and `palladin browser status` and `palladin doctor` to check. An interrupted upgrade resumes on the next run. Identity items created by 0.0.9–0.0.13 require user presence, are never changed silently, and must be paired again. Homebrew Node, an unsigned clone, and a differently signed fork do not have the entitlement. An unsigned development binary fails closed and does not fall back to Login Keychain, a file, or an environment variable.
 
@@ -404,7 +404,14 @@ manifests need `palladin browser install` from the updated CLI again to install 
 attest store review or a signed extension artifact. All other origins remain rejected. This list
 does not change extension host-name routing or the selected runtime secure-storage mode.
 
-The local socket is only a rendezvous point. The CLI signs a fresh ephemeral handshake with the
+The host identity is a hybrid Ed25519 + ML-DSA-65 key and both local channels use an X-Wing
+(ML-KEM-768 + X25519) key exchange (`palladin.inject-provider.v2`, `palladin.browser-host-ipc.v2`).
+The earlier X25519/Ed25519 session was withdrawn without negotiation or fallback: after upgrading,
+run `palladin browser install` again, which replaces the old Ed25519 host key with a fresh hybrid
+key and revokes existing browser sessions, then reload the Palladin extension. A mismatched host,
+CLI or extension fails with a request to update Palladin and reload the extension.
+
+The local socket is only a rendezvous point. The CLI signs a fresh X-Wing handshake with the
 OS-secured host identity, the host signs its response, and both derive independent directional
 XChaCha20-Poly1305 keys. On macOS the host also dynamically validates that Google-signed Chrome
 launched it and that Chrome supplied exactly one allowlisted origin before loading the identity.

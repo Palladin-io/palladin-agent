@@ -1,22 +1,29 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use palladin_browser_bridge::{FormDiscoveryMap, FormDiscoveryMapDefinition};
 use palladin_core::{
     host::ApiHost, public_store::MAX_VAULT_TRUST_ANCHORS, secret::OrganizationApiKey,
 };
 use palladin_crypto::{
-    Ed25519Identity, EncryptedReasonContext, EncryptedReasonEnvelope, X25519Identity,
-    encrypt_reason, generate_nonce_base64, sign_request,
+    AgentSigningIdentity, EncryptedReasonContext, EncryptedReasonEnvelope, EncryptionIdentity,
+    EncryptionKeyBinding, HybridSigningIdentity, browser_pairing_agent_key_identifier,
+    encrypt_reason,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
 use reqwest::{Method, StatusCode, header::HeaderValue};
 use thiserror::Error;
 
 use crate::types::{
-    AgentDiscoveryDeltaBody, AgentDiscoverySnapshotBody, AgentRegistrationResult,
-    CreatePairingActivationBody, CredentialAccess, CredentialRequestBody, GetCredentialOptions,
-    RegistrationBody, ReportCredentialStaleInput, StaleRequestBody, StartBrowserPairingBody,
+    AgentDiscoveryDeltaBody, AgentDiscoverySnapshotBody, AgentEncryptionKeyStatus,
+    AgentRegistrationResult, AgentSigningKeyStatus, CreatePairingActivationBody, CredentialAccess,
+    CredentialRequestBody, EncryptionKeyRotationBody, GetCredentialOptions, RegistrationBody,
+    ReportCredentialStaleInput, SigningKeyPublicationBody, SigningKeyRotationBody,
+    StaleRequestBody, StartBrowserPairingBody,
+};
+use palladin_crypto::agent_request::{
+    REQUEST_SIGNATURE_VERSION, generate_nonce_base64, sign_request, sign_request_v2,
 };
 
 mod submissions;
@@ -26,27 +33,37 @@ pub use submissions::{
     SubmissionDecision, SubmissionRejection, SubmissionTargetResponse,
 };
 
-/// Mirrors the backend `AgentPublicKey.Hint` of the base64 pairing `publicKey`.
-fn pairing_public_key_hint(public_key: &[u8; 32]) -> String {
-    palladin_core::terminal::shorten_identifier(&STANDARD.encode(public_key))
+/// Mirrors the backend `AgentPublicKey.Hint` of the Agent key identifier: the agent-pairing v2
+/// fingerprint of the complete X-Wing key, so the hint commits to the whole key.
+fn pairing_public_key_hint(encryption_identity: &EncryptionIdentity) -> Result<String, ApiError> {
+    let identifier = browser_pairing_agent_key_identifier(encryption_identity)
+        .map_err(|_| ApiError::InvalidInput)?;
+    Ok(palladin_core::terminal::shorten_identifier(
+        &STANDARD.encode(identifier),
+    ))
 }
 
 pub struct BrowserPairingClient<'a> {
     http: reqwest::Client,
     host: ApiHost,
     pairing_id: &'a str,
-    encryption_identity: &'a X25519Identity,
-    signing_identity: &'a Ed25519Identity,
+    encryption_identity: &'a EncryptionIdentity,
+    signing_identity: &'a AgentSigningIdentity,
 }
 
 impl<'a> BrowserPairingClient<'a> {
     pub fn new(
         host: ApiHost,
         pairing_id: &'a str,
-        encryption_identity: &'a X25519Identity,
-        signing_identity: &'a Ed25519Identity,
+        encryption_identity: &'a EncryptionIdentity,
+        signing_identity: &'a AgentSigningIdentity,
     ) -> Result<Self, ApiError> {
-        let http = reqwest::Client::builder()
+        // agent-pairing v2 registers the hybrid request signing key from the start.
+        if signing_identity.hybrid().is_none() {
+            return Err(ApiError::InvalidInput);
+        }
+        let http = crate::tls::http_client_builder()
+            .map_err(|_| ApiError::Transport)?
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
@@ -65,9 +82,8 @@ impl<'a> BrowserPairingClient<'a> {
 
     /// Non-secret hint the backend shows on the approval page for the `publicKey`
     /// this client sends, so the human can compare both before approving.
-    #[must_use]
-    pub fn public_key_hint(&self) -> String {
-        pairing_public_key_hint(self.encryption_identity.public_key())
+    pub fn public_key_hint(&self) -> Result<String, ApiError> {
+        pairing_public_key_hint(self.encryption_identity)
     }
 
     pub async fn start(
@@ -77,12 +93,30 @@ impl<'a> BrowserPairingClient<'a> {
         hostname: &str,
         key_protection: &str,
     ) -> Result<crate::StartBrowserPairingResponse, ApiError> {
-        let public_key = STANDARD.encode(self.encryption_identity.public_key());
+        let encryption_public_key = STANDARD.encode(self.encryption_identity.public_key());
         let signing_public_key = STANDARD.encode(self.signing_identity.public_key());
+        let hybrid = self
+            .signing_identity
+            .hybrid()
+            .ok_or(ApiError::InvalidInput)?;
+        let pairing_id =
+            uuid::Uuid::parse_str(self.pairing_id).map_err(|_| ApiError::InvalidInput)?;
+        let continuity = URL_SAFE_NO_PAD.encode(
+            self.signing_identity
+                .sign_signing_key_continuity(pairing_id.as_bytes(), hybrid)
+                .map_err(|_| ApiError::Signing)?,
+        );
+        let publication = hybrid.publication();
         let body = serde_json::to_vec(&StartBrowserPairingBody {
             pairing_id: self.pairing_id,
-            public_key: &public_key,
+            encryption_public_key: &encryption_public_key,
             signing_public_key: &signing_public_key,
+            signing_key: SigningKeyPublicationBody {
+                signature_suite_id: &publication.signature_suite_id,
+                key_version: publication.key_version,
+                public_key: &publication.public_key,
+                continuity_signature: &continuity,
+            },
             display_name,
             r#type: agent_type,
             hostname,
@@ -116,28 +150,14 @@ impl<'a> BrowserPairingClient<'a> {
             .map_err(|_| ApiError::InvalidInput)?;
         let attempts = if method == Method::GET { 3 } else { 1 };
         for attempt in 0..attempts {
-            let timestamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| ApiError::Clock)?
-                .as_secs();
-            let nonce = generate_nonce_base64().map_err(|_| ApiError::Signing)?;
-            let signed = sign_request(
+            let mut request = signed_request(
+                self.http.request(method.clone(), url.clone()),
                 self.pairing_id,
                 self.signing_identity,
-                method.as_str(),
+                &method,
                 path,
-                timestamp,
-                &nonce,
                 body.as_deref().unwrap_or_default(),
-            )
-            .map_err(|_| ApiError::Signing)?;
-            let mut request = self
-                .http
-                .request(method.clone(), url.clone())
-                .header("X-Agent-Id", header(&signed.agent_id)?)
-                .header("X-Agent-Timestamp", signed.timestamp)
-                .header("X-Agent-Nonce", header(&signed.nonce_base64)?)
-                .header("X-Agent-Signature", header(&signed.signature_base64)?);
+            )?;
             if let Some(body) = body.as_ref() {
                 request = request
                     .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -215,14 +235,65 @@ const ENCODE_URI_COMPONENT: &AsciiSet = &CONTROLS
 
 pub struct SigningContext {
     pub agent_id: String,
-    pub identity: Ed25519Identity,
+    pub identity: AgentSigningIdentity,
+}
+
+/// Adds X-Agent-Signature headers: v2 by the hybrid key when the identity has one (the backend
+/// then rejects the unversioned format), otherwise the unversioned Ed25519 format.
+fn signed_request(
+    request: reqwest::RequestBuilder,
+    subject_id: &str,
+    identity: &AgentSigningIdentity,
+    method: &Method,
+    path_with_query: &str,
+    body: &[u8],
+) -> Result<reqwest::RequestBuilder, ApiError> {
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ApiError::Clock)?
+        .as_secs();
+    let nonce = generate_nonce_base64().map_err(|_| ApiError::Signing)?;
+    let request = request.header("X-Agent-Id", header(subject_id)?);
+    let Some(hybrid) = identity.hybrid() else {
+        let signed = sign_request(
+            subject_id,
+            identity,
+            method.as_str(),
+            path_with_query,
+            timestamp,
+            &nonce,
+            body,
+        )
+        .map_err(|_| ApiError::Signing)?;
+        return Ok(request
+            .header("X-Agent-Timestamp", signed.timestamp)
+            .header("X-Agent-Nonce", header(&signed.nonce_base64)?)
+            .header("X-Agent-Signature", header(&signed.signature_base64)?));
+    };
+    let subject = uuid::Uuid::parse_str(subject_id).map_err(|_| ApiError::InvalidInput)?;
+    let signed = sign_request_v2(
+        &subject,
+        hybrid,
+        method.as_str(),
+        path_with_query,
+        timestamp,
+        &nonce,
+        body,
+    )
+    .map_err(|_| ApiError::Signing)?;
+    Ok(request
+        .header("X-Agent-Timestamp", signed.timestamp)
+        .header("X-Agent-Nonce", header(&signed.nonce_base64)?)
+        .header("X-Agent-Signature-Version", REQUEST_SIGNATURE_VERSION)
+        .header("X-Agent-Signature-Suite", signed.signature_suite_id)
+        .header("X-Agent-Signature", header(&signed.signature_base64url)?))
 }
 
 pub struct ApiClient {
     http: reqwest::Client,
     host: ApiHost,
     organization_api_key: OrganizationApiKey,
-    encryption_public_key_base64: String,
+    agent_key_identifier: String,
     hostname: HeaderValue,
     signing: Option<SigningContext>,
 }
@@ -240,14 +311,14 @@ impl ApiClient {
     pub fn new(
         host: ApiHost,
         organization_api_key: OrganizationApiKey,
-        encryption_identity: &X25519Identity,
+        agent_key_identifier: &str,
         hostname: &str,
         signing: Option<SigningContext>,
     ) -> Result<Self, ApiError> {
         Self::new_with_timeout(
             host,
             organization_api_key,
-            encryption_identity,
+            agent_key_identifier,
             hostname,
             signing,
             Duration::from_secs(30),
@@ -257,13 +328,14 @@ impl ApiClient {
     fn new_with_timeout(
         host: ApiHost,
         organization_api_key: OrganizationApiKey,
-        encryption_identity: &X25519Identity,
+        agent_key_identifier: &str,
         hostname: &str,
         signing: Option<SigningContext>,
         timeout: Duration,
     ) -> Result<Self, ApiError> {
         let hostname = HeaderValue::from_str(hostname).map_err(|_| ApiError::InvalidInput)?;
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http_client_builder()
+            .map_err(|_| ApiError::Transport)?
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
@@ -275,7 +347,7 @@ impl ApiClient {
             http,
             host,
             organization_api_key,
-            encryption_public_key_base64: STANDARD.encode(encryption_identity.public_key()),
+            agent_key_identifier: agent_key_identifier.to_owned(),
             hostname,
             signing,
         })
@@ -424,6 +496,83 @@ impl ApiClient {
             return Err(ApiError::InvalidResponse);
         }
         Ok(response)
+    }
+
+    /// Registers a new encryption key for this Agent. The request is signed like every Agent
+    /// request; `binding` additionally signs the explicit rotation statement with the Agent's
+    /// current structure key so the backend verifies it against the Agent's registered key.
+    pub async fn rotate_encryption_key(
+        &self,
+        next: &EncryptionIdentity,
+        binding: &EncryptionKeyBinding,
+    ) -> Result<AgentEncryptionKeyStatus, ApiError> {
+        if self.signing.is_none() {
+            return Err(ApiError::InvalidInput);
+        }
+        let public_key = URL_SAFE_NO_PAD.encode(next.public_key());
+        let signature = URL_SAFE_NO_PAD.encode(&binding.signature);
+        let body = serde_json::to_vec(&EncryptionKeyRotationBody {
+            wrapper_suite_id: next.suite_id(),
+            public_key: &public_key,
+            key_binding_signature: &signature,
+            signature_suite_id: binding.signature_suite_id,
+        })
+        .map_err(|_| ApiError::InvalidInput)?;
+        let response = self
+            .send(Method::POST, "/api/agent/encryption-key", Some(body), &[])
+            .await?;
+        decode_bounded_success_with_limit(response, MAX_PAIRING_RESPONSE_BYTES).await
+    }
+
+    /// Registers the hybrid signing key (generation 2). The request is signed with the current
+    /// key; `continuity_signature` is the Ed25519 signature over the continuity statement.
+    pub async fn rotate_signing_key(
+        &self,
+        next: &HybridSigningIdentity,
+        continuity_signature: &[u8; 64],
+    ) -> Result<AgentSigningKeyStatus, ApiError> {
+        if self.signing.is_none() {
+            return Err(ApiError::InvalidInput);
+        }
+        let publication = next.publication();
+        let continuity = URL_SAFE_NO_PAD.encode(continuity_signature);
+        let body = serde_json::to_vec(&SigningKeyRotationBody {
+            signing_key: SigningKeyPublicationBody {
+                signature_suite_id: &publication.signature_suite_id,
+                key_version: publication.key_version,
+                public_key: &publication.public_key,
+                continuity_signature: &continuity,
+            },
+        })
+        .map_err(|_| ApiError::InvalidInput)?;
+        let response = self
+            .send(Method::POST, "/api/agent/signing-key", Some(body), &[])
+            .await?;
+        decode_bounded_success_with_limit(response, MAX_PAIRING_RESPONSE_BYTES).await
+    }
+
+    /// Signs every following request with X-Agent-Signature v2 by `hybrid`.
+    pub fn use_hybrid_request_signing(
+        &mut self,
+        hybrid: HybridSigningIdentity,
+    ) -> Result<(), ApiError> {
+        self.signing
+            .as_mut()
+            .ok_or(ApiError::InvalidInput)?
+            .identity
+            .set_hybrid(hybrid);
+        Ok(())
+    }
+
+    /// Reports the registered key and how many envelopes still address the replaced key.
+    pub async fn get_encryption_key_status(&self) -> Result<AgentEncryptionKeyStatus, ApiError> {
+        if self.signing.is_none() {
+            return Err(ApiError::InvalidInput);
+        }
+        let response = self
+            .send(Method::GET, "/api/agent/encryption-key", None, &[])
+            .await?;
+        decode_bounded_success_with_limit(response, MAX_PAIRING_RESPONSE_BYTES).await
     }
 
     pub async fn create_pairing_activation(
@@ -745,7 +894,7 @@ impl ApiClient {
                 .http
                 .request(method.clone(), url.clone())
                 .header("X-Api-Key", api_key)
-                .header("X-Agent-Key", &self.encryption_public_key_base64)
+                .header("X-Agent-Key", &self.agent_key_identifier)
                 .header("X-Agent-Hostname", self.hostname.clone());
             if let Some(body) = body.as_ref() {
                 request = request
@@ -756,26 +905,14 @@ impl ApiClient {
                 request = request.header(*name, value.clone());
             }
             if let Some(signing) = &self.signing {
-                let timestamp = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_err(|_| ApiError::Clock)?
-                    .as_secs();
-                let nonce = generate_nonce_base64().map_err(|_| ApiError::Signing)?;
-                let signed = sign_request(
+                request = signed_request(
+                    request,
                     &signing.agent_id,
                     &signing.identity,
-                    method.as_str(),
+                    &method,
                     path_with_query,
-                    timestamp,
-                    &nonce,
                     body.as_deref().unwrap_or_default(),
-                )
-                .map_err(|_| ApiError::Signing)?;
-                request = request
-                    .header("X-Agent-Id", header(&signed.agent_id)?)
-                    .header("X-Agent-Timestamp", signed.timestamp)
-                    .header("X-Agent-Nonce", header(&signed.nonce_base64)?)
-                    .header("X-Agent-Signature", header(&signed.signature_base64)?);
+                )?;
             }
 
             match request.send().await {
@@ -988,6 +1125,7 @@ mod tests {
     };
     use std::time::Duration;
 
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use ed25519_dalek::{Signature, Verifier, VerifyingKey};
     use palladin_browser_bridge::{
@@ -995,7 +1133,12 @@ mod tests {
         InjectionFormStep, InjectionSubmit, InjectionSubmitKind,
     };
     use palladin_core::{host::ApiHost, secret::OrganizationApiKey};
-    use palladin_crypto::{Ed25519Identity, X25519Identity, canonical_request};
+    use palladin_crypto::{
+        AgentSigningIdentity, Ed25519Identity, EncryptionIdentity, HybridSigningIdentity,
+        PinnedSigningKey, signing_key_continuity_statement, verify_with_suite,
+    };
+
+    use palladin_crypto::agent_request::{canonical_request, canonical_request_v2};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -1011,10 +1154,33 @@ mod tests {
 
     #[test]
     fn pairing_public_key_hint_matches_the_backend_approval_page() {
-        let public_key: [u8; 32] = std::array::from_fn(|index| index as u8);
+        let fixtures: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/agent-pairing/v2/fixtures.json"
+        ))
+        .expect("fixtures");
+        let vector = &fixtures["positive"][0];
+        let mut stored = b"PLDNEK01".to_vec();
+        stored.push(17);
+        stored.extend_from_slice(b"palladin-xwing-v1");
+        stored.extend_from_slice(
+            &STANDARD
+                .decode(vector["synthetic"]["recipientSeed"].as_str().expect("seed"))
+                .expect("seed"),
+        );
+        let identity = EncryptionIdentity::from_secure_storage(&stored).expect("X-Wing");
+        let identifier = vector["agentKeyIdentifier"].as_str().expect("identifier");
         assert_eq!(
-            super::pairing_public_key_hint(&public_key),
-            "AAECAwQF\u{2026}wdHh8="
+            super::pairing_public_key_hint(&identity).expect("hint"),
+            format!(
+                "{}\u{2026}{}",
+                &identifier[..8],
+                &identifier[identifier.len() - 6..]
+            )
+        );
+        let legacy = EncryptionIdentity::from_legacy_storage(vec![7; 32]).expect("X25519");
+        assert_eq!(
+            super::pairing_public_key_hint(&legacy),
+            Err(ApiError::InvalidInput)
         );
     }
 
@@ -1249,17 +1415,17 @@ mod tests {
     async fn signature_covers_the_exact_json_bytes_sent_on_the_wire() {
         let response = r#"{"access":"pending","grantId":"grant-1"}"#;
         let (host, requests) = response_server(vec![(202, response)]).await;
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("X25519");
+        let encryption = EncryptionIdentity::generate().expect("encryption key");
         let signing_identity = Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519");
         let public_key = *signing_identity.public_key();
         let api = ApiClient::new_with_timeout(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.public_key()),
             "fixture-host",
             Some(SigningContext {
                 agent_id: "agent-123".to_owned(),
-                identity: signing_identity,
+                identity: AgentSigningIdentity::new(signing_identity, None),
             }),
             Duration::from_secs(1),
         )
@@ -1318,9 +1484,13 @@ mod tests {
         let start = r#"{"pairingId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","approvalUrl":"https://palladin.io/agent-pairing/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","expiresAt":"2026-09-05T12:00:00Z","pollIntervalMilliseconds":500}"#;
         let pending = r#"{"status":"pending","organizationId":null,"agentId":null,"apiKeyId":null,"credential":null,"displayName":null,"type":null}"#;
         let (host, requests) = response_server(vec![(200, start), (503, ""), (200, pending)]).await;
-        let encryption = X25519Identity::from_private_bytes(vec![23; 32]).expect("X25519");
-        let signing = Ed25519Identity::from_seed(vec![24; 32]).expect("Ed25519");
+        let encryption = EncryptionIdentity::generate().expect("X-Wing");
+        let signing = AgentSigningIdentity::new(
+            Ed25519Identity::from_seed(vec![24; 32]).expect("Ed25519"),
+            Some(HybridSigningIdentity::generate().expect("hybrid")),
+        );
         let signing_public_key = *signing.public_key();
+        let publication = signing.hybrid().expect("hybrid").publication();
         let client = BrowserPairingClient::new(
             ApiHost::parse(&host).expect("host"),
             pairing_id,
@@ -1355,30 +1525,102 @@ mod tests {
         assert_eq!(payload["type"], "custom/runtime");
         assert_eq!(payload["hostname"], "pairing-workstation");
         assert_eq!(payload["keyProtection"], "convenience");
+        assert_eq!(
+            payload["encryptionPublicKey"],
+            STANDARD.encode(encryption.public_key())
+        );
+        assert!(payload.get("publicKey").is_none());
         assert!(payload.get("displayName").is_none());
+        assert_eq!(
+            payload["signingPublicKey"],
+            STANDARD.encode(signing_public_key)
+        );
+        assert_eq!(
+            payload["signingKey"]["signatureSuiteId"],
+            "palladin-ed25519-mldsa65-v1"
+        );
+        assert_eq!(payload["signingKey"]["keyVersion"], 2);
+        assert_eq!(payload["signingKey"]["publicKey"], publication.public_key);
+        let mut successor_fields = payload["signingKey"]
+            .as_object()
+            .expect("successor")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        successor_fields.sort_unstable();
+        assert_eq!(
+            successor_fields,
+            [
+                "continuitySignature",
+                "keyVersion",
+                "publicKey",
+                "signatureSuiteId"
+            ]
+        );
+        let pairing_uuid = uuid::Uuid::parse_str(pairing_id).expect("pairing id");
+        let continuity = URL_SAFE_NO_PAD
+            .decode(
+                payload["signingKey"]["continuitySignature"]
+                    .as_str()
+                    .expect("continuity"),
+            )
+            .expect("continuity base64url");
+        VerifyingKey::from_bytes(&signing_public_key)
+            .expect("public key")
+            .verify(
+                &signing_key_continuity_statement(
+                    pairing_uuid.as_bytes(),
+                    &signing_public_key,
+                    &publication,
+                )
+                .expect("statement"),
+                &Signature::from_slice(&continuity).expect("signature"),
+            )
+            .expect("valid continuity");
 
         let timestamp = header_value(headers, "x-agent-timestamp")
             .parse::<u64>()
             .expect("timestamp");
         let nonce = header_value(headers, "x-agent-nonce");
-        let canonical = canonical_request(
+        // agent-request-signature v2 step 0: plain decimal seconds and canonical padded base64
+        // of exactly 16 bytes, or the backend rejects the header before any signature check.
+        assert_eq!(
+            header_value(headers, "x-agent-timestamp"),
+            timestamp.to_string()
+        );
+        let nonce_bytes = STANDARD.decode(nonce).expect("nonce");
+        assert_eq!(nonce_bytes.len(), 16);
+        assert_eq!(STANDARD.encode(&nonce_bytes), nonce);
+        assert_eq!(header_value(headers, "x-agent-signature-version"), "2");
+        assert_eq!(
+            header_value(headers, "x-agent-signature-suite"),
+            "palladin-ed25519-mldsa65-v1"
+        );
+        let transcript = canonical_request_v2(
+            "palladin-ed25519-mldsa65-v1",
+            &pairing_uuid,
             "POST",
             "/api/agent-pairings",
             timestamp,
             nonce,
             body.as_bytes(),
         )
-        .expect("canonical");
-        let signature_bytes = STANDARD
-            .decode(header_value(headers, "x-agent-signature"))
-            .expect("signature base64");
-        VerifyingKey::from_bytes(&signing_public_key)
-            .expect("public key")
-            .verify(
-                canonical.as_bytes(),
-                &Signature::from_slice(&signature_bytes).expect("signature"),
-            )
-            .expect("valid signature");
+        .expect("transcript");
+        let pinned = PinnedSigningKey {
+            signature_suite_id: publication.signature_suite_id.clone(),
+            key_kind: publication.key_kind,
+            key_version: publication.key_version,
+            fingerprint: URL_SAFE_NO_PAD.encode(publication.fingerprint().expect("fingerprint")),
+        };
+        verify_with_suite(
+            &pinned,
+            &publication,
+            "palladin-ed25519-mldsa65-v1",
+            header_value(headers, "x-agent-signature"),
+            "PLDNV2SIG:AGENT-REQUEST:",
+            transcript.as_bytes(),
+        )
+        .expect("valid hybrid signature");
         assert_ne!(
             header_value(&requests[1], "x-agent-nonce"),
             header_value(&requests[2], "x-agent-nonce")
@@ -1389,8 +1631,22 @@ mod tests {
     async fn browser_pairing_responses_have_a_tight_byte_budget() {
         let oversized = Box::leak("x".repeat(MAX_PAIRING_RESPONSE_BYTES + 1).into_boxed_str());
         let (host, _) = response_server(vec![(200, oversized)]).await;
-        let encryption = X25519Identity::from_private_bytes(vec![25; 32]).expect("X25519");
-        let signing = Ed25519Identity::from_seed(vec![26; 32]).expect("Ed25519");
+        let encryption = EncryptionIdentity::generate().expect("X-Wing");
+        let ed25519 = || Ed25519Identity::from_seed(vec![26; 32]).expect("Ed25519");
+        assert_eq!(
+            BrowserPairingClient::new(
+                ApiHost::parse(&host).expect("host"),
+                "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+                &encryption,
+                &AgentSigningIdentity::new(ed25519(), None),
+            )
+            .err(),
+            Some(ApiError::InvalidInput)
+        );
+        let signing = AgentSigningIdentity::new(
+            ed25519(),
+            Some(HybridSigningIdentity::generate().expect("hybrid")),
+        );
         let client = BrowserPairingClient::new(
             ApiHost::parse(&host).expect("host"),
             "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
@@ -1779,11 +2035,11 @@ mod tests {
     }
 
     fn client(host: &str, private_key: Vec<u8>, timeout: Duration) -> ApiClient {
-        let identity = X25519Identity::from_private_bytes(private_key).expect("identity");
+        let identity = EncryptionIdentity::from_legacy_storage(private_key).expect("identity");
         ApiClient::new_with_timeout(
             ApiHost::parse(host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &identity,
+            &STANDARD.encode(identity.public_key()),
             "fixture-host",
             None,
             timeout,
@@ -1792,15 +2048,18 @@ mod tests {
     }
 
     fn signed_client(host: &str, private_key: Vec<u8>, timeout: Duration) -> ApiClient {
-        let identity = X25519Identity::from_private_bytes(private_key).expect("identity");
+        let identity = EncryptionIdentity::from_legacy_storage(private_key).expect("identity");
         ApiClient::new_with_timeout(
             ApiHost::parse(host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &identity,
+            &STANDARD.encode(identity.public_key()),
             "fixture-host",
             Some(SigningContext {
                 agent_id: "agent-retry".to_owned(),
-                identity: Ed25519Identity::from_seed(vec![8; 32]).expect("signing identity"),
+                identity: AgentSigningIdentity::new(
+                    Ed25519Identity::from_seed(vec![8; 32]).expect("signing identity"),
+                    None,
+                ),
             }),
             timeout,
         )

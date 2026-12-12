@@ -1,0 +1,109 @@
+{
+  "contract": "palladin-agent-structure-signatures",
+  "contractVersion": 1,
+  "status": "active",
+  "protocolVersion": 2,
+  "summary": "Hybrid successors of every structure the Agent signs: AgentEntrySubmission schema v3, EncryptedReason with a signature suite, and the Agent encryption key rotation statement v2. After this migration the Agent's Ed25519 key signs only the continuity statement of its hybrid successor and, until the Agent registers that successor, the frozen formats.",
+  "signatureSuiteContract": "signature-suite/v1",
+  "requestSignatureContract": "agent-request-signature/v2",
+  "signer": {
+    "keyKind": 2,
+    "hybrid": {
+      "signatureSuiteId": "palladin-ed25519-mldsa65-v1",
+      "keyVersion": 2
+    },
+    "ed25519": {
+      "signatureSuiteId": "palladin-ed25519-v1",
+      "keyVersion": 1
+    },
+    "authority": "The Agent's current signing key publication {signatureSuiteId, keyKind 2, keyVersion, publicKey} from authenticated Palladin state: the backend's Agent row, the Vault module's Agent replica fed by AgentUpsertedEvent, or the Agent directory fields of an authenticated API response. Never the signed structure."
+  },
+  "publication": {
+    "field": "agentSigningKey",
+    "shape": {
+      "signatureSuiteId": "string, a signature-suite v1 registry id",
+      "keyKind": "JSON integer 2",
+      "keyVersion": "JSON integer, 1 to 4294967295",
+      "publicKey": "canonical unpadded base64url of the exact suite public key (palladin-ed25519-v1: 32 bytes, 43 characters; palladin-ed25519-mldsa65-v1: 1984 bytes, 2646 characters)"
+    },
+    "responses": [
+      "GET api/dashboard/pending-grants (each item)",
+      "GET api/grants (each item)",
+      "GET api/vaults/{vaultId}/grants (each item)",
+      "GET api/vaults/{vaultId}/grants/{grantId}",
+      "GET api/submissions/{submissionId}"
+    ],
+    "meaning": "The Agent's current signing key, read by the backend from the Agent replica fed by AgentUpsertedEvent. Clients pin {signatureSuiteId, keyKind, keyVersion, signature-suite v1 fingerprint of publicKey} from it. It is the only key that verifies a hybrid structure and decides whether a frozen format is still accepted.",
+    "absent": "A grant item has agentSigningKey null only when it has no Agent or the Agent row is unavailable. Approval of a structure without the publication fails closed; it is never treated as an Ed25519 Agent.",
+    "readOnlyEd25519": "Grant items also carry agentSigningPublicKey (standard base64, 32 bytes), agentSigningKeyVersion (1) and agentSigningKeyFingerprint (base64url vault-v2 fingerprint, key kind 2): the Agent's Ed25519 key, used only to display a frozen reason accepted before the rotation. They are never an approval authority once agentSigningKey is not palladin-ed25519-v1."
+  },
+  "rules": [
+    "The verifier pins {signatureSuiteId, keyKind 2, keyVersion, signature-suite fingerprint} of the Agent's current key from its authority and verifies with signature-suite v1. The structure's signatureSuiteId selects nothing: it must equal the pinned suite (suite-mismatch).",
+    "The structure's agentSigningKeyVersion (signingKeyVersion for the rotation statement) must equal the pinned key version (signer-mismatch).",
+    "The hybrid formats accept only a suite whose fingerprint binds the suite id. palladin-ed25519-v1 inside a hybrid format fails with unsupported-suite: an Ed25519 Agent keeps the frozen formats.",
+    "While the Agent's current key is palladin-ed25519-v1, a hybrid format fails with suite-mismatch and the frozen format verifies with the Ed25519 key.",
+    "After the Agent registers its hybrid key, a new structure in a frozen Ed25519 format fails with legacy-format-rejected. There is no downgrade.",
+    "A frozen-format object accepted before the rotation stays verifiable read-only with the Agent's Ed25519 key (keyVersion 1) for history and display. After the rotation it is never accepted as a new structure or as approval input: the Agent submits it again, or a re-wrap by the hybrid key re-signs it as schema v3.",
+    "Composite ML-DSA is not strongly unforgeable (RFC 10073 Section 9.2.2). Idempotency and deduplication never compare signatures."
+  ],
+  "structures": {
+    "agentEntrySubmission": {
+      "schema": "palladin.agent-entry-submission.v3",
+      "frozenSchemas": [
+        "palladin.agent-entry-submission.v1",
+        "palladin.agent-entry-submission.v2"
+      ],
+      "fields": "The palladin.agent-entry-submission.v2 transport fields plus signatureSuiteId (string) and agentSigningKeyVersion (JSON integer, 1 to 4294967295). No other field changes; identity, payload AEAD, DEK wrappers and limits are those of agent-submission v1.",
+      "addedFields": [
+        "signatureSuiteId",
+        "agentSigningKeyVersion"
+      ],
+      "signatureField": "agentSignature: canonical unpadded base64url of the exact suite signature (palladin-ed25519-mldsa65-v1: 3373 bytes, 4498 characters)",
+      "context": "PLDNSUB1SIG:AGENT-SUBMISSION:",
+      "transcript": "ASCII(context) || u16be(protocolVersion) || RFC8785-UTF8(every transport field except agentSignature)",
+      "rewrap": "A re-wrap by an Agent whose current key is hybrid is a v3 submission even when the stored submission is v1 or v2. Identity and encodedPayload stay byte-identical; the schema may move from v1 or v2 to v3 but never back."
+    },
+    "encryptedReason": {
+      "fields": "The EncryptedReason envelope plus top-level signatureSuiteId (string) and agentSigningKeyVersion (JSON integer, 1 to 4294967295). Both are present or both are absent; their absence is the frozen Ed25519 format, and exactly one of them present fails as malformed-signature before the transcript is built.",
+      "addedFields": [
+        "signatureSuiteId",
+        "agentSigningKeyVersion"
+      ],
+      "signatureField": "agentSignature: canonical unpadded base64url of the exact suite signature",
+      "context": "PLDNV2SIG:ENCRYPTED-REASON:",
+      "transcript": "ASCII(context) || u16be(protocolVersion) || u16be(len(signatureSuiteId)) || ASCII(signatureSuiteId) || u32be(agentSigningKeyVersion) || descriptorAad || encodedSuitePayload || u16be(len(wrapperSuiteId)) || ASCII(wrapperSuiteId) || encodedSealedKeyPackage",
+      "transcriptParts": "descriptorAad is the canonical envelope AAD of the reason descriptor with its reason binding (vault-v2), encodedSuitePayload the decoded bytes of encodedSuitePayload, wrapperSuiteId the Vault Agent message key suite named by the verified Vault, encodedSealedKeyPackage the decoded wrapped ReasonDEK.",
+      "frozenTranscript": "ASCII(context) || u16be(protocolVersion) || descriptorAad || encodedSuitePayload || u16be(len(wrapperSuiteId)) || ASCII(wrapperSuiteId) || encodedSealedKeyPackage, Ed25519, 64-byte signature"
+    },
+    "encryptionKeyRotation": {
+      "requestFields": [
+        "wrapperSuiteId",
+        "publicKey",
+        "keyBindingSignature",
+        "signatureSuiteId"
+      ],
+      "signatureField": "keyBindingSignature: canonical unpadded base64url of the exact suite signature",
+      "context": "PLDNV2SIG:AGENT-ENCRYPTION-KEY-ROTATION:",
+      "transcript": "ASCII(context) || u16be(protocolVersion) || u16be(len(signatureSuiteId)) || ASCII(signatureSuiteId) || u32be(signingKeyVersion) || agentId[16] || previousFingerprint[32] || u16be(len(nextWrapperSuiteId)) || ASCII(nextWrapperSuiteId) || nextFingerprint[32]",
+      "transcriptParts": "agentId is the authenticated Agent id (RFC 9562 byte order); the fingerprints are key-wrapper v1 recipient fingerprints of key kind agent-encryption for the current and the next encryption key. signingKeyVersion is the pinned signing key version.",
+      "requestFieldsRule": "A request has exactly requestFields, without signatureSuiteId in the frozen format; a missing or unknown field fails as malformed-signature before the transcript is built.",
+      "frozenStatement": "ASCII(palladin.agent-encryption-key-rotation.v1) || 0x00 || u16be(protocolVersion) || agentId[16] || previousFingerprint[32] || u16be(len(nextWrapperSuiteId)) || ASCII(nextWrapperSuiteId) || nextFingerprint[32], Ed25519; the request has no signatureSuiteId"
+    }
+  },
+  "verification": [
+    "1. Take the Agent's current signing key publication from the authority; pin its suite, key kind 2, key version and fingerprint.",
+    "2. Frozen format (submission v1 or v2, reason without signatureSuiteId, rotation request without signatureSuiteId): legacy-format-rejected when the current key is not palladin-ed25519-v1; otherwise Ed25519 over the frozen transcript.",
+    "3. Hybrid format with signatureSuiteId palladin-ed25519-v1 or any id outside the signature-suite registry: unsupported-suite.",
+    "4. signatureSuiteId differs from the current key's suite: suite-mismatch.",
+    "5. agentSigningKeyVersion (signingKeyVersion) differs from the current key version: signer-mismatch.",
+    "6. Signature-suite v1 verification with the context and transcript above: malformed-signature, verification-failed."
+  ],
+  "errors": [
+    "legacy-format-rejected",
+    "unsupported-suite",
+    "suite-mismatch",
+    "signer-mismatch",
+    "malformed-signature",
+    "verification-failed"
+  ]
+}

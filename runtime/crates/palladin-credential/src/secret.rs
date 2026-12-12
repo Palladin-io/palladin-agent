@@ -325,13 +325,43 @@ pub fn resolve_grant_payload_field(
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| SecretParseError::InvalidTotp)?
         .as_secs();
-    resolve_grant_payload_field_at(plaintext, field_id, now)
+    resolve_payload_field_at(plaintext, field_id, now, PayloadUse::Grant)
 }
 
+/// Resolves a field of a reference payload inside a Vault-signed Script execution package.
+/// Per palladin-protocol script-execution v1 (`modeBinding`), an exact Script reference may
+/// carry a Discovery field, but only as a runtime-only value, and may name Credit Card fields.
+pub fn resolve_script_reference_payload_field(
+    plaintext: &[u8],
+    field_id: &str,
+) -> Result<ResolvedMemberSecretField, SecretParseError> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| SecretParseError::InvalidTotp)?
+        .as_secs();
+    resolve_payload_field_at(plaintext, field_id, now, PayloadUse::ScriptReference)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PayloadUse {
+    Grant,
+    ScriptReference,
+}
+
+#[cfg(test)]
 fn resolve_grant_payload_field_at(
     plaintext: &[u8],
     field_id: &str,
     now: u64,
+) -> Result<ResolvedMemberSecretField, SecretParseError> {
+    resolve_payload_field_at(plaintext, field_id, now, PayloadUse::Grant)
+}
+
+fn resolve_payload_field_at(
+    plaintext: &[u8],
+    field_id: &str,
+    now: u64,
+    payload_use: PayloadUse,
 ) -> Result<ResolvedMemberSecretField, SecretParseError> {
     let text = std::str::from_utf8(plaintext).map_err(|_| SecretParseError::InvalidUtf8)?;
     let payload = SensitiveJson(
@@ -367,7 +397,8 @@ fn resolve_grant_payload_field_at(
             schema,
             "palladin.grant-payload.v1" | "palladin.grant-payload.v2" | "palladin.grant-payload.v3"
         )
-        || !matches!(entry_type, "key" | "credential" | "script")
+        || !(matches!(entry_type, "key" | "credential" | "script")
+            || payload_use == PayloadUse::ScriptReference && entry_type == "creditCard")
         || fields.is_empty()
     {
         return Err(SecretParseError::InvalidGrantPayload);
@@ -400,7 +431,7 @@ fn resolve_grant_payload_field_at(
             || !field.contains_key("value")
             || !palladin_crypto::is_valid_grant_field_label(schema, id, label)
             || previous_id.is_some_and(|previous| previous >= id)
-            || expected_grant_field(entry_type, id, kind) != Some(mode)
+            || !field_mode_matches(payload_use, entry_type, id, kind, mode)
         {
             return Err(SecretParseError::InvalidGrantPayload);
         }
@@ -447,6 +478,49 @@ fn resolve_grant_payload_field_at(
             .into()
     };
     Ok(ResolvedMemberSecretField { value, is_totp })
+}
+
+fn field_mode_matches(
+    payload_use: PayloadUse,
+    entry_type: &str,
+    id: &str,
+    kind: &str,
+    mode: &str,
+) -> bool {
+    match payload_use {
+        PayloadUse::Grant => expected_grant_field(entry_type, id, kind) == Some(mode),
+        // The value only ever reaches the Script environment, so a reference may hold a
+        // Discovery or on-grant field as value or runtime-only; TOTP stays derived.
+        PayloadUse::ScriptReference => {
+            let registered = expected_grant_field(entry_type, id, kind).is_some()
+                || script_reference_only_field(entry_type, id) == Some(kind);
+            registered
+                && if kind == "totp" {
+                    mode == "derived"
+                } else {
+                    matches!(mode, "value" | "runtime")
+                }
+        }
+    }
+}
+
+/// Fields only an exact Script reference may name (palladin-crypto
+/// `project_script_reference_payload` keeps Discovery IDs and the unprefixed `notes`).
+fn script_reference_only_field(entry_type: &str, id: &str) -> Option<&'static str> {
+    Some(match (entry_type, id) {
+        (_, "notes") => "multiline",
+        ("credential", "credential.urlDomain") => "text",
+        ("creditCard", "creditCard.cardNumber") => "concealed",
+        (
+            "creditCard",
+            "creditCard.cardholderName"
+            | "creditCard.cvv"
+            | "creditCard.expiryMonth"
+            | "creditCard.expiryYear"
+            | "creditCard.billingAddress",
+        ) => "text",
+        _ => return None,
+    })
 }
 
 fn expected_grant_field(entry_type: &str, id: &str, kind: &str) -> Option<&'static str> {
@@ -910,6 +984,7 @@ mod tests {
         CustomFieldType, SecretParseError, env_field_key, parse_member_script, parse_secret,
         parse_totp_params, parse_totp_value, resolve_grant_payload_field,
         resolve_member_secret_field, resolve_script_reference_member_field,
+        resolve_script_reference_payload_field,
     };
 
     #[test]
@@ -1163,6 +1238,82 @@ mod tests {
                 "{}",
                 invalid["id"]
             );
+        }
+    }
+
+    fn reference_payload(entry_type: &str, id: &str, kind: &str, mode: &str) -> Vec<u8> {
+        serde_jcs::to_vec(&serde_json::json!({
+            "schema": "palladin.grant-payload.v1",
+            "entryType": entry_type,
+            "fields": [{"id": id, "kind": kind, "mode": mode, "value": "synthetic"}],
+        }))
+        .expect("jcs")
+    }
+
+    // palladin-protocol script-execution v1 (e39d1ed, byte-identical to the core's pin):
+    // every producible referenceModeCases payload resolves through the Script reference path.
+    #[test]
+    fn script_reference_mode_vectors_resolve() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/script-execution/v1/fixtures.json"
+        ))
+        .expect("fixture");
+        let cases = fixture["referenceModeCases"].as_array().expect("cases");
+        let mut resolved_cases = 0;
+        for case in cases.iter().filter(|case| case["fields"].is_array()) {
+            let payload = serde_jcs::to_vec(&serde_json::json!({
+                "schema": "palladin.grant-payload.v1",
+                "entryType": case["memberSecret"]["entryType"],
+                "fields": case["fields"],
+            }))
+            .expect("jcs");
+            for field in case["fields"].as_array().expect("fields") {
+                let id = field["id"].as_str().expect("id");
+                let resolved = resolve_script_reference_payload_field(&payload, id)
+                    .unwrap_or_else(|_| panic!("{}", case["name"]));
+                assert!(resolved.value.expose_secret() == field["value"].as_str().expect("value"));
+            }
+            resolved_cases += 1;
+        }
+        assert_eq!(resolved_cases, 4);
+    }
+
+    #[test]
+    fn script_references_accept_discovery_fields_only_as_runtime_values() {
+        for (entry_type, id, kind, mode) in [
+            ("credential", "notes", "multiline", "runtime"),
+            (
+                "creditCard",
+                "creditCard.cardNumber",
+                "concealed",
+                "runtime",
+            ),
+        ] {
+            let payload = reference_payload(entry_type, id, kind, mode);
+            let resolved = resolve_script_reference_payload_field(&payload, id)
+                .unwrap_or_else(|_| panic!("{id} {mode}"));
+            assert!(resolved.value.expose_secret() == "synthetic");
+        }
+        for (entry_type, id, kind, mode) in [
+            ("credential", "credential.username", "text", "derived"),
+            ("credential", "credential.username", "concealed", "runtime"),
+            ("credential", "credential.unknown", "text", "runtime"),
+            ("credential", "credential.totp", "totp", "runtime"),
+            ("creditCard", "creditCard.cardNumber", "text", "runtime"),
+        ] {
+            let payload = reference_payload(entry_type, id, kind, mode);
+            assert!(
+                resolve_script_reference_payload_field(&payload, id).is_err(),
+                "{id} {kind} {mode}"
+            );
+        }
+        for (entry_type, id, kind) in [
+            ("credential", "credential.username", "text"),
+            ("credential", "credential.urlDomain", "text"),
+            ("creditCard", "creditCard.cardNumber", "concealed"),
+        ] {
+            let payload = reference_payload(entry_type, id, kind, "runtime");
+            assert!(resolve_grant_payload_field(&payload, id).is_err(), "{id}");
         }
     }
 

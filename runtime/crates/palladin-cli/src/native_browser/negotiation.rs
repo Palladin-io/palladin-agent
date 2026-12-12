@@ -78,7 +78,7 @@ mod tests {
             (fixture["ready"].clone(), Mode::Multiplex),
             (fixture["legacyRejection"].clone(), Mode::Legacy),
         ] {
-            let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+            let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
             let (mut session, peer) = ExtensionPeer::start(&identity);
             let (host, mut browser) = tokio::io::duplex(65536);
             let (mut input, mut output) = tokio::io::split(host);
@@ -104,7 +104,7 @@ mod tests {
             json!({"protocol":INJECT_PROVIDER_PROTOCOL,"type":"inject.result","transactionId":null,"outcome":"injected"}),
             json!({"protocol":INJECT_PROVIDER_PROTOCOL,"type":"inject.result","transactionId":"another-operation","outcome":"rejected"}),
         ] {
-            let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+            let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
             let (mut session, peer) = ExtensionPeer::start(&identity);
             let (host, mut browser) = tokio::io::duplex(65536);
             let (mut input, mut output) = tokio::io::split(host);

@@ -14,14 +14,26 @@ use thiserror::Error;
 use crate::host::ApiHost;
 
 pub const PUBLIC_SCHEMA_VERSION: u32 = 3;
+/// Profile config schema of an Agent whose signing key generation 2 is the hybrid
+/// `palladin-ed25519-mldsa65-v1` key. It signs the profile binding; the registry and the
+/// integrity trust state keep `PUBLIC_SCHEMA_VERSION`.
+pub const HYBRID_PROFILE_SCHEMA_VERSION: u32 = 4;
+pub const HYBRID_SIGNATURE_SUITE_ID: &str = "palladin-ed25519-mldsa65-v1";
+pub const HYBRID_SIGNING_KEY_VERSION: u32 = 2;
+const VAULT_SIGNING_KEY_KIND: u16 = 3;
 
 const REGISTRY_DIGEST_DOMAIN: &[u8] = b"palladin.public-registry.v3\0";
 const PROFILE_CONFIG_DIGEST_DOMAIN: &[u8] = b"palladin.public-profile-config.v3\0";
+const HYBRID_PROFILE_CONFIG_DIGEST_DOMAIN: &[u8] = b"palladin.public-profile-config.v4\0";
 const PROFILE_BINDING_DOMAIN: &[u8] = b"palladin.profile-binding.v1\0";
+const HYBRID_PROFILE_BINDING_DOMAIN: &[u8] = b"palladin.profile-binding.v2\0";
+const HYBRID_SIGNING_PUBLIC_KEY_BYTES: usize = 1984;
+const HYBRID_SIGNATURE_BYTES: usize = 3373;
 const SHA256_HEX_LENGTH: usize = 64;
 const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 const ED25519_SIGNATURE_BYTES: usize = 64;
 const X25519_PUBLIC_KEY_BYTES: usize = 32;
+const MAX_ENCRYPTION_PUBLIC_KEY_BYTES: usize = 4096;
 const SHA256_BYTES: usize = 32;
 const MAX_AGENT_TYPE_CODE_POINTS: usize = 100;
 const MAX_AGENT_TYPE_BYTES: usize = MAX_AGENT_TYPE_CODE_POINTS * 4;
@@ -124,10 +136,23 @@ pub struct PublicProfileConfig {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub agent_active: bool,
+    /// The Agent's currently registered encryption public key.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encryption_public_key: Option<String>,
+    /// The replaced encryption public key, kept while envelopes still address it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_encryption_public_key: Option<String>,
+    /// The key the Agent was registered with, sent as `X-Agent-Key` for its whole lifetime once
+    /// the encryption key has been replaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_public_key: Option<String>,
+    /// The Ed25519 signing key (generation 1). It keeps signing the structures that have not
+    /// migrated to a hybrid schema.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signing_public_key: Option<String>,
+    /// Schema 4 only: the hybrid signing key that signs this profile and every request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<PublicSigningKey>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vault_trust_anchors: Vec<PublicVaultTrustAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -135,6 +160,24 @@ pub struct PublicProfileConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approver_trust_anchor: Option<PublicApproverTrustAnchor>,
     pub binding_signature: String,
+}
+
+/// Signature-suite v1 publication of the Agent signing key (key kind 2).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicSigningKey {
+    pub signature_suite_id: String,
+    pub key_version: u32,
+    /// Canonical unpadded base64url of the exact suite public key.
+    pub public_key: String,
+}
+
+impl PublicSigningKey {
+    fn validate(&self) -> bool {
+        self.signature_suite_id == HYBRID_SIGNATURE_SUITE_ID
+            && self.key_version == HYBRID_SIGNING_KEY_VERSION
+            && is_canonical_base64url(&self.public_key, HYBRID_SIGNING_PUBLIC_KEY_BYTES)
+    }
 }
 
 /// Pinned organization approver key for Agent Submissions.
@@ -149,8 +192,14 @@ pub struct PublicApproverTrustAnchor {
     pub organization_id: String,
     pub key_version: u32,
     pub manifest_revision: String,
+    /// Absent for the Ed25519 key of v1/v2 manifests, so their commitment is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key_suite_id: Option<String>,
     pub signing_public_key: String,
     pub message_public_key: String,
+    /// Suite published by a successor approver manifest; absent for v1 manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_key_suite_id: Option<String>,
 }
 
 impl PublicApproverTrustAnchor {
@@ -158,8 +207,20 @@ impl PublicApproverTrustAnchor {
         is_canonical_uuid(&self.organization_id)
             && self.key_version > 0
             && is_canonical_positive_revision(&self.manifest_revision)
-            && is_canonical_base64url(&self.signing_public_key, ED25519_PUBLIC_KEY_BYTES)
-            && is_canonical_base64url(&self.message_public_key, X25519_PUBLIC_KEY_BYTES)
+            && signing_key_suite_bytes(self.signing_key_suite_id.as_deref())
+                .is_some_and(|bytes| is_canonical_base64url(&self.signing_public_key, bytes))
+            && match &self.message_key_suite_id {
+                None => is_canonical_base64url(&self.message_public_key, X25519_PUBLIC_KEY_BYTES),
+                Some(suite) => {
+                    is_safe_public_text(suite, 64)
+                        && URL_SAFE_NO_PAD
+                            .decode(&self.message_public_key)
+                            .is_ok_and(|key| {
+                                (32..=MAX_ENCRYPTION_PUBLIC_KEY_BYTES).contains(&key.len())
+                                    && URL_SAFE_NO_PAD.encode(key) == self.message_public_key
+                            })
+                }
+            }
     }
 }
 
@@ -180,6 +241,10 @@ pub struct PublicVaultTrustAnchor {
     pub organization_id: String,
     pub vault_id: String,
     pub agent_access_epoch: u64,
+    /// Absent for an Ed25519 Vault signing key, so anchors pinned before the hybrid suite keep
+    /// their exact commitment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_signing_key_suite_id: Option<String>,
     pub vault_signing_public_key: String,
     pub vault_signing_key_fingerprint: String,
     pub manifest_revision: String,
@@ -192,9 +257,12 @@ impl PublicVaultTrustAnchor {
         is_canonical_uuid(&self.organization_id)
             && is_canonical_uuid(&self.vault_id)
             && self.agent_access_epoch > 0
-            && is_canonical_base64url(&self.vault_signing_public_key, ED25519_PUBLIC_KEY_BYTES)
+            && signing_key_suite_bytes(self.vault_signing_key_suite_id.as_deref())
+                .is_some_and(|bytes| is_canonical_base64url(&self.vault_signing_public_key, bytes))
             && is_canonical_base64url(&self.vault_signing_key_fingerprint, SHA256_BYTES)
             && signing_key_fingerprint_matches(
+                self.vault_signing_key_suite_id.as_deref(),
+                VAULT_SIGNING_KEY_KIND,
                 &self.vault_signing_public_key,
                 &self.vault_signing_key_fingerprint,
             )
@@ -245,14 +313,33 @@ pub struct LegacyPublicProfileConfigV2 {
 impl PublicProfileConfig {
     fn validate(&self) -> Result<(), PublicStoreError> {
         self.validate_binding_fields()?;
-        if !is_canonical_base64(&self.binding_signature, ED25519_SIGNATURE_BYTES) {
+        let signature_bytes = if self.is_hybrid() {
+            HYBRID_SIGNATURE_BYTES
+        } else {
+            ED25519_SIGNATURE_BYTES
+        };
+        if !is_canonical_base64(&self.binding_signature, signature_bytes) {
             return Err(PublicStoreError::InvalidPublicData);
         }
         Ok(())
     }
 
+    /// Profile schema 4: the binding is signed by the hybrid signing key it names.
+    #[must_use]
+    pub fn is_hybrid(&self) -> bool {
+        self.schema_version == HYBRID_PROFILE_SCHEMA_VERSION
+    }
+
     fn validate_binding_fields(&self) -> Result<(), PublicStoreError> {
-        if self.schema_version != PUBLIC_SCHEMA_VERSION
+        let schema_consistent = match self.schema_version {
+            PUBLIC_SCHEMA_VERSION => self.signing_key.is_none(),
+            HYBRID_PROFILE_SCHEMA_VERSION => self
+                .signing_key
+                .as_ref()
+                .is_some_and(PublicSigningKey::validate),
+            _ => false,
+        };
+        if !schema_consistent
             || !is_opaque_id(&self.identity_id)
             || !is_opaque_id(&self.organization_credential_id)
             || self
@@ -270,10 +357,11 @@ impl PublicProfileConfig {
                 .as_deref()
                 .is_some_and(|value| !is_safe_public_text(value, 256))
             || (self.agent_active && self.agent_id.is_none())
-            || !valid_optional_public_key(
-                self.encryption_public_key.as_deref(),
-                X25519_PUBLIC_KEY_BYTES,
-            )
+            || !valid_optional_encryption_key(self.encryption_public_key.as_deref())
+            || !valid_optional_encryption_key(self.previous_encryption_public_key.as_deref())
+            || !valid_optional_encryption_key(self.registration_public_key.as_deref())
+            || (self.previous_encryption_public_key.is_some()
+                && self.previous_encryption_public_key == self.encryption_public_key)
             || !valid_optional_public_key(
                 self.signing_public_key.as_deref(),
                 ED25519_PUBLIC_KEY_BYTES,
@@ -437,7 +525,11 @@ pub fn registry_digest(registry: &PublicRegistry) -> Result<String, PublicStoreE
 /// including its identity binding and Ed25519 binding signature.
 pub fn profile_config_digest(config: &PublicProfileConfig) -> Result<String, PublicStoreError> {
     config.validate()?;
-    let mut digest = CanonicalDigest::new(PROFILE_CONFIG_DIGEST_DOMAIN);
+    let mut digest = CanonicalDigest::new(if config.is_hybrid() {
+        HYBRID_PROFILE_CONFIG_DIGEST_DOMAIN
+    } else {
+        PROFILE_CONFIG_DIGEST_DOMAIN
+    });
     digest.u32(config.schema_version);
     digest.text(&config.identity_id);
     digest.text(&config.host);
@@ -469,17 +561,52 @@ pub fn profile_config_digest(config: &PublicProfileConfig) -> Result<String, Pub
         digest.text(&anchor.signing_public_key);
         digest.text(&anchor.message_public_key);
     }
+    if let Some(suite) = config
+        .approver_trust_anchor
+        .as_ref()
+        .and_then(|anchor| anchor.message_key_suite_id.as_ref())
+    {
+        digest.u32(7);
+        digest.text(suite);
+    }
+    if let Some(suite) = config
+        .approver_trust_anchor
+        .as_ref()
+        .and_then(|anchor| anchor.signing_key_suite_id.as_ref())
+    {
+        digest.u32(10);
+        digest.text(suite);
+    }
+    if let Some(registration) = &config.registration_public_key {
+        digest.u32(8);
+        digest.text(registration);
+    }
+    if let Some(previous) = &config.previous_encryption_public_key {
+        digest.u32(6);
+        digest.text(previous);
+    }
+    if let Some(signing_key) = &config.signing_key {
+        digest.u32(9);
+        digest.text(&signing_key.signature_suite_id);
+        digest.u32(signing_key.key_version);
+        digest.text(&signing_key.public_key);
+    }
     digest.text(&config.binding_signature);
     Ok(digest.finish())
 }
 
-/// Canonical bytes signed by the Agent's Ed25519 private identity.
+/// Canonical bytes signed by the Agent's Ed25519 identity (schema 3) or hybrid signing key
+/// (schema 4).
 ///
 /// Every trust-tuple field is included. The signature itself is the sole excluded field, avoiding
 /// a circular signing input.
 pub fn profile_binding_bytes(config: &PublicProfileConfig) -> Result<Vec<u8>, PublicStoreError> {
     config.validate_binding_fields()?;
-    let mut bytes = CanonicalBytes::new(PROFILE_BINDING_DOMAIN);
+    let mut bytes = CanonicalBytes::new(if config.is_hybrid() {
+        HYBRID_PROFILE_BINDING_DOMAIN
+    } else {
+        PROFILE_BINDING_DOMAIN
+    });
     bytes.u32(config.schema_version);
     bytes.text(&config.identity_id);
     bytes.text(&config.host);
@@ -508,6 +635,36 @@ pub fn profile_binding_bytes(config: &PublicProfileConfig) -> Result<Vec<u8>, Pu
         bytes.text(&anchor.signing_public_key);
         bytes.text(&anchor.message_public_key);
     }
+    if let Some(suite) = config
+        .approver_trust_anchor
+        .as_ref()
+        .and_then(|anchor| anchor.message_key_suite_id.as_ref())
+    {
+        bytes.u32(7);
+        bytes.text(suite);
+    }
+    if let Some(suite) = config
+        .approver_trust_anchor
+        .as_ref()
+        .and_then(|anchor| anchor.signing_key_suite_id.as_ref())
+    {
+        bytes.u32(10);
+        bytes.text(suite);
+    }
+    if let Some(registration) = &config.registration_public_key {
+        bytes.u32(8);
+        bytes.text(registration);
+    }
+    if let Some(previous) = &config.previous_encryption_public_key {
+        bytes.u32(6);
+        bytes.text(previous);
+    }
+    if let Some(signing_key) = &config.signing_key {
+        bytes.u32(9);
+        bytes.text(&signing_key.signature_suite_id);
+        bytes.u32(signing_key.key_version);
+        bytes.text(&signing_key.public_key);
+    }
     Ok(bytes.finish())
 }
 
@@ -528,6 +685,14 @@ fn append_trust_anchors_digest(digest: &mut CanonicalDigest, anchors: &[PublicVa
         digest.u32(anchor.manifest_signing_key_version);
         digest.u32(anchor.vdk_version);
     }
+    // Only anchors that name a suite extend the commitment; Ed25519 anchors keep theirs.
+    for anchor in anchors {
+        if let Some(suite) = &anchor.vault_signing_key_suite_id {
+            digest.u32(11);
+            digest.text(&anchor.vault_id);
+            digest.text(suite);
+        }
+    }
 }
 
 fn append_trust_anchors_bytes(bytes: &mut CanonicalBytes, anchors: &[PublicVaultTrustAnchor]) {
@@ -545,6 +710,13 @@ fn append_trust_anchors_bytes(bytes: &mut CanonicalBytes, anchors: &[PublicVault
         bytes.text(&anchor.manifest_revision);
         bytes.u32(anchor.manifest_signing_key_version);
         bytes.u32(anchor.vdk_version);
+    }
+    for anchor in anchors {
+        if let Some(suite) = &anchor.vault_signing_key_suite_id {
+            bytes.u32(11);
+            bytes.text(&anchor.vault_id);
+            bytes.text(suite);
+        }
     }
 }
 
@@ -740,6 +912,17 @@ fn valid_optional_public_key(value: Option<&str>, expected_bytes: usize) -> bool
     value.is_none_or(|value| is_canonical_base64(value, expected_bytes))
 }
 
+/// The exact length belongs to the key's suite and is checked against the stored private key
+/// when the identity is loaded; the profile only bounds and canonicalizes it.
+fn valid_optional_encryption_key(value: Option<&str>) -> bool {
+    value.is_none_or(|value| {
+        STANDARD.decode(value).is_ok_and(|decoded| {
+            (32..=MAX_ENCRYPTION_PUBLIC_KEY_BYTES).contains(&decoded.len())
+                && STANDARD.encode(decoded) == value
+        })
+    })
+}
+
 fn is_canonical_base64(value: &str, expected_bytes: usize) -> bool {
     STANDARD
         .decode(value)
@@ -769,7 +952,23 @@ fn is_canonical_positive_revision(value: &str) -> bool {
         .is_ok_and(|revision| revision > 0 && revision.to_string() == value)
 }
 
-fn signing_key_fingerprint_matches(public_key: &str, fingerprint: &str) -> bool {
+/// The exact public key length of a signature-suite v1 suite; absent means the frozen Ed25519.
+fn signing_key_suite_bytes(suite: Option<&str>) -> Option<usize> {
+    match suite {
+        None => Some(ED25519_PUBLIC_KEY_BYTES),
+        Some(HYBRID_SIGNATURE_SUITE_ID) => Some(HYBRID_SIGNING_PUBLIC_KEY_BYTES),
+        // An Ed25519 key is recorded without a suite; naming it would fork its commitment.
+        Some(_) => None,
+    }
+}
+
+/// Signature-suite v1 fingerprint; the frozen Ed25519 formula omits the suite.
+fn signing_key_fingerprint_matches(
+    suite: Option<&str>,
+    key_kind: u16,
+    public_key: &str,
+    fingerprint: &str,
+) -> bool {
     let (Ok(public_key), Ok(fingerprint)) = (
         URL_SAFE_NO_PAD.decode(public_key),
         URL_SAFE_NO_PAD.decode(fingerprint),
@@ -779,7 +978,11 @@ fn signing_key_fingerprint_matches(public_key: &str, fingerprint: &str) -> bool 
     let mut digest = Sha256::new();
     digest.update(b"PLDNV2FP");
     digest.update(2_u16.to_be_bytes());
-    digest.update(3_u16.to_be_bytes());
+    digest.update(key_kind.to_be_bytes());
+    if let Some(suite) = suite {
+        digest.update(u16::try_from(suite.len()).unwrap_or(u16::MAX).to_be_bytes());
+        digest.update(suite.as_bytes());
+    }
     digest.update(public_key);
     digest.finalize().as_slice() == fingerprint
 }
@@ -946,10 +1149,11 @@ mod tests {
     use sha2::Digest;
 
     use super::{
-        PUBLIC_SCHEMA_VERSION, PublicAgentEntry, PublicApproverTrustAnchor,
-        PublicDiscoveryCacheCommitment, PublicProfileConfig, PublicRegistry,
-        PublicVaultTrustAnchor, load_profile_config, load_registry, profile_binding_bytes,
-        profile_config_digest, registry_digest, save_profile_config, save_registry,
+        HYBRID_SIGNATURE_SUITE_ID, HYBRID_SIGNING_PUBLIC_KEY_BYTES, PUBLIC_SCHEMA_VERSION,
+        PublicAgentEntry, PublicApproverTrustAnchor, PublicDiscoveryCacheCommitment,
+        PublicProfileConfig, PublicRegistry, PublicVaultTrustAnchor, load_profile_config,
+        load_registry, profile_binding_bytes, profile_config_digest, registry_digest,
+        save_profile_config, save_registry,
     };
 
     fn fixture_config(host: &str) -> PublicProfileConfig {
@@ -964,10 +1168,13 @@ mod tests {
             encryption_public_key: Some(
                 base64::engine::general_purpose::STANDARD.encode([3_u8; 32]),
             ),
+            previous_encryption_public_key: None,
+            registration_public_key: None,
             signing_public_key: Some(base64::engine::general_purpose::STANDARD.encode([5_u8; 32])),
             vault_trust_anchors: Vec::new(),
             discovery_cache: None,
             approver_trust_anchor: None,
+            signing_key: None,
             binding_signature: base64::engine::general_purpose::STANDARD.encode([7_u8; 64]),
         }
     }
@@ -982,6 +1189,7 @@ mod tests {
             organization_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
             vault_id: vault_id.to_owned(),
             agent_access_epoch: 7,
+            vault_signing_key_suite_id: None,
             vault_signing_public_key: base64::engine::general_purpose::URL_SAFE_NO_PAD
                 .encode(signing_public_key),
             vault_signing_key_fingerprint: base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -1031,8 +1239,10 @@ mod tests {
             organization_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
             key_version: 1,
             manifest_revision: "1".to_owned(),
+            signing_key_suite_id: None,
             signing_public_key: encode([12; 32]),
             message_public_key: encode([13; 32]),
+            message_key_suite_id: None,
         });
         let binding_v1 = profile_binding_bytes(&config).expect("anchor-bound binding");
         let digest_v1 = profile_config_digest(&config).expect("anchor-bound digest");
@@ -1218,6 +1428,96 @@ mod tests {
             !serialized.contains("vaultTrustAnchors"),
             "empty anchors must preserve the legacy v3 representation"
         );
+    }
+
+    /// Anchors pinned before the hybrid suite keep their exact JSON and commitment; a hybrid
+    /// anchor names its suite and extends both.
+    #[test]
+    fn vault_signing_key_suite_extends_only_hybrid_anchor_commitments() {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let mut config = fixture_config("https://api.palladin.io");
+        config.vault_trust_anchors = vec![fixture_anchor("11111111-1111-4111-8111-111111111111")];
+        // Computed with the anchor format that predates the suite field.
+        assert_eq!(
+            profile_config_digest(&config).expect("Ed25519 digest"),
+            "b97bc1e791443ac31bdfbe5d2728f78cd2fd58657e1e4d47fa4911d2d3260e86"
+        );
+        let ed25519_json = serde_json::to_value(&config.vault_trust_anchors[0]).expect("JSON");
+        assert!(ed25519_json.get("vaultSigningKeySuiteId").is_none());
+        let binding = profile_binding_bytes(&config).expect("binding");
+        let digest = profile_config_digest(&config).expect("digest");
+
+        let hybrid_key = [21_u8; HYBRID_SIGNING_PUBLIC_KEY_BYTES];
+        let mut fingerprint = sha2::Sha256::new();
+        fingerprint.update(b"PLDNV2FP");
+        fingerprint.update(2_u16.to_be_bytes());
+        fingerprint.update(3_u16.to_be_bytes());
+        fingerprint.update(
+            u16::try_from(HYBRID_SIGNATURE_SUITE_ID.len())
+                .expect("suite length")
+                .to_be_bytes(),
+        );
+        fingerprint.update(HYBRID_SIGNATURE_SUITE_ID.as_bytes());
+        fingerprint.update(hybrid_key);
+        let mut hybrid = config.clone();
+        let anchor = &mut hybrid.vault_trust_anchors[0];
+        anchor.vault_signing_key_suite_id = Some(HYBRID_SIGNATURE_SUITE_ID.to_owned());
+        anchor.vault_signing_public_key = encode(&hybrid_key);
+        anchor.vault_signing_key_fingerprint = encode(&fingerprint.finalize());
+        anchor.manifest_signing_key_version = 3;
+        let hybrid_binding = profile_binding_bytes(&hybrid).expect("hybrid binding");
+        assert_ne!(hybrid_binding, binding);
+        assert_ne!(
+            profile_config_digest(&hybrid).expect("hybrid digest"),
+            digest
+        );
+        let json = serde_json::to_value(&hybrid.vault_trust_anchors[0]).expect("JSON");
+        assert_eq!(json["vaultSigningKeySuiteId"], HYBRID_SIGNATURE_SUITE_ID);
+        assert_eq!(
+            serde_json::from_value::<PublicVaultTrustAnchor>(json).expect("round trip"),
+            hybrid.vault_trust_anchors[0]
+        );
+
+        let mut suite_stripped = hybrid.clone();
+        suite_stripped.vault_trust_anchors[0].vault_signing_key_suite_id = None;
+        let mut ed25519_named = config.clone();
+        ed25519_named.vault_trust_anchors[0].vault_signing_key_suite_id =
+            Some("palladin-ed25519-v1".to_owned());
+        let mut short_hybrid = config.clone();
+        short_hybrid.vault_trust_anchors[0].vault_signing_key_suite_id =
+            Some(HYBRID_SIGNATURE_SUITE_ID.to_owned());
+        for invalid in [suite_stripped, ed25519_named, short_hybrid] {
+            assert!(profile_binding_bytes(&invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn approver_signing_key_suite_extends_only_hybrid_pins() {
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let mut config = fixture_config("https://api.palladin.io");
+        config.approver_trust_anchor = Some(PublicApproverTrustAnchor {
+            organization_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
+            key_version: 1,
+            manifest_revision: "1".to_owned(),
+            signing_key_suite_id: None,
+            signing_public_key: encode(&[12; 32]),
+            message_public_key: encode(&[13; 32]),
+            message_key_suite_id: None,
+        });
+        let binding = profile_binding_bytes(&config).expect("Ed25519 pin");
+        let mut hybrid = config.clone();
+        let anchor = hybrid.approver_trust_anchor.as_mut().expect("anchor");
+        anchor.signing_key_suite_id = Some(HYBRID_SIGNATURE_SUITE_ID.to_owned());
+        anchor.signing_public_key = encode(&[14; HYBRID_SIGNING_PUBLIC_KEY_BYTES]);
+        assert_ne!(profile_binding_bytes(&hybrid).expect("hybrid pin"), binding);
+
+        let mut short_hybrid = config.clone();
+        short_hybrid
+            .approver_trust_anchor
+            .as_mut()
+            .expect("anchor")
+            .signing_key_suite_id = Some(HYBRID_SIGNATURE_SUITE_ID.to_owned());
+        assert!(profile_binding_bytes(&short_hybrid).is_err());
     }
 
     #[test]

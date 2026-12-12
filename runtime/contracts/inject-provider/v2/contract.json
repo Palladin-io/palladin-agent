@@ -1,0 +1,68 @@
+{
+  "status": "candidate",
+  "protocol": "palladin.inject-provider.v2",
+  "supersedes": "palladin.inject-provider.v1 session (ephemeral X25519 on both sides, Ed25519 host signature), withdrawn 2026-12-07. No negotiation and no fallback: a v1 or any other protocol fails closed with unsupported-protocol.",
+  "scope": "The authenticated, encrypted session between the native host and the exact extension admitted by the browser's Native Messaging allowlist. The application messages carried inside secure frames keep their schema and its identifier palladin.inject-provider.v1; they are only ever exchanged inside a v2 session.",
+  "sessionSuite": "XWING-HKDF-SHA256-XCHACHA20POLY1305",
+  "kem": "X-Wing, draft-connolly-cfrg-xwing-kem-10 (ML-KEM-768 + X25519, SHA3-256 combiner)",
+  "kemPublicKeyBytes": 1216,
+  "kemCiphertextBytes": 1120,
+  "nonceBytes": 32,
+  "hostSigningKey": {
+    "signatureSuiteId": "palladin-ed25519-mldsa65-v1",
+    "keyKind": 8,
+    "keyKindName": "browser-host-signing",
+    "keyVersion": 1,
+    "publicKeyBytes": 1984,
+    "signatureBytes": 3373,
+    "storage": "One installation-scoped seed-form private key (64 bytes) in OS secure storage, generated fresh; never derived from or reusing the withdrawn Ed25519 host key."
+  },
+  "signatureContext": "PLDNV2SIG:INJECT-PROVIDER-SESSION:",
+  "encoding": "Binary JSON fields are canonical unpadded base64url of their exact length. item(x) = u32be(byteLength(x)) || x. Text items are UTF-8, binary items are raw bytes.",
+  "messages": {
+    "session.offer": ["protocol", "type", "signatureSuiteId", "hostSigningPublicKey"],
+    "session.open": ["protocol", "type", "extensionNonce", "extensionKemPublicKey"],
+    "session.ready": ["protocol", "type", "extensionNonce", "hostNonce", "kemCiphertext", "signature", "sessionId"],
+    "secure": ["protocol", "type", "sessionId", "sequence", "ciphertext"]
+  },
+  "handshake": [
+    "1. At the start of each Native Messaging port the host sends session.offer with its hybrid public key. The extension keeps it only for that port; the browser-authored Native Messaging allowlist, not the key, authorizes the extension.",
+    "2. The extension generates a fresh RAM-only X-Wing key pair and a 32-byte nonce and sends session.open.",
+    "3. The host rejects an extension KEM public key that is not exactly 1216 canonical bytes or fails the FIPS 203 encapsulation-key modulus check (public-key), encapsulates to it exactly once, signs the transcript with the hybrid key and returns session.ready.",
+    "4. The extension requires the echoed nonce, rebuilds the transcript from its own nonce, its own KEM public key and the offer key, verifies the hybrid signature with the offer key, checks sessionId and only then decapsulates."
+  ],
+  "transcript": "ASCII(signatureContext) || item(protocol) || item(sessionSuite) || item(signatureSuiteId) || item(extensionOrigin) || item(extensionNonce) || item(extensionKemPublicKey) || item(hostNonce) || item(kemCiphertext) || item(hostSigningPublicKey)",
+  "extensionOrigin": "The exact browser-supplied origin of the calling extension, for example chrome-extension://<32 a-p>/. Never a value from a message payload.",
+  "signature": "signature-suite v1 palladin-ed25519-mldsa65-v1 over the transcript with context = signatureContext. The verifier pins the offer key (keyKind 8, keyVersion 1) for the port; the suite comes from this contract, never from a frame.",
+  "sessionId": "base64url(SHA-256(UTF8(\"palladin.inject-provider.v2\\u0000session-id\\u0000\") || transcript || signature))",
+  "keyDerivation": {
+    "ikm": "X-Wing shared secret (32 bytes)",
+    "salt": "SHA-256(transcript)",
+    "info": "UTF8(\"palladin.inject-provider.v2\\u0000session-keys\\u0000\")",
+    "length": 112,
+    "layout": "[0..32) host-to-extension key, [32..64) extension-to-host key, [64..88) host-to-extension nonce base, [88..112) extension-to-host nonce base"
+  },
+  "secureFrames": {
+    "sequence": "Canonical decimal u64 string without leading zeroes. Each direction starts at 0 and accepts only its exact next value.",
+    "nonce": "Copy the direction's 24-byte nonce base and XOR its final eight bytes with u64be(sequence).",
+    "aad": "UTF8(\"palladin.inject-provider.v2\\u0000secure-frame\\u0000\") || UTF8(sessionId) || 0x00 || ASCII(\"host-to-extension\" | \"extension-to-host\") || 0x00 || u64be(sequence)",
+    "aead": "XChaCha20-Poly1305; ciphertext includes the 16-byte tag",
+    "maximumPlaintextBytes": 786291,
+    "maximumFrameBytes": 1048576,
+    "plaintextBound": "Chrome Native Messaging delivers a message from the native host of at most 1 MB (maximumFrameBytes of JSON, excluding the length prefix). maximumPlaintextBytes is the largest plaintext whose secure frame fits it in the worst case: ciphertext of plaintext + 16 tag bytes as unpadded base64url, a 20-digit sequence and the listed fields. Both directions use the same bound."
+  },
+  "errors": {
+    "unsupported-protocol": "A frame names another protocol, including any palladin.inject-provider.v1 session frame. The extension reports it as an outdated native host; the host closes the port.",
+    "shape": "Not an object, not exactly the listed fields, or an unexpected type",
+    "suite": "session.offer names a signature suite other than palladin-ed25519-mldsa65-v1",
+    "encoding": "A nonce, key, signature or session ID is not canonical unpadded base64url of its exact length",
+    "public-key": "The extension KEM public key is not exactly 1216 bytes or fails the FIPS 203 modulus check",
+    "kem-ciphertext": "The KEM ciphertext is not exactly 1120 canonical bytes",
+    "binding": "The echoed extension nonce differs",
+    "signature": "The hybrid signature does not verify with the offer key over the transcript the verifier rebuilt",
+    "session-id": "sessionId differs from the value derived from the transcript and signature",
+    "frame": "Another session, a replayed, reordered or non-canonical sequence, or a ciphertext outside its size bounds",
+    "authentication": "AEAD verification failed"
+  },
+  "lifecycle": "Ephemeral keys, shared secret and session material live in RAM for one Native Messaging port and are wiped when the port ends. A failure closes the port without fallback."
+}

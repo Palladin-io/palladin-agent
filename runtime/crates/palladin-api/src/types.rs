@@ -1,6 +1,7 @@
 use palladin_crypto::{
     AgentWrappedVaultKey, EncryptedCredential, EncryptedReasonEnvelope, MemberSecretEnvelope,
     ScriptExecutionEncryptedPackage, ScriptExecutionParameter, VaultEntryKeyEnvelope,
+    VaultSigningKeyChainItem,
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -639,12 +640,23 @@ pub struct VaultManifest {
     pub vault_id: String,
     pub agent_id: String,
     pub agent_x25519_fingerprint: String,
-    pub agent_ed25519_fingerprint: String,
+    /// Frozen format only; the hybrid format names the Agent signing key below instead.
+    #[serde(default)]
+    pub agent_ed25519_fingerprint: Option<String>,
+    #[serde(default)]
+    pub agent_signing_key_suite_id: Option<String>,
+    #[serde(default)]
+    pub agent_signing_key_version: Option<u32>,
+    #[serde(default)]
+    pub agent_signing_key_fingerprint: Option<String>,
     pub vault_signing_public_key: String,
     pub vault_signing_key_fingerprint: String,
     pub manifest_signing_key_version: u32,
     pub vault_agent_message_public_key: String,
     pub vault_agent_message_key_fingerprint: String,
+    /// Present exactly on successor manifests that publish the message key's suite.
+    #[serde(default)]
+    pub vault_agent_message_key_suite_id: Option<String>,
     pub agent_message_key_version: u32,
     pub vdk_version: u32,
     pub agent_wrapped_vdk_digest: String,
@@ -659,6 +671,9 @@ pub struct VaultManifest {
 pub struct AgentVaultManifestItem {
     pub envelope: AgentVaultDiscoveryEnvelope,
     pub manifest: VaultManifest,
+    /// The Vault's append-only signing key history, base generation first.
+    #[serde(default)]
+    pub vault_signing_key_chain: Vec<VaultSigningKeyChainItem>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -755,11 +770,61 @@ pub(crate) struct AgentDiscoveryDeltaBody<'a> {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(crate) struct EncryptionKeyRotationBody<'a> {
+    pub wrapper_suite_id: &'a str,
+    pub public_key: &'a str,
+    pub key_binding_signature: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature_suite_id: Option<&'a str>,
+}
+
+/// Backend view of the Agent's registered encryption key. `previous_key_envelope_count` is the
+/// number of envelopes that still address the replaced key; the replaced private key is
+/// deleted locally only when it is zero.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentEncryptionKeyStatus {
+    pub wrapper_suite_id: String,
+    pub key_version: u32,
+    pub key_fingerprint: String,
+    /// Counted by the Vault replica on `GET`; the registering `POST` does not report it.
+    #[serde(default)]
+    pub previous_key_envelope_count: Option<u64>,
+}
+
+/// The hybrid signing key (generation 2) with the Ed25519 continuity signature over it.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SigningKeyPublicationBody<'a> {
+    pub signature_suite_id: &'a str,
+    pub key_version: u32,
+    pub public_key: &'a str,
+    pub continuity_signature: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SigningKeyRotationBody<'a> {
+    pub signing_key: SigningKeyPublicationBody<'a>,
+}
+
+/// Backend view of the Agent's request signing key.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSigningKeyStatus {
+    pub signature_suite_id: String,
+    pub key_version: u32,
+    pub key_fingerprint: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct StartBrowserPairingBody<'a> {
     pub hostname: &'a str,
     pub pairing_id: &'a str,
-    pub public_key: &'a str,
+    pub encryption_public_key: &'a str,
     pub signing_public_key: &'a str,
+    pub signing_key: SigningKeyPublicationBody<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -780,7 +845,7 @@ pub struct StartBrowserPairingResponse {
 #[serde(rename_all = "camelCase")]
 pub struct BrowserPairingCredentialEnvelopeResponse {
     pub suite: String,
-    pub ephemeral_public_key: String,
+    pub kem_ciphertext: String,
     pub nonce: String,
     pub ciphertext: String,
 }
@@ -1000,7 +1065,7 @@ mod tests {
                         "resourceRevision": "1",
                         "wrappedKeyVersion": 1,
                         "memberKeyGeneration": 1,
-                        "recipientKeyKind": "agentX25519",
+                        "recipientKeyKind": "agentEncryption",
                         "recipientKeyVersion": 1,
                         "recipientFingerprint": "fingerprint",
                         "parentDescriptorHash": "hash"
@@ -1047,13 +1112,12 @@ mod tests {
             "agentId": null,
             "memberId": null
         });
+        // key-wrapper v1 omits absent wrapper fields; an explicit null is malformed.
         let wrapper_scope = serde_json::json!({
             "organizationId": "00112233-4455-4677-8899-aabbccddeeff",
             "vaultId": "11112222-3333-4444-8555-666677778888",
-            "entryId": null,
             "grantOrRequestId": "12345678-1234-4234-8234-1234567890ab",
-            "agentId": "fedcba98-7654-4321-8765-abcdefabcdef",
-            "memberId": null
+            "agentId": "fedcba98-7654-4321-8765-abcdefabcdef"
         });
         let mut granted = serde_json::json!({
             "access": "granted",
@@ -1076,11 +1140,9 @@ mod tests {
                         "scope": wrapper_scope,
                         "resourceRevision": "7",
                         "wrappedKeyVersion": 3,
-                        "memberKeyGeneration": null,
-                        "recipientKeyKind": "agentX25519",
+                        "recipientKeyKind": "agentEncryption",
                         "recipientKeyVersion": 2,
-                        "recipientFingerprint": "fingerprint",
-                        "parentDescriptorHash": null
+                        "recipientFingerprint": "fingerprint"
                     },
                     "encodedSealedKeyPackage": "wrapped-vault-key"
                 },
@@ -1200,7 +1262,7 @@ mod tests {
                             "resourceRevision": "1",
                             "wrappedKeyVersion": 1,
                             "memberKeyGeneration": 1,
-                            "recipientKeyKind": "agentX25519",
+                            "recipientKeyKind": "agentEncryption",
                             "recipientKeyVersion": 2,
                             "recipientFingerprint": "fingerprint",
                             "parentDescriptorHash": "hash"

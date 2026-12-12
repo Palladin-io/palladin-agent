@@ -9,6 +9,7 @@ mod browser_pairing;
 mod discovery;
 mod form_map_cache;
 mod integrity;
+mod local_cache;
 mod submission;
 pub mod version_policy;
 
@@ -45,9 +46,10 @@ use palladin_core::profiles::{
     purge_profile, rename_profile, set_default, set_profile_type,
 };
 use palladin_core::public_store::{
-    PUBLIC_SCHEMA_VERSION, PublicAgentEntry, PublicApproverTrustAnchor,
-    PublicDiscoveryCacheCommitment, PublicProfileConfig, PublicRegistry, PublicVaultTrustAnchor,
-    profile_binding_bytes, profile_config_digest, registry_digest,
+    HYBRID_PROFILE_SCHEMA_VERSION, PUBLIC_SCHEMA_VERSION, PublicAgentEntry,
+    PublicApproverTrustAnchor, PublicDiscoveryCacheCommitment, PublicProfileConfig, PublicRegistry,
+    PublicSigningKey, PublicVaultTrustAnchor, profile_binding_bytes, profile_config_digest,
+    registry_digest,
 };
 use palladin_core::secret::OrganizationApiKey;
 use palladin_core::terminal::shorten_identifier;
@@ -56,17 +58,22 @@ use palladin_credential::wait::{
     resolve_wait_policy,
 };
 use palladin_crypto::{
-    AgentIdentityBinding, BrowserPairingEnvelope, CredentialEnvelopeContext, DecryptedCredential,
-    Ed25519Identity, EncodedSuitePayload, EncryptedReasonContext, EnvelopeBinding,
-    EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope, ExpectedScriptExecutionPackageContext,
-    FullCredentialEnvelopeContext, FullScriptMemberSecretContext, PairingCandidate,
-    PairingRelayStatus, PinnedVaultTrust, RecipientKeyKind, SealedWrappedKey, SecretBytes,
-    VaultManifestV2, WrapperContext, WrapperPurpose, X25519Identity, X25519SealedBoxSuite,
-    XChaChaVaultSuite, confirm_pairing_from_relay, decode_base64url, decrypt_credential,
-    decrypt_full_credential, decrypt_full_script_member_secret, encode_script_execution_parameters,
-    key_fingerprint, open_browser_pairing_credential, open_local_discovery_cache,
-    open_script_execution_package, prepare_pairing, seal_local_discovery_cache,
-    verify_agent_wrapped_vault_key_producer, verify_current_manifest, verify_profile_binding,
+    AGENT_ED25519_SIGNING_KEY_VERSION, AGENT_SIGNING_KEY_KIND, AgentEncryptionKeys,
+    AgentEntrySubmission, AgentIdentityBinding, AgentSigningIdentity, AgentSigningKeyPins,
+    BrowserPairingContext, BrowserPairingEnvelope, CredentialEnvelopeContext, DecryptedCredential,
+    Ed25519Identity, EncodedSuitePayload, EncryptedReasonContext, EncryptionIdentity,
+    EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope,
+    ExpectedScriptExecutionPackageContext, FullCredentialEnvelopeContext,
+    FullScriptMemberSecretContext, HybridSigningIdentity, PairingCandidate, PairingRelayStatus,
+    PinnedSigningKey, PinnedVaultTrust, RecipientKeyKind, SIGNATURE_SUITE_ED25519_V1, SecretBytes,
+    SigningKeyPublication, VAULT_SIGNING_KEY_KIND, VaultManifestV2, VaultSigningKeyChainItem,
+    WrapperContext, WrapperPurpose, X25519Identity, XChaChaVaultSuite,
+    browser_pairing_agent_key_identifier, confirm_pairing_from_relay, decode_base64url,
+    decrypt_credential, decrypt_full_credential, decrypt_full_script_member_secret,
+    encode_script_execution_parameters, key_fingerprint, manifest_signing_key_pin,
+    open_browser_pairing_credential, open_script_execution_package, pin_signing_key,
+    prepare_pairing, verify_agent_wrapped_vault_key_producer, verify_current_manifest,
+    verify_hybrid_profile_binding, verify_profile_binding,
 };
 use palladin_exec::{
     CapturedScriptResult, EnvironmentError, SecretEnvironment, resolve_interpreter, run_command,
@@ -87,8 +94,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const AGENT_DISCOVERY_VDK_WRAPPER_PURPOSE: &str = "agentDiscoveryVdk";
-const AGENT_X25519_RECIPIENT_KEY_KIND: &str = "agentX25519";
+const AGENT_DISCOVERY_VDK_WRAPPER_PURPOSE: &str = "agentVaultDiscoveryKey";
+const AGENT_ENCRYPTION_RECIPIENT_KEY_KIND: &str = "agentEncryption";
 const AGENT_WRAPPED_VDK_DIGEST_PREFIX: &[u8] = b"PLDNV2DG:AGENT-WRAPPED-VDK:";
 
 use discovery::{DiscoveryPlaintext, LocalDiscoveryIndex};
@@ -99,11 +106,12 @@ use integrity::{
     SecretAllocation, SecretCopy, SecretDeletion, TRUST_OWNER_ID, TrustState, decode_trust_state,
     encode_trust_state, hex_digest, journal_path, load_journal, remove_journal, save_journal,
 };
+use local_cache::{open_local_discovery_cache, seal_local_discovery_cache};
 
 use palladin_credential::fields::{FieldSelector, resolve_field};
 use palladin_credential::secret::{
-    parse_member_script, parse_secret, resolve_grant_payload_field,
-    resolve_script_reference_member_field,
+    parse_member_script, parse_secret, resolve_script_reference_member_field,
+    resolve_script_reference_payload_field,
 };
 
 const DISCOVERY_SYNC_PAGE_SIZE: usize = 200;
@@ -849,37 +857,47 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
     ) -> Result<BrowserHostAuthorization, RuntimeError> {
         let stored_identity = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
         )?;
         let stored_token = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
             SecretSlot::BrowserHostLifecycleTokenV1,
         )?;
-        if stored_identity.is_some() && stored_token.is_some() {
-            return self.load_browser_host_authorization();
-        }
-        if stored_identity.is_none() && stored_token.is_some() {
-            return Err(RuntimeError::InvalidStoredSecret);
-        }
-        if let Some(secret) = stored_identity {
-            let identity = BrowserHostIdentity::from_secret_slice(secret.expose_secret())?;
-            let lifecycle_token = new_browser_host_lifecycle_token()?;
-            self.secrets.set(
-                BROWSER_HOST_IDENTITY_OWNER_ID,
-                SecretSlot::BrowserHostLifecycleTokenV1,
-                lifecycle_token.as_bytes(),
-            )?;
-            return Ok(BrowserHostAuthorization {
-                identity,
-                lifecycle_token,
-            });
-        }
+        let authorization = match (stored_identity, stored_token) {
+            (Some(_), Some(_)) => self.load_browser_host_authorization()?,
+            (Some(secret), None) => {
+                let identity = BrowserHostIdentity::from_secret_slice(secret.expose_secret())?;
+                let lifecycle_token = new_browser_host_lifecycle_token()?;
+                self.secrets.set(
+                    BROWSER_HOST_IDENTITY_OWNER_ID,
+                    SecretSlot::BrowserHostLifecycleTokenV1,
+                    lifecycle_token.as_bytes(),
+                )?;
+                BrowserHostAuthorization {
+                    identity,
+                    lifecycle_token,
+                }
+            }
+            // A fresh installation, or one that still holds only the withdrawn Ed25519 host key.
+            // The new identity gets a new lifecycle token, which revokes every older session.
+            (None, _) => self.provision_hybrid_browser_host_identity()?,
+        };
+        self.secrets.delete(
+            BROWSER_HOST_IDENTITY_OWNER_ID,
+            SecretSlot::BrowserHostEd25519SecretKeyV1,
+        )?;
+        Ok(authorization)
+    }
+
+    fn provision_hybrid_browser_host_identity(
+        &self,
+    ) -> Result<BrowserHostAuthorization, RuntimeError> {
         let identity = BrowserHostIdentity::generate()?;
         let lifecycle_token = new_browser_host_lifecycle_token()?;
         let secret = identity.secret_bytes();
         self.secrets.set(
             BROWSER_HOST_IDENTITY_OWNER_ID,
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
             secret.as_ref(),
         )?;
         if let Err(error) = self.secrets.set(
@@ -891,7 +909,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 .secrets
                 .delete(
                     BROWSER_HOST_IDENTITY_OWNER_ID,
-                    SecretSlot::BrowserHostEd25519SecretKeyV1,
+                    SecretSlot::BrowserHostHybridSigningKeyV1,
                 )
                 .is_err()
             {
@@ -964,6 +982,10 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         )?;
         self.secrets.delete(
             BROWSER_HOST_IDENTITY_OWNER_ID,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
+        )?;
+        self.secrets.delete(
+            BROWSER_HOST_IDENTITY_OWNER_ID,
             SecretSlot::BrowserHostEd25519SecretKeyV1,
         )?;
         Ok(BrowserHostRevocationGuard { _lock: lock })
@@ -972,7 +994,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
     fn load_browser_host_authorization(&self) -> Result<BrowserHostAuthorization, RuntimeError> {
         let identity = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
         )?;
         let lifecycle = self.secrets.get(
             BROWSER_HOST_IDENTITY_OWNER_ID,
@@ -1066,7 +1088,27 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         name: &str,
         agent_type: Option<String>,
     ) -> Result<CreatedProfile, RuntimeError> {
-        self.create_profile_locked_with_identity_id(name, agent_type, generate_opaque_id()?)
+        self.create_profile_locked_with_identity_id(
+            name,
+            agent_type,
+            generate_opaque_id()?,
+            InitialEncryptionKey::LegacyX25519,
+        )
+    }
+
+    /// Browser pairing registers an X-Wing key from the start (agent-pairing v2); the profile
+    /// never holds an X25519 encryption key.
+    fn create_pairing_profile_locked(
+        &self,
+        name: &str,
+        agent_type: Option<String>,
+    ) -> Result<CreatedProfile, RuntimeError> {
+        self.create_profile_locked_with_identity_id(
+            name,
+            agent_type,
+            generate_opaque_id()?,
+            InitialEncryptionKey::XWing,
+        )
     }
 
     fn create_profile_locked_with_identity_id(
@@ -1074,6 +1116,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         name: &str,
         agent_type: Option<String>,
         identity_id: String,
+        initial_encryption_key: InitialEncryptionKey,
     ) -> Result<CreatedProfile, RuntimeError> {
         let name = ProfileName::parse(name)?;
         let state = self.verified_state_locked()?;
@@ -1093,7 +1136,29 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         {
             return Err(ProfileError::InvalidIdentityId.into());
         }
-        let encryption = X25519Identity::generate()?;
+        // agent-pairing v2 registers the hybrid request signing key from the start.
+        let hybrid_signing = matches!(initial_encryption_key, InitialEncryptionKey::XWing)
+            .then(HybridSigningIdentity::generate)
+            .transpose()?;
+        let (encryption_public_key, encryption_slot, encryption_secret) =
+            match initial_encryption_key {
+                InitialEncryptionKey::LegacyX25519 => {
+                    let key = X25519Identity::generate()?;
+                    (
+                        key.public_key().to_vec(),
+                        SecretSlot::X25519PrivateKey,
+                        secrecy::SecretSlice::from(key.private_key_for_secure_storage().to_vec()),
+                    )
+                }
+                InitialEncryptionKey::XWing => {
+                    let key = EncryptionIdentity::generate()?;
+                    (
+                        key.public_key().to_vec(),
+                        SecretSlot::EncryptionKeyV4,
+                        key.secure_storage_bytes(),
+                    )
+                }
+            };
         let signing = Ed25519Identity::generate()?;
 
         self.begin_allocation(
@@ -1105,8 +1170,8 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
 
         if let Err(error) = self.secrets.set(
             &identity_id,
-            SecretSlot::X25519PrivateKey,
-            encryption.private_key_for_secure_storage(),
+            encryption_slot,
+            encryption_secret.expose_secret(),
         ) {
             self.rollback_allocation(
                 &state,
@@ -1122,6 +1187,21 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             SecretSlot::Ed25519SecretKey,
             signing_secret.expose_secret(),
         ) {
+            self.rollback_allocation(
+                &state,
+                &[SecretAllocation::Identity {
+                    identity_id: identity_id.clone(),
+                }],
+            )?;
+            return Err(error.into());
+        }
+        if let Some(hybrid) = &hybrid_signing
+            && let Err(error) = self.secrets.set(
+                &identity_id,
+                SecretSlot::HybridSigningKeyV1,
+                hybrid.secure_storage_bytes(),
+            )
+        {
             self.rollback_allocation(
                 &state,
                 &[SecretAllocation::Identity {
@@ -1155,7 +1235,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         Ok(CreatedProfile {
             name: name.as_str().to_owned(),
             identity_id,
-            encryption_public_key: STANDARD.encode(encryption.public_key()),
+            encryption_public_key: STANDARD.encode(encryption_public_key),
             signing_public_key: STANDARD.encode(signing.public_key()),
         })
     }
@@ -1401,7 +1481,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 Ok(agent) => (agent, false),
                 Err(RuntimeError::ProfileNotFound) => {
                     let name = profile_name.unwrap_or("default");
-                    self.create_profile_locked(name, metadata.agent_type.clone())?;
+                    self.create_pairing_profile_locked(name, metadata.agent_type.clone())?;
                     (self.resolve_profile_locked(Some(name))?, true)
                 }
                 Err(error) => return Err(error),
@@ -1457,9 +1537,8 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                     request.operation.authorization_prompt(),
                     &operation_binding,
                 )?;
-                let (encryption, signing) = self.load_identity_verified_authorized(
+                let (encryption, signing) = self.load_pairing_identity_authorized(
                     &agent.identity_id,
-                    None,
                     &authorization,
                     &operation_binding,
                 )?;
@@ -1508,7 +1587,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         };
 
         let client = BrowserPairingClient::new(host, pending.pairing_id(), &encryption, &signing)?;
-        let key_hint = client.public_key_hint();
+        let key_hint = client.public_key_hint()?;
         let cancellation = lease.cancellation_token();
         let effective_metadata = pending.metadata();
         let mut initial_status = None;
@@ -1634,18 +1713,23 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             .ok_or(RuntimeError::InvalidPairingResponse)?;
         let envelope = BrowserPairingEnvelope {
             suite: credential.suite,
-            ephemeral_public_key: credential.ephemeral_public_key,
+            kem_ciphertext: credential.kem_ciphertext,
             nonce: credential.nonce,
             ciphertext: credential.ciphertext,
         };
         let plaintext = open_browser_pairing_credential(
-            pending.pairing_id(),
-            &organization_id.to_string(),
-            &agent_id.to_string(),
-            &api_key_id.to_string(),
+            &BrowserPairingContext {
+                pairing_id: pending.pairing_id(),
+                organization_id: &organization_id.to_string(),
+                agent_id: &agent_id.to_string(),
+                api_key_id: &api_key_id.to_string(),
+                signing_public_key: signing.public_key(),
+                encryption_public_key: &pending.encryption_public_key()?,
+            },
             &encryption,
             &envelope,
         )?;
+        let agent_key_identifier = browser_pairing_agent_key_identifier(&encryption)?;
         let organization_api_key = OrganizationApiKey::new(plaintext.expose_secret().to_owned());
         let organization_credential_id = generate_opaque_id()?;
         let allocation = SecretAllocation::OrganizationCredential {
@@ -1694,8 +1778,12 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             return Err(error.into());
         }
 
+        let hybrid_publication = signing
+            .hybrid()
+            .ok_or(RuntimeError::MissingIdentity)?
+            .publication();
         let mut config = PublicProfileConfig {
-            schema_version: PUBLIC_SCHEMA_VERSION,
+            schema_version: HYBRID_PROFILE_SCHEMA_VERSION,
             identity_id: agent.identity_id.clone(),
             host: host_string,
             organization_credential_id: organization_credential_id.clone(),
@@ -1706,12 +1794,19 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             agent_id: Some(agent_id.to_string()),
             agent_active: true,
             encryption_public_key: Some(STANDARD.encode(encryption.public_key())),
+            previous_encryption_public_key: None,
+            registration_public_key: Some(STANDARD.encode(agent_key_identifier)),
             signing_public_key: Some(STANDARD.encode(signing.public_key())),
+            signing_key: Some(PublicSigningKey {
+                signature_suite_id: hybrid_publication.signature_suite_id,
+                key_version: hybrid_publication.key_version,
+                public_key: hybrid_publication.public_key,
+            }),
             binding_signature: STANDARD.encode([0_u8; 64]),
         };
         let binding =
             profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
-        config.binding_signature = STANDARD.encode(signing.sign_profile_binding(&binding));
+        config.binding_signature = profile_binding_signature(&config, &binding, &signing)?;
         let digest =
             profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
         let mut registry = state.registry.clone();
@@ -1914,7 +2009,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         let host_string = host.as_url().as_str().trim_end_matches('/').to_owned();
         let signing_public_key_bytes = *signing.public_key();
         let signing_public_key = STANDARD.encode(signing_public_key_bytes);
-        let encryption_public_key = STANDARD.encode(encryption.public_key());
+        let encryption_public_key = STANDARD.encode(encryption.current().public_key());
         let signing_context = existing_config
             .as_ref()
             .and_then(|config| config.agent_id.as_ref())
@@ -1925,7 +2020,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         let client = match ApiClient::new(
             host,
             organization_api_key,
-            &encryption,
+            &agent_key_identifier(existing_config.as_ref(), &encryption),
             hostname,
             signing_context,
         ) {
@@ -2039,13 +2134,29 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 agent_id,
                 agent_active,
                 encryption_public_key: Some(encryption_public_key),
+                previous_encryption_public_key: encryption
+                    .previous()
+                    .map(|previous| STANDARD.encode(previous.public_key())),
+                registration_public_key: existing_config
+                    .as_ref()
+                    .and_then(|config| config.registration_public_key.clone()),
                 signing_public_key: Some(signing_public_key),
+                signing_key: None,
                 binding_signature: STANDARD.encode([0_u8; 64]),
             };
+            // The hybrid key belongs to the registered Agent; a new registration starts at Ed25519.
+            if let Some(signing_key) = existing_config
+                .as_ref()
+                .filter(|existing| existing.agent_id == config.agent_id)
+                .and_then(|existing| existing.signing_key.clone())
+            {
+                config.schema_version = HYBRID_PROFILE_SCHEMA_VERSION;
+                config.signing_key = Some(signing_key);
+            }
             let binding =
                 profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
             config.binding_signature =
-                STANDARD.encode(signing_for_binding.sign_profile_binding(&binding));
+                profile_binding_signature(&config, &binding, &signing_for_binding)?;
             let digest =
                 profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
             let mut registry = state.registry.clone();
@@ -2119,7 +2230,12 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             request.operation.authorization_prompt(),
             &operation_binding,
         )?;
-        let (encryption, signing) = self.load_identity_verified_authorized(
+        let StoredIdentity {
+            keys: encryption,
+            pending: pending_encryption_key,
+            signing,
+            pending_signing,
+        } = self.read_identity_authorized(
             &agent.identity_id,
             Some(&config),
             &authorization,
@@ -2131,7 +2247,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             &authorization,
             &operation_binding,
         )?;
-        let (_, signing_for_binding) = self.load_identity_verified_authorized(
+        let (_, mut signing_for_binding) = self.load_identity_verified_authorized(
             &agent.identity_id,
             Some(&config),
             &authorization,
@@ -2146,10 +2262,10 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                     agent_id: agent_id.clone(),
                     identity: signing,
                 });
-        let client = ApiClient::new(
+        let mut client = ApiClient::new(
             host,
             organization_api_key,
-            &encryption,
+            &agent_key_identifier(Some(&config), &encryption),
             hostname,
             signing_context,
         )?;
@@ -2175,6 +2291,23 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 Some(&signing_public_key),
             ) => result?,
         };
+        // The backend may have accepted a hybrid key before an interruption; after that it
+        // rejects the unversioned signature, so retry with the key still in flight.
+        let registration = match (&registration, pending_signing.as_ref()) {
+            (AgentRegistrationResult::InvalidKey, Some(pending)) => {
+                client.use_hybrid_request_signing(pending.try_clone()?)?;
+                within_lease(
+                    &lease,
+                    client.register_agent(
+                        None,
+                        agent.agent_type.as_deref(),
+                        Some(&signing_public_key),
+                    ),
+                )
+                .await??
+            }
+            _ => registration,
+        };
         lease
             .ensure_active()
             .map_err(|_| RuntimeError::OperationAuthorizationExpired)?;
@@ -2184,12 +2317,12 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         {
             update_registered_agent_id(&mut config, agent_id);
             config.agent_active = matches!(&registration, AgentRegistrationResult::Active { .. });
-            config.encryption_public_key = Some(STANDARD.encode(encryption.public_key()));
+            config.encryption_public_key = Some(STANDARD.encode(encryption.current().public_key()));
             config.signing_public_key = Some(STANDARD.encode(signing_public_key));
             let binding =
                 profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
             config.binding_signature =
-                STANDARD.encode(signing_for_binding.sign_profile_binding(&binding));
+                profile_binding_signature(&config, &binding, &signing_for_binding)?;
             let digest =
                 profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
             let mut registry = state.registry.clone();
@@ -2211,17 +2344,287 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 false,
             )?;
         }
-        if !matches!(&registration, AgentRegistrationResult::Active { .. }) {
+        let mut encryption_key = EncryptionKeyMigration::NotAttempted;
+        if matches!(&registration, AgentRegistrationResult::Active { .. }) {
+            // A failed step changes nothing durable and is retried on the next status, so it
+            // must not hide the registration result.
+            match self
+                .advance_encryption_key_migration(
+                    &agent.identity_id,
+                    config.clone(),
+                    &client,
+                    &encryption,
+                    pending_encryption_key,
+                    &signing_for_binding,
+                    &lease,
+                )
+                .await
+            {
+                Ok(step) => {
+                    config = step.config;
+                    encryption_key = step.migration;
+                }
+                Err(RuntimeError::OperationAuthorizationExpired) => {
+                    return Err(RuntimeError::OperationAuthorizationExpired);
+                }
+                Err(_) => encryption_key = EncryptionKeyMigration::Deferred,
+            }
+            match self
+                .advance_signing_key_migration(
+                    &agent.identity_id,
+                    config.clone(),
+                    &mut client,
+                    &mut signing_for_binding,
+                    pending_signing,
+                    &lease,
+                )
+                .await
+            {
+                Ok(migrated) => config = migrated,
+                Err(RuntimeError::OperationAuthorizationExpired) => {
+                    return Err(RuntimeError::OperationAuthorizationExpired);
+                }
+                Err(_) => {}
+            }
+        } else {
             self.discovery.lock().await.purge();
         }
         Ok(StatusOutcome {
             profile: agent,
             config,
             registration,
+            encryption_key,
         })
     }
 
-    pub fn open_session(
+    /// Moves an active Agent off a read-only wrapper suite without re-pairing. The new key is
+    /// stored before it is registered so an interrupted rotation retries with the same key,
+    /// and the replaced key is deleted only after the backend reports that no envelope still
+    /// addresses it and no pending submission names it.
+    #[allow(clippy::too_many_arguments)]
+    async fn advance_encryption_key_migration(
+        &self,
+        identity_id: &str,
+        mut config: PublicProfileConfig,
+        client: &ApiClient,
+        keys: &AgentEncryptionKeys,
+        pending: Option<EncryptionIdentity>,
+        signing: &AgentSigningIdentity,
+        lease: &OperationLease,
+    ) -> Result<MigrationStep, RuntimeError> {
+        let expect_key = |status: &palladin_api::AgentEncryptionKeyStatus,
+                          key: &EncryptionIdentity| {
+            let fingerprint =
+                URL_SAFE_NO_PAD.encode(key.fingerprint(RecipientKeyKind::AgentEncryption));
+            if status.wrapper_suite_id == key.suite_id() && status.key_fingerprint == fingerprint {
+                Ok(())
+            } else {
+                Err(RuntimeError::EncryptionKeyMismatch)
+            }
+        };
+        if keys.current().is_current_suite() {
+            let Some(previous) = keys.previous() else {
+                return Ok(MigrationStep::unchanged(
+                    config,
+                    EncryptionKeyMigration::Current,
+                ));
+            };
+            let status = within_lease(lease, client.get_encryption_key_status()).await??;
+            expect_key(&status, keys.current())?;
+            let Some(envelopes) = status.previous_key_envelope_count else {
+                return Ok(MigrationStep::unchanged(
+                    config,
+                    EncryptionKeyMigration::AwaitingRewrap {
+                        remaining_envelopes: None,
+                    },
+                ));
+            };
+            let remaining =
+                envelopes + pending_submissions_addressing(client, previous, lease).await?;
+            if remaining != 0 {
+                return Ok(MigrationStep::unchanged(
+                    config,
+                    EncryptionKeyMigration::AwaitingRewrap {
+                        remaining_envelopes: Some(remaining),
+                    },
+                ));
+            }
+            config.previous_encryption_public_key = None;
+            // The local discovery cache may still be sealed to the key being deleted.
+            config.discovery_cache = None;
+            self.discovery.lock().await.purge();
+            lease
+                .ensure_active()
+                .map_err(|_| RuntimeError::OperationAuthorizationExpired)?;
+            self.commit_signed_config(
+                identity_id,
+                &mut config,
+                signing,
+                vec![SecretDeletion::ReplacedEncryptionKey {
+                    identity_id: identity_id.to_owned(),
+                }],
+            )?;
+            return Ok(MigrationStep {
+                config,
+                change: KeyChange::PreviousDeleted,
+                migration: EncryptionKeyMigration::PreviousKeyDeleted,
+            });
+        }
+        if keys.previous().is_some() {
+            return Ok(MigrationStep::unchanged(
+                config,
+                EncryptionKeyMigration::Deferred,
+            ));
+        }
+        let agent_id = config
+            .agent_id
+            .as_deref()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or(RuntimeError::MissingAgentId)?;
+        let next = match pending {
+            Some(next) => next,
+            None => {
+                let next = EncryptionIdentity::generate()?;
+                lease
+                    .ensure_active()
+                    .map_err(|_| RuntimeError::OperationAuthorizationExpired)?;
+                self.secrets.set(
+                    identity_id,
+                    SecretSlot::EncryptionKeyV4,
+                    next.secure_storage_bytes().expose_secret(),
+                )?;
+                next
+            }
+        };
+        let binding =
+            signing.sign_encryption_key_rotation(agent_id.as_bytes(), keys.current(), &next)?;
+        let status = within_lease(lease, client.rotate_encryption_key(&next, &binding)).await??;
+        expect_key(&status, &next)?;
+        config.registration_public_key = config.encryption_public_key.clone();
+        config.previous_encryption_public_key = config.encryption_public_key.take();
+        config.encryption_public_key = Some(STANDARD.encode(next.public_key()));
+        lease
+            .ensure_active()
+            .map_err(|_| RuntimeError::OperationAuthorizationExpired)?;
+        self.commit_signed_config(identity_id, &mut config, signing, Vec::new())?;
+        Ok(MigrationStep {
+            config,
+            change: KeyChange::Rotated(next),
+            migration: EncryptionKeyMigration::AwaitingRewrap {
+                remaining_envelopes: None,
+            },
+        })
+    }
+
+    /// Moves an active Agent's request signing key to the hybrid suite (signing key generation
+    /// 2). The new key is stored before it is registered so an interrupted rotation retries with
+    /// the same key; the profile moves to schema 4 only after the backend accepted that key. The
+    /// Ed25519 key stays for the structures that have not migrated to a hybrid schema.
+    async fn advance_signing_key_migration(
+        &self,
+        identity_id: &str,
+        mut config: PublicProfileConfig,
+        client: &mut ApiClient,
+        signing: &mut AgentSigningIdentity,
+        pending: Option<HybridSigningIdentity>,
+        lease: &OperationLease,
+    ) -> Result<PublicProfileConfig, RuntimeError> {
+        if config.signing_key.is_some() {
+            return Ok(config);
+        }
+        let agent_id = config
+            .agent_id
+            .as_deref()
+            .and_then(|value| Uuid::parse_str(value).ok())
+            .ok_or(RuntimeError::MissingAgentId)?;
+        let resumed = pending.is_some();
+        let next = match pending {
+            Some(next) => next,
+            None => {
+                let next = HybridSigningIdentity::generate()?;
+                lease
+                    .ensure_active()
+                    .map_err(|_| RuntimeError::OperationAuthorizationExpired)?;
+                self.secrets.set(
+                    identity_id,
+                    SecretSlot::HybridSigningKeyV1,
+                    next.secure_storage_bytes(),
+                )?;
+                next
+            }
+        };
+        let continuity = signing.sign_signing_key_continuity(agent_id.as_bytes(), &next)?;
+        let status =
+            match within_lease(lease, client.rotate_signing_key(&next, &continuity)).await? {
+                Err(palladin_api::ApiError::Http(401)) if resumed => {
+                    client.use_hybrid_request_signing(next.try_clone()?)?;
+                    within_lease(lease, client.rotate_signing_key(&next, &continuity)).await??
+                }
+                result => result?,
+            };
+        let publication = next.publication();
+        if status.signature_suite_id != publication.signature_suite_id
+            || status.key_version != publication.key_version
+            || status.key_fingerprint
+                != URL_SAFE_NO_PAD.encode(
+                    publication
+                        .fingerprint()
+                        .map_err(|_| RuntimeError::SigningKeyMismatch)?,
+                )
+        {
+            return Err(RuntimeError::SigningKeyMismatch);
+        }
+        client.use_hybrid_request_signing(next.try_clone()?)?;
+        config.schema_version = HYBRID_PROFILE_SCHEMA_VERSION;
+        config.signing_key = Some(PublicSigningKey {
+            signature_suite_id: publication.signature_suite_id,
+            key_version: publication.key_version,
+            public_key: publication.public_key,
+        });
+        signing.set_hybrid(next);
+        lease
+            .ensure_active()
+            .map_err(|_| RuntimeError::OperationAuthorizationExpired)?;
+        self.commit_signed_config(identity_id, &mut config, signing, Vec::new())?;
+        Ok(config)
+    }
+
+    fn commit_signed_config(
+        &self,
+        identity_id: &str,
+        config: &mut PublicProfileConfig,
+        signing: &AgentSigningIdentity,
+        secret_deletions: Vec<SecretDeletion>,
+    ) -> Result<(), RuntimeError> {
+        let state = self.verified_state_locked()?;
+        let binding =
+            profile_binding_bytes(config).map_err(|_| RuntimeError::IntegrityViolation)?;
+        config.binding_signature = profile_binding_signature(config, &binding, signing)?;
+        let digest = profile_config_digest(config).map_err(|_| RuntimeError::IntegrityViolation)?;
+        let mut registry = state.registry.clone();
+        registry
+            .agents
+            .iter_mut()
+            .find(|entry| entry.identity_id == identity_id)
+            .ok_or(RuntimeError::IntegrityViolation)?
+            .config_digest = Some(digest);
+        self.commit_transition(
+            &state,
+            registry,
+            vec![ConfigWrite {
+                identity_id: identity_id.to_owned(),
+                config: config.clone(),
+            }],
+            Vec::new(),
+            secret_deletions,
+            false,
+        )
+    }
+
+    /// Opens an authorized session. An active Agent whose encryption key still uses a
+    /// read-only suite advances its key migration here, on its first authenticated backend
+    /// contact, so no separate command is needed.
+    pub async fn open_session(
         &self,
         profile_name: Option<&str>,
         hostname: &str,
@@ -2255,39 +2658,95 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             &organization_owners,
         );
         let scope = OperationScope::new(&profile.identity_id, &organization_owners)?;
-        let authorization = self.secrets.authorize_operation(
-            &scope,
-            request.operation.authorization_prompt(),
-            &binding,
-        )?;
-        let (encryption, signing) = self.load_identity_verified_authorized(
-            &profile.identity_id,
-            Some(&config),
-            &authorization,
-            &binding,
-        )?;
-        let organization_api_key = self.load_organization_api_key_authorized(
-            &config.organization_credential_id,
-            &authorization,
-            &binding,
-        )?;
+        // The hardened macOS authorization is not `Send`; it must be dropped before the
+        // key-migration `.await` so the session future stays `Send`.
+        let (stored, organization_api_key, lease) = {
+            let authorization = self.secrets.authorize_operation(
+                &scope,
+                request.operation.authorization_prompt(),
+                &binding,
+            )?;
+            let stored = self.read_identity_authorized(
+                &profile.identity_id,
+                Some(&config),
+                &authorization,
+                &binding,
+            )?;
+            let organization_api_key = self.load_organization_api_key_authorized(
+                &config.organization_credential_id,
+                &authorization,
+                &binding,
+            )?;
+            (stored, organization_api_key, authorization.into_lease()?)
+        };
+        let StoredIdentity {
+            keys: encryption,
+            pending: pending_encryption_key,
+            signing,
+            pending_signing,
+        } = stored;
         let host = ApiHost::parse(&config.host).map_err(|_| RuntimeError::InvalidPublicConfig)?;
         let agent_id = config
             .agent_id
             .as_ref()
             .ok_or(RuntimeError::MissingAgentId)?;
-        let profile_signing = Ed25519Identity::from_libsodium_secret(
-            signing
-                .libsodium_secret_for_secure_storage()
-                .expose_secret()
-                .to_vec(),
-        )?;
+        let mut profile_signing = signing.try_clone()?;
         let signing = Some(palladin_api::SigningContext {
             agent_id: agent_id.clone(),
             identity: signing,
         });
-        let api = ApiClient::new(host, organization_api_key, &encryption, hostname, signing)?;
-        let lease = authorization.into_lease()?;
+        let mut api = ApiClient::new(
+            host,
+            organization_api_key,
+            &agent_key_identifier(Some(&config), &encryption),
+            hostname,
+            signing,
+        )?;
+        let config = if config.agent_active {
+            // A failed step changes nothing durable and is retried on the next session.
+            match self
+                .advance_signing_key_migration(
+                    &profile.identity_id,
+                    config.clone(),
+                    &mut api,
+                    &mut profile_signing,
+                    pending_signing,
+                    &lease,
+                )
+                .await
+            {
+                Ok(migrated) => migrated,
+                Err(RuntimeError::OperationAuthorizationExpired) => {
+                    return Err(RuntimeError::OperationAuthorizationExpired);
+                }
+                Err(_) => config,
+            }
+        } else {
+            config
+        };
+        let (config, encryption) = if config.agent_active {
+            // A failed step changes nothing durable and is retried on the next session.
+            match self
+                .advance_encryption_key_migration(
+                    &profile.identity_id,
+                    config.clone(),
+                    &api,
+                    &encryption,
+                    pending_encryption_key,
+                    &profile_signing,
+                    &lease,
+                )
+                .await
+            {
+                Ok(step) => (step.config, step.change.apply(encryption)?),
+                Err(RuntimeError::OperationAuthorizationExpired) => {
+                    return Err(RuntimeError::OperationAuthorizationExpired);
+                }
+                Err(_) => (config, encryption),
+            }
+        } else {
+            (config, encryption)
+        };
         Ok(RuntimeSession {
             profile,
             config,
@@ -2311,7 +2770,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         identity_id: &str,
         expected_anchor: &PublicVaultTrustAnchor,
         advanced: &PinnedVaultTrust,
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         let _lock = self.repository.acquire_transaction_lock()?;
@@ -2335,11 +2794,10 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         if advanced.manifest_revision < current_revision
             || advanced.vdk_version < anchor.vdk_version
             || anchor.organization_id != expected_anchor.organization_id
-            || anchor.vault_signing_public_key
-                != URL_SAFE_NO_PAD.encode(advanced.signing_public_key)
+            || anchor.vault_signing_public_key != advanced.signing_key.public_key
             || anchor.vault_signing_key_fingerprint
                 != URL_SAFE_NO_PAD.encode(advanced.signing_key_fingerprint)
-            || anchor.manifest_signing_key_version != advanced.manifest_signing_key_version
+            || anchor.manifest_signing_key_version != advanced.manifest_signing_key_version()
             || config.signing_public_key.as_deref() != Some(expected_profile_signing_key.as_str())
         {
             return Err(RuntimeError::UntrustedVaultManifest);
@@ -2353,7 +2811,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         anchor.vdk_version = advanced.vdk_version;
         let binding =
             profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
-        config.binding_signature = STANDARD.encode(signing.sign_profile_binding(&binding));
+        config.binding_signature = profile_binding_signature(&config, &binding, signing)?;
         let digest =
             profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
         let mut registry = state.registry.clone();
@@ -2384,7 +2842,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         identity_id: &str,
         expected: Option<&PublicApproverTrustAnchor>,
         next: &PublicApproverTrustAnchor,
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         let _lock = self.repository.acquire_transaction_lock()?;
@@ -2408,7 +2866,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         config.approver_trust_anchor = Some(next.clone());
         let binding =
             profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
-        config.binding_signature = STANDARD.encode(signing.sign_profile_binding(&binding));
+        config.binding_signature = profile_binding_signature(&config, &binding, signing)?;
         let digest =
             profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
         let mut registry = state.registry.clone();
@@ -2437,7 +2895,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         identity_id: &str,
         expected_anchors: &[PublicVaultTrustAnchor],
         next_anchors: &[PublicVaultTrustAnchor],
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         let _lock = self.repository.acquire_transaction_lock()?;
@@ -2461,7 +2919,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         config.vault_trust_anchors = next_anchors.to_vec();
         let binding =
             profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
-        config.binding_signature = STANDARD.encode(signing.sign_profile_binding(&binding));
+        config.binding_signature = profile_binding_signature(&config, &binding, signing)?;
         let digest =
             profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
         let mut registry = state.registry.clone();
@@ -2490,7 +2948,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         identity_id: &str,
         agent_id: &str,
         commitment: Option<&PublicDiscoveryCacheCommitment>,
-        encryption: &X25519Identity,
+        encryption: &AgentEncryptionKeys,
     ) -> Result<LocalDiscoveryIndex, RuntimeError> {
         let Some(commitment) = commitment else {
             let mut index = LocalDiscoveryIndex::new();
@@ -2525,7 +2983,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         expected_cache: Option<&PublicDiscoveryCacheCommitment>,
         next_cache: &PublicDiscoveryCacheCommitment,
         ciphertext: &[u8],
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         let _lock = self.repository.acquire_transaction_lock()?;
@@ -2553,7 +3011,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         config.discovery_cache = Some(next_cache.clone());
         let binding =
             profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
-        config.binding_signature = STANDARD.encode(signing.sign_profile_binding(&binding));
+        config.binding_signature = profile_binding_signature(&config, &binding, signing)?;
         let digest =
             profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
         let mut registry = state.registry.clone();
@@ -2649,13 +3107,13 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             &expected_identity,
             &anchors,
             &config,
-            encryption.public_key(),
+            encryption.current(),
             signing.public_key(),
         )?;
         config.vault_trust_anchors = anchors;
         let profile_binding =
             profile_binding_bytes(&config).map_err(|_| RuntimeError::InvalidPublicConfig)?;
-        config.binding_signature = STANDARD.encode(signing.sign_profile_binding(&profile_binding));
+        config.binding_signature = profile_binding_signature(&config, &profile_binding, &signing)?;
         let config_digest =
             profile_config_digest(&config).map_err(|_| RuntimeError::InvalidPublicConfig)?;
         let mut registry = state.registry.clone();
@@ -2752,6 +3210,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                 &planned.native_name,
                 planned.agent_type.clone(),
                 planned.identity_id.clone(),
+                InitialEncryptionKey::LegacyX25519,
             )?;
             created += 1;
         }
@@ -2953,10 +3412,13 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                     agent_id: legacy_config.agent_id,
                     agent_active: false,
                     encryption_public_key: Some(encryption_public_key),
+                    previous_encryption_public_key: None,
+                    registration_public_key: None,
                     signing_public_key: Some(signing_public_key),
                     vault_trust_anchors: Vec::new(),
                     discovery_cache: None,
                     approver_trust_anchor: None,
+                    signing_key: None,
                     binding_signature: STANDARD.encode([0_u8; 64]),
                 };
                 let binding =
@@ -3052,27 +3514,10 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         &self,
         identity_id: &str,
         expected: Option<&PublicProfileConfig>,
-    ) -> Result<(X25519Identity, Ed25519Identity), RuntimeError> {
-        let encryption = self
-            .secrets
-            .get(identity_id, SecretSlot::X25519PrivateKey)?
-            .ok_or(RuntimeError::MissingIdentity)?;
-        let signing = self
-            .secrets
-            .get(identity_id, SecretSlot::Ed25519SecretKey)?
-            .ok_or(RuntimeError::MissingIdentity)?;
-        let encryption = X25519Identity::from_private_bytes(encryption.expose_secret().to_vec())?;
-        let signing = Ed25519Identity::from_libsodium_secret(signing.expose_secret().to_vec())?;
-        if let Some(expected) = expected {
-            let encryption_public = STANDARD.encode(encryption.public_key());
-            let signing_public = STANDARD.encode(signing.public_key());
-            if expected.encryption_public_key.as_deref() != Some(encryption_public.as_str())
-                || expected.signing_public_key.as_deref() != Some(signing_public.as_str())
-            {
-                return Err(RuntimeError::IntegrityViolation);
-            }
-        }
-        Ok((encryption, signing))
+    ) -> Result<(AgentEncryptionKeys, AgentSigningIdentity), RuntimeError> {
+        let stored =
+            Self::read_identity(expected, |slot| Ok(self.secrets.get(identity_id, slot)?))?;
+        Ok((stored.keys, stored.signing))
     }
 
     fn load_identity_verified_authorized(
@@ -3081,37 +3526,118 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         expected: Option<&PublicProfileConfig>,
         authorization: &OperationAuthorization,
         binding: &[u8],
-    ) -> Result<(X25519Identity, Ed25519Identity), RuntimeError> {
-        let encryption = self
-            .secrets
-            .get_authorized(
-                identity_id,
-                SecretSlot::X25519PrivateKey,
-                authorization,
-                binding,
-            )?
-            .ok_or(RuntimeError::MissingIdentity)?;
-        let signing = self
-            .secrets
-            .get_authorized(
-                identity_id,
-                SecretSlot::Ed25519SecretKey,
-                authorization,
-                binding,
-            )?
-            .ok_or(RuntimeError::MissingIdentity)?;
-        let encryption = X25519Identity::from_private_bytes(encryption.expose_secret().to_vec())?;
+    ) -> Result<(AgentEncryptionKeys, AgentSigningIdentity), RuntimeError> {
+        let stored =
+            self.read_identity_authorized(identity_id, expected, authorization, binding)?;
+        Ok((stored.keys, stored.signing))
+    }
+
+    fn read_identity_authorized(
+        &self,
+        identity_id: &str,
+        expected: Option<&PublicProfileConfig>,
+        authorization: &OperationAuthorization,
+        binding: &[u8],
+    ) -> Result<StoredIdentity, RuntimeError> {
+        Self::read_identity(expected, |slot| {
+            Ok(self
+                .secrets
+                .get_authorized(identity_id, slot, authorization, binding)?)
+        })
+    }
+
+    /// Browser pairing uses the X-Wing key created with the unconfigured pairing profile; a profile
+    /// holding any other key fails closed (agent-pairing v2 has no X25519 fallback).
+    fn load_pairing_identity_authorized(
+        &self,
+        identity_id: &str,
+        authorization: &OperationAuthorization,
+        binding: &[u8],
+    ) -> Result<(EncryptionIdentity, AgentSigningIdentity), RuntimeError> {
+        let stored = self.read_identity_authorized(identity_id, None, authorization, binding)?;
+        let StoredIdentity { keys, signing, .. } = stored;
+        let (current, _) = keys.into_parts();
+        if !current.is_current_suite() {
+            return Err(palladin_crypto::CryptoError::UnsupportedSuite.into());
+        }
+        Ok((current, signing))
+    }
+
+    /// The signed profile is the authenticated directory of the Agent's own keys: it names the
+    /// current key and, during a suite migration, the previous one. A suite-tagged key it does
+    /// not name is a registration still in flight.
+    fn read_identity(
+        expected: Option<&PublicProfileConfig>,
+        read: impl Fn(SecretSlot) -> Result<Option<secrecy::SecretSlice<u8>>, RuntimeError>,
+    ) -> Result<StoredIdentity, RuntimeError> {
+        let signing = read(SecretSlot::Ed25519SecretKey)?.ok_or(RuntimeError::MissingIdentity)?;
         let signing = Ed25519Identity::from_libsodium_secret(signing.expose_secret().to_vec())?;
-        if let Some(expected) = expected {
-            let encryption_public = STANDARD.encode(encryption.public_key());
-            let signing_public = STANDARD.encode(signing.public_key());
-            if expected.encryption_public_key.as_deref() != Some(encryption_public.as_str())
-                || expected.signing_public_key.as_deref() != Some(signing_public.as_str())
-            {
-                return Err(RuntimeError::IntegrityViolation);
+        let hybrid = read(SecretSlot::HybridSigningKeyV1)?
+            .map(|stored| {
+                HybridSigningIdentity::from_secure_storage(stored.expose_secret().to_vec())
+            })
+            .transpose()?;
+        let legacy = read(SecretSlot::X25519PrivateKey)?
+            .map(|stored| EncryptionIdentity::from_legacy_storage(stored.expose_secret().to_vec()))
+            .transpose()?;
+        let suite_tagged = read(SecretSlot::EncryptionKeyV4)?
+            .map(|stored| EncryptionIdentity::from_secure_storage(stored.expose_secret()))
+            .transpose()?;
+        let Some(expected) = expected else {
+            // An unconfigured profile holds only the key created with it.
+            let current = legacy
+                .or(suite_tagged)
+                .ok_or(RuntimeError::MissingIdentity)?;
+            return Ok(StoredIdentity {
+                keys: AgentEncryptionKeys::new(current, None)?,
+                pending: None,
+                signing: AgentSigningIdentity::new(signing, hybrid),
+                pending_signing: None,
+            });
+        };
+        if expected.signing_public_key.as_deref()
+            != Some(STANDARD.encode(signing.public_key()).as_str())
+        {
+            return Err(RuntimeError::IntegrityViolation);
+        }
+        // A schema 4 profile names its hybrid key; any other stored hybrid key is a rotation in flight.
+        let (hybrid, pending_signing) = match &expected.signing_key {
+            Some(named) => match hybrid {
+                Some(key) if key.publication().public_key == named.public_key => (Some(key), None),
+                _ => return Err(RuntimeError::IntegrityViolation),
+            },
+            None => (None, hybrid),
+        };
+        let names = |key: &EncryptionIdentity, public_key: Option<&String>| {
+            public_key.is_some_and(|value| *value == STANDARD.encode(key.public_key()))
+        };
+        let current_public = expected.encryption_public_key.as_ref();
+        let previous_public = expected.previous_encryption_public_key.as_ref();
+        let mut current = None;
+        let mut previous = None;
+        let mut pending = None;
+        for (key, is_legacy) in [(suite_tagged, false), (legacy, true)] {
+            let Some(key) = key else { continue };
+            if current.is_none() && names(&key, current_public) {
+                current = Some(key);
+            } else if previous.is_none() && names(&key, previous_public) {
+                previous = Some(key);
+            } else if !is_legacy {
+                pending = Some(key);
             }
         }
-        Ok((encryption, signing))
+        if previous_public.is_some() != previous.is_some() {
+            return Err(RuntimeError::IntegrityViolation);
+        }
+        Ok(StoredIdentity {
+            keys: AgentEncryptionKeys::new(
+                current.ok_or(RuntimeError::IntegrityViolation)?,
+                previous,
+            )?,
+            pending,
+            signing: AgentSigningIdentity::new(signing, hybrid),
+            pending_signing,
+        })
     }
 
     fn load_organization_api_key_authorized(
@@ -3240,7 +3766,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         &self,
         identity_id: &str,
         state: &VerifiedState,
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
     ) -> Result<(), RuntimeError> {
         let Some(mut config) = state.configs.get(identity_id).cloned() else {
             return Ok(());
@@ -3251,7 +3777,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         let retired = std::mem::take(&mut config.retired_organization_credential_ids);
         let binding =
             profile_binding_bytes(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
-        config.binding_signature = STANDARD.encode(signing.sign_profile_binding(&binding));
+        config.binding_signature = profile_binding_signature(&config, &binding, signing)?;
         let digest =
             profile_config_digest(&config).map_err(|_| RuntimeError::IntegrityViolation)?;
         let mut registry = state.registry.clone();
@@ -3640,6 +4166,10 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         )?;
         self.secrets.delete(
             BROWSER_HOST_IDENTITY_OWNER_ID,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
+        )?;
+        self.secrets.delete(
+            BROWSER_HOST_IDENTITY_OWNER_ID,
             SecretSlot::BrowserHostEd25519SecretKeyV1,
         )?;
         Ok(())
@@ -3747,6 +4277,16 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                     &self.secrets,
                     organization_credential_id,
                 )?,
+                SecretDeletion::ReplacedEncryptionKey { identity_id } => {
+                    if target_configs
+                        .get(identity_id)
+                        .is_none_or(|config| config.previous_encryption_public_key.is_some())
+                    {
+                        return Err(RuntimeError::IntegrityRecoveryRequired);
+                    }
+                    self.secrets
+                        .delete(identity_id, SecretSlot::X25519PrivateKey)?;
+                }
             }
         }
         for identity_id in &journal.remove_identity_directories {
@@ -3778,7 +4318,40 @@ fn resolve_profile_in(
         .ok_or(RuntimeError::ProfileNotFound)
 }
 
+/// Signs the profile binding with the key its schema names: the hybrid key for schema 4,
+/// otherwise Ed25519.
+fn profile_binding_signature(
+    config: &PublicProfileConfig,
+    binding: &[u8],
+    signing: &AgentSigningIdentity,
+) -> Result<String, RuntimeError> {
+    let signature = if config.is_hybrid() {
+        signing
+            .hybrid()
+            .ok_or(RuntimeError::IntegrityViolation)?
+            .sign_profile_binding(binding)?
+    } else {
+        signing.ed25519().sign_profile_binding(binding).to_vec()
+    };
+    Ok(STANDARD.encode(signature))
+}
+
 fn verify_config_signature(config: &PublicProfileConfig) -> Result<(), RuntimeError> {
+    if let Some(signing_key) = config.signing_key.as_ref().filter(|_| config.is_hybrid()) {
+        let publication = SigningKeyPublication {
+            signature_suite_id: signing_key.signature_suite_id.clone(),
+            key_kind: AGENT_SIGNING_KEY_KIND,
+            key_version: signing_key.key_version,
+            public_key: signing_key.public_key.clone(),
+        };
+        let signature = STANDARD
+            .decode(&config.binding_signature)
+            .map_err(|_| RuntimeError::IntegrityViolation)?;
+        let binding =
+            profile_binding_bytes(config).map_err(|_| RuntimeError::IntegrityViolation)?;
+        return verify_hybrid_profile_binding(&publication, &binding, &signature)
+            .map_err(|_| RuntimeError::IntegrityViolation);
+    }
     let signing_public_key: [u8; 32] = STANDARD
         .decode(
             config
@@ -3841,6 +4414,22 @@ pub struct StatusOutcome {
     pub profile: PublicAgentEntry,
     pub config: PublicProfileConfig,
     pub registration: AgentRegistrationResult,
+    pub encryption_key: EncryptionKeyMigration,
+}
+
+/// Progress of moving the Agent's encryption key off a read-only wrapper suite.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncryptionKeyMigration {
+    /// The Agent is not active, so no key change was attempted.
+    NotAttempted,
+    Current,
+    /// A new key is registered; envelopes addressed to the previous key await re-wrapping.
+    AwaitingRewrap {
+        remaining_envelopes: Option<u64>,
+    },
+    PreviousKeyDeleted,
+    /// The key change could not complete now; it is retried with the same key next time.
+    Deferred,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -3862,18 +4451,27 @@ pub struct LegacyCleanupOutcome {
     pub profiles: usize,
 }
 
+struct StoredIdentity {
+    keys: AgentEncryptionKeys,
+    /// A generated key whose registration has not been committed to the signed profile yet.
+    pending: Option<EncryptionIdentity>,
+    signing: AgentSigningIdentity,
+    /// A generated hybrid signing key whose registration has not been committed yet.
+    pending_signing: Option<HybridSigningIdentity>,
+}
+
 pub struct RuntimeSession<'a> {
     profile: PublicAgentEntry,
     config: PublicProfileConfig,
     api: ApiClient,
-    encryption: X25519Identity,
+    encryption: AgentEncryptionKeys,
     lease: OperationLease,
     operation: RuntimeOperation,
     consumed: AtomicBool,
     pairing_activation_id: Option<String>,
     discovery: Arc<tokio::sync::Mutex<LocalDiscoveryIndex>>,
     manifest_persistence: Option<&'a dyn ManifestRevisionPersistence>,
-    profile_signing: Option<Ed25519Identity>,
+    profile_signing: Option<AgentSigningIdentity>,
     form_map_root: std::path::PathBuf,
     /// Approver pin committed by this session, newer than the `config` snapshot.
     approver_anchor: std::sync::Mutex<Option<PublicApproverTrustAnchor>>,
@@ -3885,7 +4483,7 @@ trait ManifestRevisionPersistence: Sync {
         identity_id: &str,
         expected: Option<&PublicApproverTrustAnchor>,
         next: &PublicApproverTrustAnchor,
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError>;
 
@@ -3894,7 +4492,7 @@ trait ManifestRevisionPersistence: Sync {
         identity_id: &str,
         expected_anchors: &[PublicVaultTrustAnchor],
         next_anchors: &[PublicVaultTrustAnchor],
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError>;
 
@@ -3903,7 +4501,7 @@ trait ManifestRevisionPersistence: Sync {
         identity_id: &str,
         agent_id: &str,
         commitment: Option<&PublicDiscoveryCacheCommitment>,
-        encryption: &X25519Identity,
+        encryption: &AgentEncryptionKeys,
     ) -> Result<LocalDiscoveryIndex, RuntimeError>;
 
     #[allow(clippy::too_many_arguments)]
@@ -3916,7 +4514,7 @@ trait ManifestRevisionPersistence: Sync {
         expected_cache: Option<&PublicDiscoveryCacheCommitment>,
         next_cache: &PublicDiscoveryCacheCommitment,
         ciphertext: &[u8],
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError>;
 }
@@ -3927,7 +4525,7 @@ impl<S: SecretStore + Sync> ManifestRevisionPersistence for RuntimeService<S> {
         identity_id: &str,
         expected: Option<&PublicApproverTrustAnchor>,
         next: &PublicApproverTrustAnchor,
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         RuntimeService::persist_approver_anchor(self, identity_id, expected, next, signing, lease)
@@ -3938,7 +4536,7 @@ impl<S: SecretStore + Sync> ManifestRevisionPersistence for RuntimeService<S> {
         identity_id: &str,
         expected_anchors: &[PublicVaultTrustAnchor],
         next_anchors: &[PublicVaultTrustAnchor],
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         RuntimeService::persist_manifest_batch(
@@ -3956,7 +4554,7 @@ impl<S: SecretStore + Sync> ManifestRevisionPersistence for RuntimeService<S> {
         identity_id: &str,
         agent_id: &str,
         commitment: Option<&PublicDiscoveryCacheCommitment>,
-        encryption: &X25519Identity,
+        encryption: &AgentEncryptionKeys,
     ) -> Result<LocalDiscoveryIndex, RuntimeError> {
         RuntimeService::load_discovery_cache(self, identity_id, agent_id, commitment, encryption)
     }
@@ -3971,7 +4569,7 @@ impl<S: SecretStore + Sync> ManifestRevisionPersistence for RuntimeService<S> {
         expected_cache: Option<&PublicDiscoveryCacheCommitment>,
         next_cache: &PublicDiscoveryCacheCommitment,
         ciphertext: &[u8],
-        signing: &Ed25519Identity,
+        signing: &AgentSigningIdentity,
         lease: &OperationLease,
     ) -> Result<(), RuntimeError> {
         RuntimeService::persist_discovery_batch(
@@ -4376,7 +4974,14 @@ impl RuntimeSession<'_> {
         getrandom::fill(&mut request_id).map_err(|_| RuntimeError::RandomGenerationFailed)?;
         request_id[6] = (request_id[6] & 0x0f) | 0x40;
         request_id[8] = (request_id[8] & 0x3f) | 0x80;
-        let recipient_key = decode_32_url(&manifest.vault_agent_message_public_key)?;
+        // The signed manifest publishes the message key and its suite; a key a member client has
+        // not yet republished with the active suite is never sealed to.
+        let recipient_key = manifest
+            .agent_message_recipient_key()
+            .map_err(|_| RuntimeError::UntrustedVaultManifest)?;
+        if !recipient_key.can_seal() {
+            return Err(RuntimeError::KeyMigrationPending);
+        }
         let recipient_fingerprint = decode_32_url(&manifest.vault_agent_message_key_fingerprint)?;
         let encrypted_reason = self.api.encrypt_access_reason(
             reason,
@@ -4408,6 +5013,42 @@ impl RuntimeSession<'_> {
         })
     }
 
+    /// The Agent signing keys a hybrid Vault manifest may name: the hybrid key once the profile
+    /// registered it (its Ed25519 predecessor then stays acceptable through the continuity proof
+    /// Palladin holds), otherwise the Ed25519 key.
+    fn agent_signing_key_pins(&self) -> Result<([u8; 32], AgentSigningKeyPins), RuntimeError> {
+        let signing_public_key = self
+            .config
+            .signing_public_key
+            .as_deref()
+            .ok_or(RuntimeError::InvalidPublicConfig)
+            .and_then(decode_32_standard)?;
+        let ed25519_fingerprint = key_fingerprint(2, &signing_public_key)?;
+        let ed25519 = PinnedSigningKey {
+            signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+            key_kind: AGENT_SIGNING_KEY_KIND,
+            key_version: AGENT_ED25519_SIGNING_KEY_VERSION,
+            fingerprint: URL_SAFE_NO_PAD.encode(ed25519_fingerprint),
+        };
+        let pins = match &self.config.signing_key {
+            Some(hybrid) => AgentSigningKeyPins {
+                current: pin_signing_key(&SigningKeyPublication {
+                    signature_suite_id: hybrid.signature_suite_id.clone(),
+                    key_kind: AGENT_SIGNING_KEY_KIND,
+                    key_version: hybrid.key_version,
+                    public_key: hybrid.public_key.clone(),
+                })
+                .map_err(|_| RuntimeError::InvalidPublicConfig)?,
+                previous: Some(ed25519),
+            },
+            None => AgentSigningKeyPins {
+                current: ed25519,
+                previous: None,
+            },
+        };
+        Ok((ed25519_fingerprint, pins))
+    }
+
     fn agent_identity_binding_for_organization(
         &self,
         organization_id: &str,
@@ -4417,18 +5058,21 @@ impl RuntimeSession<'_> {
             .agent_id
             .as_deref()
             .ok_or(RuntimeError::MissingAgentId)?;
-        let signing_public_key = self
-            .config
-            .signing_public_key
-            .as_deref()
-            .ok_or(RuntimeError::InvalidPublicConfig)
-            .and_then(decode_32_standard)?;
+        let (ed25519_fingerprint, signing_keys) = self.agent_signing_key_pins()?;
         Ok(AgentIdentityBinding {
             organization_id: Uuid::parse_str(organization_id)
                 .map_err(|_| RuntimeError::InvalidPublicConfig)?,
             agent_id: Uuid::parse_str(agent_id).map_err(|_| RuntimeError::InvalidPublicConfig)?,
-            x25519_fingerprint: key_fingerprint(1, self.encryption.public_key())?,
-            ed25519_fingerprint: key_fingerprint(2, &signing_public_key)?,
+            encryption_fingerprint: self
+                .encryption
+                .current()
+                .fingerprint(RecipientKeyKind::AgentEncryption),
+            previous_encryption_fingerprint: self
+                .encryption
+                .previous()
+                .map(|key| key.fingerprint(RecipientKeyKind::AgentEncryption)),
+            ed25519_fingerprint,
+            signing_keys,
         })
     }
 
@@ -4441,18 +5085,18 @@ impl RuntimeSession<'_> {
             .agent_id
             .as_deref()
             .ok_or(RuntimeError::MissingAgentId)?;
-        let signing_public_key = self
-            .config
-            .signing_public_key
-            .as_deref()
-            .ok_or(RuntimeError::InvalidPublicConfig)
-            .and_then(decode_32_standard)?;
+        let (ed25519_fingerprint, signing_keys) = self.agent_signing_key_pins()?;
         Ok(AgentIdentityBinding {
             organization_id: Uuid::parse_str(organization_id)
                 .map_err(|_| RuntimeError::InvalidPublicConfig)?,
             agent_id: Uuid::parse_str(agent_id).map_err(|_| RuntimeError::InvalidPublicConfig)?,
-            x25519_fingerprint: key_fingerprint(1, self.encryption.public_key())?,
-            ed25519_fingerprint: key_fingerprint(2, &signing_public_key)?,
+            encryption_fingerprint: self
+                .encryption
+                .current()
+                .fingerprint(RecipientKeyKind::AgentEncryption),
+            previous_encryption_fingerprint: None,
+            ed25519_fingerprint,
+            signing_keys,
         })
     }
 
@@ -4476,12 +5120,23 @@ impl RuntimeSession<'_> {
             .iter()
             .map(|item| vault_manifest_v2(item.manifest.clone()))
             .collect::<Vec<_>>();
+        let signing_key_chains = response
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.manifest.vault_id.clone(),
+                    item.vault_signing_key_chain.clone(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         let next_anchors = if let Some(first) = manifests.first() {
             let identity = self.agent_identity_binding_for_organization(&first.organization_id)?;
             prepare_manifest_anchors(
                 &self.config.vault_trust_anchors,
                 agent_access_epoch,
                 &manifests,
+                &signing_key_chains,
                 &identity,
             )?
         } else {
@@ -4714,8 +5369,11 @@ impl RuntimeSession<'_> {
             .map_or(1, |cache| cache.generation.saturating_add(1));
         let binding = discovery_cache_binding(&self.profile.identity_id, agent_id, generation)?;
         let plaintext = index.encode_durable_cache()?;
-        let ciphertext =
-            seal_local_discovery_cache(self.encryption.public_key(), &binding, plaintext.as_ref())?;
+        let ciphertext = seal_local_discovery_cache(
+            &self.encryption.current().recipient_public_key(),
+            &binding,
+            plaintext.as_ref(),
+        )?;
         let commitment = PublicDiscoveryCacheCommitment {
             generation,
             ciphertext_sha256: hex_digest(Sha256::digest(&ciphertext)),
@@ -4752,7 +5410,7 @@ impl RuntimeSession<'_> {
             || descriptor.resource_revision != envelope.vdk_version.to_string()
             || descriptor.wrapped_key_version != envelope.vdk_version
             || descriptor.member_key_generation.is_some()
-            || descriptor.recipient_key_kind != AGENT_X25519_RECIPIENT_KEY_KIND
+            || descriptor.recipient_key_kind != AGENT_ENCRYPTION_RECIPIENT_KEY_KIND
             || descriptor.recipient_key_version == 0
             || descriptor.recipient_fingerprint != manifest.agent_x25519_fingerprint
             || descriptor.parent_descriptor_hash.is_some();
@@ -4773,7 +5431,6 @@ impl RuntimeSession<'_> {
         {
             return Err(RuntimeError::UntrustedVaultManifest);
         }
-        let wrapped = SealedWrappedKey::from_bytes(wrapped)?;
         let organization_id = Uuid::parse_str(&scope.organization_id)
             .map_err(|_| RuntimeError::UntrustedVaultManifest)?;
         let vault_id =
@@ -4790,6 +5447,14 @@ impl RuntimeSession<'_> {
             .parse::<u64>()
             .map_err(|_| RuntimeError::UntrustedVaultManifest)?;
         let recipient_fingerprint = decode_32_url(&descriptor.recipient_fingerprint)?;
+        let recipient = self
+            .encryption
+            .select(
+                &descriptor.wrapper_suite_id,
+                RecipientKeyKind::AgentEncryption,
+                &recipient_fingerprint,
+            )
+            .map_err(|_| RuntimeError::UntrustedVaultManifest)?;
         let context = WrapperContext {
             protocol_version: descriptor.protocol_version,
             wrapper_suite_id: descriptor.wrapper_suite_id.clone(),
@@ -4805,16 +5470,15 @@ impl RuntimeSession<'_> {
             resource_revision,
             wrapped_key_version: descriptor.wrapped_key_version,
             member_key_generation: descriptor.member_key_generation,
-            recipient_key_kind: RecipientKeyKind::AgentX25519,
+            recipient_key_kind: RecipientKeyKind::AgentEncryption,
             recipient_key_version: descriptor.recipient_key_version,
             recipient_fingerprint,
             parent_descriptor_hash: None,
         };
-        Ok(X25519SealedBoxSuite::unwrap_secret(
-            &wrapped,
-            &self.encryption,
-            &context,
-        )?)
+        let vdk = context
+            .open(&wrapped, recipient)
+            .map_err(palladin_crypto::CryptoError::from)?;
+        Ok(SecretBytes::new(vdk.expose_secret().to_vec()))
     }
 
     async fn sync_discovery_vault(
@@ -5331,7 +5995,7 @@ impl RuntimeSession<'_> {
                     recipient_agent_key_version: recipient_key_version,
                     vault_signing_key_version: anchor.manifest_signing_key_version,
                     vault_signing_key_fingerprint: anchor.vault_signing_key_fingerprint.clone(),
-                    vault_signing_public_key: decode_32_url(&anchor.vault_signing_public_key)?,
+                    vault_signing_key: vault_signing_key(&anchor),
                 },
             )?;
             let entries = opened
@@ -5346,7 +6010,7 @@ impl RuntimeSession<'_> {
                 if entry.entry_revision != reference.entry_revision {
                     return Err(RuntimeError::InvalidScriptExecutionPackage);
                 }
-                let resolved = resolve_grant_payload_field(
+                let resolved = resolve_script_reference_payload_field(
                     entry.encoded_grant_payload.expose_for_crypto_operation(),
                     &reference.field_id,
                 )
@@ -5366,9 +6030,7 @@ impl RuntimeSession<'_> {
                 .ok_or(RuntimeError::InvalidScriptExecutionPackage)?;
             verify_agent_wrapped_vault_key_producer(
                 &wrapped_vault_key,
-                anchor.manifest_signing_key_version,
-                &anchor.vault_signing_key_fingerprint,
-                &decode_32_url(&anchor.vault_signing_public_key)?,
+                &vault_signing_key(&anchor),
             )
             .map_err(|_| RuntimeError::InvalidScriptExecutionPackage)?;
             let entries = response
@@ -5917,6 +6579,96 @@ impl RuntimePairingCandidate {
     }
 }
 
+struct MigrationStep {
+    config: PublicProfileConfig,
+    change: KeyChange,
+    migration: EncryptionKeyMigration,
+}
+
+impl MigrationStep {
+    fn unchanged(config: PublicProfileConfig, migration: EncryptionKeyMigration) -> Self {
+        Self {
+            config,
+            change: KeyChange::None,
+            migration,
+        }
+    }
+}
+
+enum KeyChange {
+    None,
+    Rotated(EncryptionIdentity),
+    PreviousDeleted,
+}
+
+impl KeyChange {
+    fn apply(self, keys: AgentEncryptionKeys) -> Result<AgentEncryptionKeys, RuntimeError> {
+        let (current, previous) = keys.into_parts();
+        Ok(match self {
+            Self::None => AgentEncryptionKeys::new(current, previous)?,
+            Self::Rotated(next) => AgentEncryptionKeys::new(next, Some(current))?,
+            Self::PreviousDeleted => AgentEncryptionKeys::new(current, None)?,
+        })
+    }
+}
+
+/// Pending submissions whose Agent copy is sealed to `key`; that key must outlive them.
+async fn pending_submissions_addressing(
+    client: &ApiClient,
+    key: &EncryptionIdentity,
+    lease: &OperationLease,
+) -> Result<u64, RuntimeError> {
+    let fingerprint = key.fingerprint(RecipientKeyKind::AgentEncryption);
+    let list = within_lease(lease, client.list_submissions()).await??;
+    let mut count = 0;
+    for summary in list
+        .items
+        .iter()
+        .filter(|summary| summary.state == "pending")
+    {
+        let value = within_lease(lease, client.get_submission(&summary.submission_id)).await??;
+        if AgentEntrySubmission::from_value(&value)?.agent_key_fingerprint == fingerprint {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// The encryption key a new profile starts with. API-key enrollment registers the X25519 key and
+/// migrates once active; browser pairing registers X-Wing directly.
+#[derive(Clone, Copy)]
+enum InitialEncryptionKey {
+    LegacyX25519,
+    XWing,
+}
+
+/// The `X-Agent-Key` identifier: the key the Agent was registered with. It stays the Agent's
+/// identifier after its encryption key is replaced, even once the replaced private key is gone.
+fn agent_key_identifier(
+    config: Option<&PublicProfileConfig>,
+    keys: &AgentEncryptionKeys,
+) -> String {
+    config
+        .and_then(|config| config.registration_public_key.clone())
+        .unwrap_or_else(|| STANDARD.encode(keys.current().public_key()))
+}
+
+async fn within_lease<T>(
+    lease: &OperationLease,
+    operation: impl std::future::Future<Output = T>,
+) -> Result<T, RuntimeError> {
+    let remaining = lease
+        .remaining()
+        .map_err(|_| RuntimeError::OperationAuthorizationExpired)?;
+    let cancellation = lease.cancellation_token();
+    tokio::select! {
+        biased;
+        () = cancellation.cancelled() => Err(RuntimeError::OperationAuthorizationExpired),
+        () = tokio::time::sleep(remaining) => Err(RuntimeError::OperationAuthorizationExpired),
+        result = operation => Ok(result),
+    }
+}
+
 pub fn prepare_runtime_pairing(
     response: AgentPairingActivationResponse,
     expected_identity: &AgentIdentityBinding,
@@ -5931,7 +6683,7 @@ pub fn prepare_runtime_pairing(
         || agent_id != expected_identity.agent_id
         || response.agent_access_epoch == 0
         || decode_32_url(&response.agent_x25519_fingerprint)?
-            != expected_identity.x25519_fingerprint
+            != expected_identity.encryption_fingerprint
         || decode_32_url(&response.agent_ed25519_fingerprint)?
             != expected_identity.ed25519_fingerprint
     {
@@ -5963,11 +6715,15 @@ fn vault_manifest_v2(manifest: VaultManifest) -> VaultManifestV2 {
         agent_id: manifest.agent_id,
         agent_x25519_fingerprint: manifest.agent_x25519_fingerprint,
         agent_ed25519_fingerprint: manifest.agent_ed25519_fingerprint,
+        agent_signing_key_suite_id: manifest.agent_signing_key_suite_id,
+        agent_signing_key_version: manifest.agent_signing_key_version,
+        agent_signing_key_fingerprint: manifest.agent_signing_key_fingerprint,
         vault_signing_public_key: manifest.vault_signing_public_key,
         vault_signing_key_fingerprint: manifest.vault_signing_key_fingerprint,
         manifest_signing_key_version: manifest.manifest_signing_key_version,
         vault_agent_message_public_key: manifest.vault_agent_message_public_key,
         vault_agent_message_key_fingerprint: manifest.vault_agent_message_key_fingerprint,
+        vault_agent_message_key_suite_id: manifest.vault_agent_message_key_suite_id,
         agent_message_key_version: manifest.agent_message_key_version,
         vdk_version: manifest.vdk_version,
         agent_wrapped_vdk_digest: manifest.agent_wrapped_vdk_digest,
@@ -6086,25 +6842,62 @@ fn decode_32_standard(value: &str) -> Result<[u8; 32], RuntimeError> {
         .map_err(|_| RuntimeError::InvalidPublicConfig)
 }
 
+/// The pinned Vault signing key of an anchor; an anchor without a suite is Ed25519.
+fn vault_signing_key(anchor: &PublicVaultTrustAnchor) -> SigningKeyPublication {
+    SigningKeyPublication {
+        signature_suite_id: anchor
+            .vault_signing_key_suite_id
+            .clone()
+            .unwrap_or_else(|| SIGNATURE_SUITE_ED25519_V1.to_owned()),
+        key_kind: VAULT_SIGNING_KEY_KIND,
+        key_version: anchor.manifest_signing_key_version,
+        public_key: anchor.vault_signing_public_key.clone(),
+    }
+}
+
 fn pinned_vault_trust(anchor: &PublicVaultTrustAnchor) -> Result<PinnedVaultTrust, RuntimeError> {
-    Ok(PinnedVaultTrust {
-        vault_id: Uuid::parse_str(&anchor.vault_id)
-            .map_err(|_| RuntimeError::InvalidPublicConfig)?,
-        signing_public_key: decode_32_url(&anchor.vault_signing_public_key)?,
-        signing_key_fingerprint: decode_32_url(&anchor.vault_signing_key_fingerprint)?,
-        manifest_revision: anchor
+    let trust = PinnedVaultTrust::new(
+        Uuid::parse_str(&anchor.vault_id).map_err(|_| RuntimeError::InvalidPublicConfig)?,
+        vault_signing_key(anchor),
+        anchor
             .manifest_revision
             .parse()
             .map_err(|_| RuntimeError::InvalidPublicConfig)?,
-        manifest_signing_key_version: anchor.manifest_signing_key_version,
-        vdk_version: anchor.vdk_version,
-    })
+        anchor.vdk_version,
+    )
+    .map_err(|_| RuntimeError::InvalidPublicConfig)?;
+    if URL_SAFE_NO_PAD.encode(trust.signing_key_fingerprint) != anchor.vault_signing_key_fingerprint
+    {
+        return Err(RuntimeError::InvalidPublicConfig);
+    }
+    Ok(trust)
+}
+
+fn public_vault_trust_anchor(
+    organization_id: String,
+    agent_access_epoch: u64,
+    trust: &PinnedVaultTrust,
+) -> PublicVaultTrustAnchor {
+    let suite = &trust.signing_key.signature_suite_id;
+    PublicVaultTrustAnchor {
+        organization_id,
+        vault_id: trust.vault_id.to_string(),
+        agent_access_epoch,
+        // An Ed25519 anchor omits the suite so its persisted commitment is unchanged.
+        vault_signing_key_suite_id: (suite != SIGNATURE_SUITE_ED25519_V1).then(|| suite.clone()),
+        vault_signing_public_key: trust.signing_key.public_key.clone(),
+        vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(trust.signing_key_fingerprint),
+        manifest_revision: trust.manifest_revision.to_string(),
+        manifest_signing_key_version: trust.manifest_signing_key_version(),
+        vdk_version: trust.vdk_version,
+    }
 }
 
 fn prepare_manifest_anchors(
     current_anchors: &[PublicVaultTrustAnchor],
     agent_access_epoch: u64,
     manifests: &[VaultManifestV2],
+    signing_key_chains: &BTreeMap<String, Vec<VaultSigningKeyChainItem>>,
     identity: &AgentIdentityBinding,
 ) -> Result<Vec<PublicVaultTrustAnchor>, RuntimeError> {
     let organization_id = identity.organization_id.to_string();
@@ -6127,21 +6920,21 @@ fn prepare_manifest_anchors(
             .iter()
             .find(|anchor| anchor.vault_id == manifest.vault_id)
         {
-            verify_current_manifest(manifest, identity, &pinned_vault_trust(anchor)?)
-                .map_err(|_| RuntimeError::UntrustedVaultManifest)?
+            // A rotated Vault signing key is accepted only through its continuity chain.
+            verify_current_manifest(
+                manifest,
+                identity,
+                &pinned_vault_trust(anchor)?,
+                signing_key_chains
+                    .get(&manifest.vault_id)
+                    .map_or(&[], Vec::as_slice),
+            )
+            .map_err(|_| RuntimeError::UntrustedVaultManifest)?
         } else {
             initial_vault_trust(manifest, identity)?
         };
-        let public = PublicVaultTrustAnchor {
-            organization_id: organization_id.clone(),
-            vault_id: advanced.vault_id.to_string(),
-            agent_access_epoch,
-            vault_signing_public_key: URL_SAFE_NO_PAD.encode(advanced.signing_public_key),
-            vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(advanced.signing_key_fingerprint),
-            manifest_revision: advanced.manifest_revision.to_string(),
-            manifest_signing_key_version: advanced.manifest_signing_key_version,
-            vdk_version: advanced.vdk_version,
-        };
+        let public =
+            public_vault_trust_anchor(organization_id.clone(), agent_access_epoch, &advanced);
         if let Some(anchor) = next
             .iter_mut()
             .find(|anchor| anchor.vault_id == public.vault_id)
@@ -6159,21 +6952,10 @@ fn initial_vault_trust(
     manifest: &VaultManifestV2,
     identity: &AgentIdentityBinding,
 ) -> Result<PinnedVaultTrust, RuntimeError> {
-    let signing_public_key = decode_32_url(&manifest.vault_signing_public_key)?;
-    let signing_key_fingerprint = decode_32_url(&manifest.vault_signing_key_fingerprint)?;
-    if key_fingerprint(3, &signing_public_key)? != signing_key_fingerprint {
-        return Err(RuntimeError::UntrustedVaultManifest);
-    }
-    let tentative = PinnedVaultTrust {
-        vault_id: Uuid::parse_str(&manifest.vault_id)
-            .map_err(|_| RuntimeError::UntrustedVaultManifest)?,
-        signing_public_key,
-        signing_key_fingerprint,
-        manifest_revision: validate_sequence(&manifest.manifest_revision)?,
-        manifest_signing_key_version: manifest.manifest_signing_key_version,
-        vdk_version: manifest.vdk_version,
-    };
-    verify_current_manifest(manifest, identity, &tentative)
+    validate_sequence(&manifest.manifest_revision)?;
+    let tentative =
+        manifest_signing_key_pin(manifest).map_err(|_| RuntimeError::UntrustedVaultManifest)?;
+    verify_current_manifest(manifest, identity, &tentative, &[])
         .map_err(|_| RuntimeError::UntrustedVaultManifest)
 }
 
@@ -6222,16 +7004,9 @@ fn public_anchors_from_pairing(
         return Err(RuntimeError::InvalidPublicConfig);
     }
     let mut public = anchors
-        .into_iter()
-        .map(|anchor| PublicVaultTrustAnchor {
-            organization_id: organization_id.to_string(),
-            vault_id: anchor.vault_id.to_string(),
-            agent_access_epoch,
-            vault_signing_public_key: URL_SAFE_NO_PAD.encode(anchor.signing_public_key),
-            vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(anchor.signing_key_fingerprint),
-            manifest_revision: anchor.manifest_revision.to_string(),
-            manifest_signing_key_version: anchor.manifest_signing_key_version,
-            vdk_version: anchor.vdk_version,
+        .iter()
+        .map(|anchor| {
+            public_vault_trust_anchor(organization_id.to_string(), agent_access_epoch, anchor)
         })
         .collect::<Vec<_>>();
     public.sort_by(|left, right| left.vault_id.cmp(&right.vault_id));
@@ -6242,7 +7017,7 @@ fn validate_confirmed_pairing_identity(
     expected: &AgentIdentityBinding,
     anchors: &[PublicVaultTrustAnchor],
     config: &PublicProfileConfig,
-    encryption_public_key: &[u8; 32],
+    encryption: &EncryptionIdentity,
     signing_public_key: &[u8; 32],
 ) -> Result<(), RuntimeError> {
     let configured_agent_id = config
@@ -6251,7 +7026,8 @@ fn validate_confirmed_pairing_identity(
         .ok_or(RuntimeError::MissingAgentId)
         .and_then(|value| Uuid::parse_str(value).map_err(|_| RuntimeError::InvalidPublicConfig))?;
     if configured_agent_id != expected.agent_id
-        || key_fingerprint(1, encryption_public_key)? != expected.x25519_fingerprint
+        || encryption.fingerprint(RecipientKeyKind::AgentEncryption)
+            != expected.encryption_fingerprint
         || key_fingerprint(2, signing_public_key)? != expected.ed25519_fingerprint
         || anchors
             .iter()
@@ -6318,6 +7094,16 @@ fn authenticated_inject_metadata(
 
 #[derive(Debug, Error)]
 pub enum RuntimeError {
+    #[error(
+        "a Palladin member must finish the encryption upgrade before this request can be sent; try again later"
+    )]
+    KeyMigrationPending,
+    #[error(
+        "the Palladin API reported a different Agent encryption key; no local key was replaced or deleted"
+    )]
+    EncryptionKeyMismatch,
+    #[error("the Palladin API reported a different Agent signing key; the profile was not changed")]
+    SigningKeyMismatch,
     #[error("signed runtime release manifest is not configured; no identity was opened")]
     VersionPolicyNotConfigured,
     #[error("signed runtime release manifest is unavailable; no identity was opened")]
@@ -6755,9 +7541,21 @@ mod tests {
         EncodedSuitePayload, EncryptedCredential, EnvelopeBinding, EnvelopeDescriptor,
         EnvelopePurpose, EnvelopeScope, GrantEnvelopeBinding, GrantEnvelopeDescriptor,
         GrantEnvelopeScope, RecipientKeyKind, VAULT_XCHACHA_V1, WrappedGrantDek, WrapperContext,
-        WrapperPurpose, X25519_WRAPPER_V1, X25519SealedBoxSuite, XChaChaVaultSuite,
-        compute_field_set_commitment, compute_key_fingerprint,
+        WrapperPurpose, XChaChaVaultSuite, compute_field_set_commitment,
     };
+
+    pub(super) fn agent_keys() -> AgentEncryptionKeys {
+        AgentEncryptionKeys::new(EncryptionIdentity::generate().expect("Agent key"), None)
+            .expect("Agent keys")
+    }
+
+    fn legacy_agent_keys(private_key: Vec<u8>) -> AgentEncryptionKeys {
+        AgentEncryptionKeys::new(
+            EncryptionIdentity::from_legacy_storage(private_key).expect("legacy Agent key"),
+            None,
+        )
+        .expect("Agent keys")
+    }
     use secrecy::{ExposeSecret, SecretBox};
     use serde_json::json;
     use sha2::{Digest, Sha256};
@@ -6855,6 +7653,90 @@ mod tests {
         spawn_browser_launcher(&mut command).expect("detached launcher");
 
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn hybrid_profile_is_signed_by_the_named_key_and_a_stray_key_is_only_pending() {
+        let ed25519 = Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519");
+        let hybrid = HybridSigningIdentity::generate().expect("hybrid");
+        let publication = hybrid.publication();
+        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("X25519");
+        let mut config = PublicProfileConfig {
+            schema_version: HYBRID_PROFILE_SCHEMA_VERSION,
+            identity_id: "11111111111111111111111111111111".to_owned(),
+            host: "https://api.palladin.io".to_owned(),
+            organization_credential_id: "22222222222222222222222222222222".to_owned(),
+            retired_organization_credential_ids: Vec::new(),
+            agent_id: Some(TEST_AGENT_ID.to_owned()),
+            agent_active: true,
+            encryption_public_key: Some(STANDARD.encode(encryption.public_key())),
+            previous_encryption_public_key: None,
+            registration_public_key: None,
+            signing_public_key: Some(STANDARD.encode(ed25519.public_key())),
+            vault_trust_anchors: Vec::new(),
+            discovery_cache: None,
+            approver_trust_anchor: None,
+            signing_key: Some(PublicSigningKey {
+                signature_suite_id: publication.signature_suite_id.clone(),
+                key_version: publication.key_version,
+                public_key: publication.public_key.clone(),
+            }),
+            binding_signature: String::new(),
+        };
+        let binding = profile_binding_bytes(&config).expect("binding");
+        let ed25519_only = AgentSigningIdentity::new(
+            Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519"),
+            None,
+        );
+        assert!(matches!(
+            profile_binding_signature(&config, &binding, &ed25519_only),
+            Err(RuntimeError::IntegrityViolation)
+        ));
+        let signing = AgentSigningIdentity::new(ed25519, Some(hybrid.try_clone().expect("clone")));
+        config.binding_signature =
+            profile_binding_signature(&config, &binding, &signing).expect("hybrid signature");
+        verify_config_signature(&config).expect("schema 4 profile verifies");
+        let mut substituted = config.clone();
+        substituted
+            .signing_key
+            .as_mut()
+            .expect("signing key")
+            .public_key = HybridSigningIdentity::generate()
+            .expect("other")
+            .publication()
+            .public_key;
+        assert!(verify_config_signature(&substituted).is_err());
+
+        let slots = |hybrid: Option<&HybridSigningIdentity>| {
+            let ed25519 = Ed25519Identity::from_seed(vec![9; 32])
+                .expect("Ed25519")
+                .libsodium_secret_for_secure_storage();
+            let hybrid = hybrid.map(|key| key.secure_storage_bytes().to_vec());
+            move |slot: SecretSlot| -> Result<Option<secrecy::SecretSlice<u8>>, RuntimeError> {
+                Ok(match slot {
+                    SecretSlot::Ed25519SecretKey => Some(ed25519.expose_secret().to_vec().into()),
+                    SecretSlot::X25519PrivateKey => Some(vec![7; 32].into()),
+                    SecretSlot::HybridSigningKeyV1 => hybrid.clone().map(Into::into),
+                    _ => None,
+                })
+            }
+        };
+        let named =
+            RuntimeService::<MemorySecretStore>::read_identity(Some(&config), slots(Some(&hybrid)))
+                .expect("named hybrid key");
+        assert!(named.signing.hybrid().is_some() && named.pending_signing.is_none());
+        let other = HybridSigningIdentity::generate().expect("other");
+        assert!(matches!(
+            RuntimeService::<MemorySecretStore>::read_identity(Some(&config), slots(Some(&other))),
+            Err(RuntimeError::IntegrityViolation)
+        ));
+        let mut v3 = config.clone();
+        v3.schema_version = PUBLIC_SCHEMA_VERSION;
+        v3.signing_key = None;
+        let in_flight =
+            RuntimeService::<MemorySecretStore>::read_identity(Some(&v3), slots(Some(&other)))
+                .expect("rotation in flight");
+        assert!(in_flight.signing.hybrid().is_none() && in_flight.pending_signing.is_some());
     }
 
     #[tokio::test]
@@ -6966,11 +7848,19 @@ mod tests {
             .find(|request| request.starts_with("POST "))
             .and_then(|request| request.split_once("\r\n\r\n"))
             .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
-            .and_then(|body| body["publicKey"].as_str().map(ToOwned::to_owned))
-            .expect("sent public key");
+            .and_then(|body| body["encryptionPublicKey"].as_str().map(ToOwned::to_owned))
+            .expect("sent X-Wing key");
+        let identifier = palladin_crypto::RecipientPublicKey::new(
+            "palladin-xwing-v1",
+            STANDARD.decode(sent_public_key).expect("X-Wing key"),
+        )
+        .expect("complete X-Wing key")
+        .fingerprint(RecipientKeyKind::AgentEncryption);
         assert_eq!(
             displayed_key_hint.lock().expect("key hint").as_deref(),
-            Some(palladin_core::terminal::shorten_identifier(&sent_public_key).as_str())
+            Some(
+                palladin_core::terminal::shorten_identifier(&STANDARD.encode(identifier)).as_str()
+            )
         );
         assert!(
             requests
@@ -7190,11 +8080,11 @@ mod tests {
     async fn script_method_not_allowed_returns_before_package_open_or_process_spawn() {
         let body = r#"{"statusCode":403,"errors":{"generalErrors":["method-not-allowed"]}}"#;
         let (host, requests) = single_response_server(403, body.to_owned()).await;
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("identity");
+        let encryption = agent_keys();
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -7234,11 +8124,11 @@ mod tests {
     #[tokio::test]
     async fn stale_refresh_never_recaches_the_rejected_revision() {
         let (host, _) = single_response_server(200, TEST_FORM_MAP.to_owned()).await;
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("identity");
+        let encryption = agent_keys();
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -7283,11 +8173,11 @@ mod tests {
             ),
         ])
         .await;
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("identity");
+        let encryption = agent_keys();
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -7372,12 +8262,11 @@ mod tests {
                 .expect("recipient private key"),
         )
         .expect("recipient private key encoding");
-        let encryption =
-            X25519Identity::from_private_bytes(private_key).expect("recipient identity");
+        let encryption = legacy_agent_keys(private_key);
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -7388,6 +8277,7 @@ mod tests {
             organization_id: organization_id.to_owned(),
             vault_id: vault_id.to_owned(),
             agent_access_epoch: u64::from(agent_access_epoch),
+            vault_signing_key_suite_id: None,
             vault_signing_public_key: fixture["publicKeys"]["vaultSigningEd25519"]
                 .as_str()
                 .expect("Vault signing public key")
@@ -7510,7 +8400,6 @@ mod tests {
             .expect("repeat authorization snapshot");
         assert_eq!(provisioned.public_key(), reopened.public_key());
         assert_eq!(provisioned.public_key(), repeated.public_key());
-        assert_eq!(provisioned.fingerprint(), reopened.fingerprint());
         assert_eq!(
             authorization.lifecycle_token(),
             repeated_authorization.lifecycle_token(),
@@ -7523,10 +8412,10 @@ mod tests {
                 .expect("store")
                 .get(&(
                     BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(),
-                    SecretSlot::BrowserHostEd25519SecretKeyV1,
+                    SecretSlot::BrowserHostHybridSigningKeyV1,
                 ))
                 .map(Vec::len),
-            Some(32)
+            Some(64)
         );
         assert_eq!(
             store
@@ -7550,7 +8439,7 @@ mod tests {
         store
             .set(
                 BROWSER_HOST_IDENTITY_OWNER_ID,
-                SecretSlot::BrowserHostEd25519SecretKeyV1,
+                SecretSlot::BrowserHostHybridSigningKeyV1,
                 &[9_u8; 31],
             )
             .expect("seed malformed identity");
@@ -7576,10 +8465,108 @@ mod tests {
                 .expect("store")
                 .get(&(
                     BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(),
-                    SecretSlot::BrowserHostEd25519SecretKeyV1,
+                    SecretSlot::BrowserHostHybridSigningKeyV1,
                 ))
                 .map(Vec::len),
             Some(31)
+        );
+    }
+
+    #[test]
+    fn upgrade_replaces_the_withdrawn_ed25519_host_key_and_revokes_old_sessions() {
+        let root = tempfile::tempdir().expect("root");
+        let repository = ProfileRepository::new(root.path().join("state")).expect("repository");
+        let store = MemorySecretStore::default();
+        let old_token = [7_u8; BROWSER_HOST_LIFECYCLE_TOKEN_BYTES];
+        for (slot, value) in [
+            (SecretSlot::BrowserHostEd25519SecretKeyV1, &[9_u8; 32][..]),
+            (SecretSlot::BrowserHostLifecycleTokenV1, &old_token[..]),
+        ] {
+            store
+                .set(BROWSER_HOST_IDENTITY_OWNER_ID, slot, value)
+                .expect("seed v1 installation");
+        }
+        let service = RuntimeService::new(repository, store.clone());
+        assert!(matches!(
+            service.browser_host_identity(),
+            Err(RuntimeError::BrowserHostNotProvisioned)
+        ));
+
+        let upgraded = service
+            .provision_browser_host_authorization()
+            .expect("upgrade");
+        assert_ne!(upgraded.lifecycle_token(), &old_token);
+        assert!(matches!(
+            service.browser_host_lifecycle_guard(&old_token),
+            Err(RuntimeError::BrowserHostRevoked)
+        ));
+        let values = store.0.lock().expect("store");
+        let slot = |slot| values.get(&(BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(), slot));
+        assert_eq!(
+            slot(SecretSlot::BrowserHostHybridSigningKeyV1).map(Vec::len),
+            Some(64)
+        );
+        assert!(slot(SecretSlot::BrowserHostEd25519SecretKeyV1).is_none());
+        drop(values);
+        assert_eq!(
+            service
+                .browser_host_identity()
+                .expect("reopen")
+                .public_key(),
+            upgraded.identity().public_key()
+        );
+    }
+
+    #[test]
+    fn failed_upgrade_token_rotation_removes_the_new_identity_and_keeps_the_old_installation() {
+        struct TokenWriteFails(MemorySecretStore);
+        impl SecretStore for TokenWriteFails {
+            fn get(
+                &self,
+                owner_id: &str,
+                slot: SecretSlot,
+            ) -> Result<Option<secrecy::SecretSlice<u8>>, StoreError> {
+                self.0.get(owner_id, slot)
+            }
+            fn set(
+                &self,
+                owner_id: &str,
+                slot: SecretSlot,
+                secret: &[u8],
+            ) -> Result<(), StoreError> {
+                if slot == SecretSlot::BrowserHostLifecycleTokenV1 {
+                    return Err(StoreError::Unavailable);
+                }
+                self.0.set(owner_id, slot, secret)
+            }
+            fn delete(&self, owner_id: &str, slot: SecretSlot) -> Result<(), StoreError> {
+                self.0.delete(owner_id, slot)
+            }
+        }
+
+        let root = tempfile::tempdir().expect("root");
+        let repository = ProfileRepository::new(root.path().join("state")).expect("repository");
+        let store = MemorySecretStore::default();
+        for (slot, value) in [
+            (SecretSlot::BrowserHostEd25519SecretKeyV1, [9_u8; 32]),
+            (SecretSlot::BrowserHostLifecycleTokenV1, [7_u8; 32]),
+        ] {
+            store
+                .set(BROWSER_HOST_IDENTITY_OWNER_ID, slot, &value)
+                .expect("seed v1 installation");
+        }
+        let service = RuntimeService::new(repository, TokenWriteFails(store.clone()));
+        assert!(service.provision_browser_host_authorization().is_err());
+        let values = store.0.lock().expect("store");
+        let slot = |slot| values.get(&(BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(), slot));
+        assert!(slot(SecretSlot::BrowserHostHybridSigningKeyV1).is_none());
+        assert_eq!(
+            slot(SecretSlot::BrowserHostEd25519SecretKeyV1),
+            Some(&vec![9_u8; 32])
+        );
+        assert_eq!(
+            slot(SecretSlot::BrowserHostLifecycleTokenV1),
+            Some(&vec![7_u8; 32])
         );
     }
 
@@ -7644,13 +8631,13 @@ mod tests {
         )));
         assert!(!values.contains_key(&(
             BROWSER_HOST_IDENTITY_OWNER_ID.to_owned(),
-            SecretSlot::BrowserHostEd25519SecretKeyV1,
+            SecretSlot::BrowserHostHybridSigningKeyV1,
         )));
     }
 
     #[test]
     fn granular_v3_grant_maps_custom_fields_by_member_label() {
-        let encryption = X25519Identity::from_private_bytes(vec![62; 32]).expect("identity");
+        let encryption = agent_keys();
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
             "../../../contracts/grant-payload/v3/vectors.json"
         ))
@@ -7729,7 +8716,7 @@ mod tests {
             .provision_browser_host_authorization()
             .expect("provision authorization");
 
-        let encryption = X25519Identity::from_private_bytes(vec![61; 32]).expect("identity");
+        let encryption = agent_keys();
         let expires_at =
             OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp() + 2)
                 .expect("whole-second expiry");
@@ -7786,7 +8773,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse("https://api.stage.palladin.io").expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -7828,7 +8815,7 @@ mod tests {
             .provision_browser_host_authorization()
             .expect("provision authorization");
 
-        let encryption = X25519Identity::from_private_bytes(vec![61; 32]).expect("identity");
+        let encryption = agent_keys();
         let expires_at =
             OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp() + 30)
                 .expect("whole-second expiry");
@@ -7878,7 +8865,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse("https://api.stage.palladin.io").expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -8084,16 +9071,33 @@ mod tests {
         ));
     }
 
+    fn ed25519_signing_keys(fingerprint: [u8; 32]) -> AgentSigningKeyPins {
+        AgentSigningKeyPins {
+            current: PinnedSigningKey {
+                signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+                key_kind: AGENT_SIGNING_KEY_KIND,
+                key_version: AGENT_ED25519_SIGNING_KEY_VERSION,
+                fingerprint: URL_SAFE_NO_PAD.encode(fingerprint),
+            },
+            previous: None,
+        }
+    }
+
     fn signed_manifest_fixture() -> (AgentIdentityBinding, Vec<VaultManifestV2>) {
-        let agent_encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("X25519");
+        let agent_encryption = agent_keys();
         let agent_signing = Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519");
         let identity = AgentIdentityBinding {
             organization_id: Uuid::parse_str(TEST_ORGANIZATION_ID).expect("organization"),
             agent_id: Uuid::parse_str(TEST_AGENT_ID).expect("agent"),
-            x25519_fingerprint: key_fingerprint(1, agent_encryption.public_key())
-                .expect("X25519 fingerprint"),
+            encryption_fingerprint: agent_encryption
+                .current()
+                .fingerprint(RecipientKeyKind::AgentEncryption),
+            previous_encryption_fingerprint: None,
             ed25519_fingerprint: key_fingerprint(2, agent_signing.public_key())
                 .expect("Ed25519 fingerprint"),
+            signing_keys: ed25519_signing_keys(
+                key_fingerprint(2, agent_signing.public_key()).expect("Ed25519 fingerprint"),
+            ),
         };
         let vault_ids = ["01112222-3333-4444-8555-666677778888", TEST_VAULT_ID];
         let manifests = vault_ids
@@ -8112,14 +9116,23 @@ mod tests {
                     organization_id: identity.organization_id.to_string(),
                     vault_id: vault_id.to_owned(),
                     agent_id: identity.agent_id.to_string(),
-                    agent_x25519_fingerprint: URL_SAFE_NO_PAD.encode(identity.x25519_fingerprint),
-                    agent_ed25519_fingerprint: URL_SAFE_NO_PAD.encode(identity.ed25519_fingerprint),
+                    agent_x25519_fingerprint: URL_SAFE_NO_PAD
+                        .encode(identity.encryption_fingerprint),
+                    agent_ed25519_fingerprint: Some(
+                        URL_SAFE_NO_PAD.encode(identity.ed25519_fingerprint),
+                    ),
+                    agent_signing_key_suite_id: None,
+                    agent_signing_key_version: None,
+                    agent_signing_key_fingerprint: None,
                     vault_signing_public_key: URL_SAFE_NO_PAD.encode(signing_public_key),
                     vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(signing_fingerprint),
                     manifest_signing_key_version: 1,
                     vault_agent_message_public_key: URL_SAFE_NO_PAD.encode([11 + index as u8; 32]),
-                    vault_agent_message_key_fingerprint: URL_SAFE_NO_PAD
-                        .encode([21 + index as u8; 32]),
+                    vault_agent_message_key_fingerprint: URL_SAFE_NO_PAD.encode(
+                        key_fingerprint(4, &[11 + index as u8; 32])
+                            .expect("Vault message key fingerprint"),
+                    ),
+                    vault_agent_message_key_suite_id: None,
                     agent_message_key_version: 1,
                     vdk_version: 1,
                     agent_wrapped_vdk_digest: URL_SAFE_NO_PAD.encode([31 + index as u8; 32]),
@@ -8151,6 +9164,7 @@ mod tests {
             organization_id: identity.organization_id.to_string(),
             vault_id: manifests[0].vault_id.clone(),
             agent_access_epoch: 7,
+            vault_signing_key_suite_id: None,
             vault_signing_public_key: manifests[0].vault_signing_public_key.clone(),
             vault_signing_key_fingerprint: manifests[0].vault_signing_key_fingerprint.clone(),
             manifest_revision: manifests[0].manifest_revision.clone(),
@@ -8158,8 +9172,9 @@ mod tests {
             vdk_version: manifests[0].vdk_version,
         };
 
-        let anchors = prepare_manifest_anchors(&[parent], 7, &manifests[1..], &identity)
-            .expect("authenticated future Vault manifest");
+        let anchors =
+            prepare_manifest_anchors(&[parent], 7, &manifests[1..], &BTreeMap::new(), &identity)
+                .expect("authenticated future Vault manifest");
         assert_eq!(anchors.len(), 2);
         assert!(
             anchors
@@ -8170,7 +9185,7 @@ mod tests {
         let mut tampered = manifests[1].clone();
         tampered.vault_signing_public_key = URL_SAFE_NO_PAD.encode([0x42_u8; 32]);
         assert!(matches!(
-            prepare_manifest_anchors(&anchors[..1], 7, &[tampered], &identity),
+            prepare_manifest_anchors(&anchors[..1], 7, &[tampered], &BTreeMap::new(), &identity),
             Err(RuntimeError::UntrustedVaultManifest)
         ));
     }
@@ -8178,7 +9193,7 @@ mod tests {
     #[test]
     fn authenticated_initial_manifest_batch_pins_only_fully_valid_vault_keys() {
         let (identity, manifests) = signed_manifest_fixture();
-        let anchors = prepare_manifest_anchors(&[], 7, &manifests, &identity)
+        let anchors = prepare_manifest_anchors(&[], 7, &manifests, &BTreeMap::new(), &identity)
             .expect("fully valid authenticated batch");
         assert_eq!(anchors.len(), manifests.len());
         assert!(anchors.iter().all(|anchor| anchor.agent_access_epoch == 7));
@@ -8193,6 +9208,7 @@ mod tests {
                 organization_id: identity.organization_id.to_string(),
                 vault_id: manifest.vault_id.clone(),
                 agent_access_epoch: 7,
+                vault_signing_key_suite_id: None,
                 vault_signing_public_key: manifest.vault_signing_public_key.clone(),
                 vault_signing_key_fingerprint: manifest.vault_signing_key_fingerprint.clone(),
                 manifest_revision: manifest.manifest_revision.clone(),
@@ -8202,19 +9218,25 @@ mod tests {
             .collect::<Vec<_>>();
         let unchanged = current.clone();
         assert!(matches!(
-            prepare_manifest_anchors(&current, 8, &manifests, &identity),
+            prepare_manifest_anchors(&current, 8, &manifests, &BTreeMap::new(), &identity),
             Err(RuntimeError::UntrustedVaultManifest)
         ));
         assert_eq!(current, unchanged);
         assert!(matches!(
-            prepare_manifest_anchors(&[], 0, &manifests, &identity),
+            prepare_manifest_anchors(&[], 0, &manifests, &BTreeMap::new(), &identity),
             Err(RuntimeError::UntrustedVaultManifest)
         ));
 
         let mut foreign_organization = unchanged;
         foreign_organization[0].organization_id = "99999999-9999-4999-8999-999999999999".to_owned();
         assert!(matches!(
-            prepare_manifest_anchors(&foreign_organization, 7, &manifests, &identity),
+            prepare_manifest_anchors(
+                &foreign_organization,
+                7,
+                &manifests,
+                &BTreeMap::new(),
+                &identity
+            ),
             Err(RuntimeError::UntrustedVaultManifest)
         ));
     }
@@ -8230,6 +9252,7 @@ mod tests {
                 organization_id: identity.organization_id.to_string(),
                 vault_id: manifest.vault_id.clone(),
                 agent_access_epoch: 7,
+                vault_signing_key_suite_id: None,
                 vault_signing_public_key: manifest.vault_signing_public_key.clone(),
                 vault_signing_key_fingerprint: manifest.vault_signing_key_fingerprint.clone(),
                 manifest_revision: manifest.manifest_revision.clone(),
@@ -8238,7 +9261,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let unchanged = current.clone();
-        let error = prepare_manifest_anchors(&current, 7, &manifests, &identity)
+        let error = prepare_manifest_anchors(&current, 7, &manifests, &BTreeMap::new(), &identity)
             .expect_err("invalid second signature must reject the batch");
 
         assert_eq!(current, unchanged, "no prefix anchor was committed");
@@ -8250,11 +9273,181 @@ mod tests {
     fn duplicate_or_substituted_first_use_anchor_is_rejected_atomically() {
         let (identity, mut manifests) = signed_manifest_fixture();
         manifests.push(manifests[0].clone());
-        assert!(prepare_manifest_anchors(&[], 7, &manifests, &identity).is_err());
+        assert!(prepare_manifest_anchors(&[], 7, &manifests, &BTreeMap::new(), &identity).is_err());
 
         let (identity, mut manifests) = signed_manifest_fixture();
         manifests[1].vault_signing_public_key = URL_SAFE_NO_PAD.encode([0x42_u8; 32]);
-        assert!(prepare_manifest_anchors(&[], 7, &manifests, &identity).is_err());
+        assert!(prepare_manifest_anchors(&[], 7, &manifests, &BTreeMap::new(), &identity).is_err());
+    }
+
+    /// palladin-protocol client-signing-keys v1: an Ed25519 Vault anchor advances to a hybrid
+    /// key two generations later only through the complete chain and is persisted with its suite.
+    fn hybrid_vault_rotation_fixture() -> (
+        AgentIdentityBinding,
+        PublicVaultTrustAnchor,
+        Vec<VaultSigningKeyChainItem>,
+        VaultManifestV2,
+    ) {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/client-signing-keys/v1/fixture.json"
+        ))
+        .expect("fixture");
+        let pin = |value: &serde_json::Value| {
+            pin_signing_key(&serde_json::from_value(value.clone()).expect("publication"))
+                .expect("pin")
+        };
+        let agent_signing_keys = &fixture["agentKeySets"]["hybridCurrent"];
+        let vector = fixture["vectors"]
+            .as_array()
+            .expect("vectors")
+            .iter()
+            .find(|vector| vector["name"] == "manifest-hybrid-after-k-plus-2")
+            .expect("vector");
+        let manifest: VaultManifestV2 =
+            serde_json::from_value(vector["manifest"].clone()).expect("manifest");
+        let organization_id = fixture["scope"]["organizationId"]
+            .as_str()
+            .expect("organization");
+        let vault_id = fixture["scope"]["vaultId"].as_str().expect("vault");
+        let ed25519: SigningKeyPublication =
+            serde_json::from_value(agent_signing_keys["ed25519"].clone()).expect("Ed25519");
+        let identity = AgentIdentityBinding {
+            organization_id: Uuid::parse_str(organization_id).expect("organization"),
+            agent_id: Uuid::parse_str(&manifest.agent_id).expect("agent"),
+            encryption_fingerprint: decode_32_url(&manifest.agent_x25519_fingerprint)
+                .expect("Agent fingerprint"),
+            previous_encryption_fingerprint: None,
+            ed25519_fingerprint: ed25519.fingerprint().expect("fingerprint"),
+            signing_keys: AgentSigningKeyPins {
+                current: pin(&agent_signing_keys["current"]),
+                previous: Some(pin(&agent_signing_keys["previous"])),
+            },
+        };
+        let base: SigningKeyPublication =
+            serde_json::from_value(fixture["vaultKeys"]["1"].clone()).expect("base key");
+        let anchor = PublicVaultTrustAnchor {
+            organization_id: organization_id.to_owned(),
+            vault_id: vault_id.to_owned(),
+            agent_access_epoch: 7,
+            vault_signing_key_suite_id: None,
+            vault_signing_key_fingerprint: URL_SAFE_NO_PAD
+                .encode(base.fingerprint().expect("fingerprint")),
+            vault_signing_public_key: base.public_key,
+            manifest_revision: "14".to_owned(),
+            manifest_signing_key_version: 1,
+            vdk_version: 6,
+        };
+        let chain = serde_json::from_value(fixture["vaultChain"].clone()).expect("chain");
+        (identity, anchor, chain, manifest)
+    }
+
+    // A Vault created by the current web client signs its first manifest with a hybrid key.
+    #[test]
+    fn first_manifest_of_a_hybrid_vault_pins_the_hybrid_signing_key() {
+        let (identity, _, _, manifest) = hybrid_vault_rotation_fixture();
+        let pinned = prepare_manifest_anchors(
+            &[],
+            7,
+            std::slice::from_ref(&manifest),
+            &BTreeMap::new(),
+            &identity,
+        )
+        .expect("hybrid first pin");
+        assert_eq!(
+            pinned[0].vault_signing_key_suite_id.as_deref(),
+            Some("palladin-ed25519-mldsa65-v1")
+        );
+        assert_eq!(
+            pinned[0].vault_signing_public_key,
+            manifest.vault_signing_public_key
+        );
+        let trust = pinned_vault_trust(&pinned[0]).expect("persisted anchor reopens");
+        assert_eq!(
+            trust.signing_key.signature_suite_id,
+            "palladin-ed25519-mldsa65-v1"
+        );
+    }
+
+    #[test]
+    fn rotated_vault_signing_key_advances_the_anchor_only_through_its_chain() {
+        let (identity, anchor, chain, manifest) = hybrid_vault_rotation_fixture();
+        let chains = BTreeMap::from([(manifest.vault_id.clone(), chain.clone())]);
+        let advanced = prepare_manifest_anchors(
+            std::slice::from_ref(&anchor),
+            7,
+            std::slice::from_ref(&manifest),
+            &chains,
+            &identity,
+        )
+        .expect("k to k + 2");
+        assert_eq!(advanced.len(), 1);
+        let pinned = &advanced[0];
+        assert_eq!(
+            pinned.vault_signing_key_suite_id.as_deref(),
+            Some("palladin-ed25519-mldsa65-v1")
+        );
+        assert_eq!(pinned.manifest_signing_key_version, 3);
+        assert_eq!(
+            pinned.vault_signing_public_key,
+            manifest.vault_signing_public_key
+        );
+        assert_eq!(pinned.manifest_revision, "15");
+        let config = PublicProfileConfig {
+            schema_version: PUBLIC_SCHEMA_VERSION,
+            identity_id: "11111111111111111111111111111111".to_owned(),
+            host: "https://api.palladin.io".to_owned(),
+            organization_credential_id: "22222222222222222222222222222222".to_owned(),
+            retired_organization_credential_ids: Vec::new(),
+            agent_id: Some(TEST_AGENT_ID.to_owned()),
+            agent_active: true,
+            encryption_public_key: Some(STANDARD.encode([4_u8; 32])),
+            previous_encryption_public_key: None,
+            registration_public_key: None,
+            signing_public_key: Some(STANDARD.encode([5_u8; 32])),
+            vault_trust_anchors: advanced.clone(),
+            discovery_cache: None,
+            approver_trust_anchor: None,
+            signing_key: None,
+            binding_signature: STANDARD.encode([0_u8; 64]),
+        };
+        profile_binding_bytes(&config).expect("persistable hybrid anchor");
+        let reloaded = pinned_vault_trust(pinned).expect("reloaded hybrid anchor");
+        assert_eq!(
+            reloaded.signing_key.signature_suite_id,
+            "palladin-ed25519-mldsa65-v1"
+        );
+        assert_eq!(
+            public_vault_trust_anchor(pinned.organization_id.clone(), 7, &reloaded),
+            *pinned
+        );
+
+        for incomplete in [vec![chain[0].clone(), chain[2].clone()], Vec::new()] {
+            let chains = BTreeMap::from([(manifest.vault_id.clone(), incomplete)]);
+            assert!(matches!(
+                prepare_manifest_anchors(
+                    std::slice::from_ref(&anchor),
+                    7,
+                    std::slice::from_ref(&manifest),
+                    &chains,
+                    &identity,
+                ),
+                Err(RuntimeError::UntrustedVaultManifest)
+            ));
+        }
+
+        // A frozen manifest is never current input once the hybrid key is pinned.
+        let mut downgraded = manifest.clone();
+        downgraded.signature_suite_id = "palladin-ed25519-v1".to_owned();
+        downgraded.agent_ed25519_fingerprint =
+            Some(URL_SAFE_NO_PAD.encode(identity.ed25519_fingerprint));
+        downgraded.agent_signing_key_suite_id = None;
+        downgraded.agent_signing_key_version = None;
+        downgraded.agent_signing_key_fingerprint = None;
+        downgraded.manifest_revision = "16".to_owned();
+        assert!(matches!(
+            prepare_manifest_anchors(&advanced, 7, &[downgraded], &chains, &identity),
+            Err(RuntimeError::UntrustedVaultManifest)
+        ));
     }
 
     #[tokio::test]
@@ -8358,7 +9551,7 @@ mod tests {
             _identity_id: &str,
             _expected: Option<&PublicApproverTrustAnchor>,
             _next: &PublicApproverTrustAnchor,
-            _signing: &Ed25519Identity,
+            _signing: &AgentSigningIdentity,
             _lease: &OperationLease,
         ) -> Result<(), RuntimeError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -8370,7 +9563,7 @@ mod tests {
             _identity_id: &str,
             _expected_anchors: &[PublicVaultTrustAnchor],
             _next_anchors: &[PublicVaultTrustAnchor],
-            _signing: &Ed25519Identity,
+            _signing: &AgentSigningIdentity,
             _lease: &OperationLease,
         ) -> Result<(), RuntimeError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -8382,7 +9575,7 @@ mod tests {
             identity_id: &str,
             agent_id: &str,
             _commitment: Option<&PublicDiscoveryCacheCommitment>,
-            _encryption: &X25519Identity,
+            _encryption: &AgentEncryptionKeys,
         ) -> Result<LocalDiscoveryIndex, RuntimeError> {
             let mut index = LocalDiscoveryIndex::new();
             index.scope_to_identity(identity_id, agent_id);
@@ -8398,7 +9591,7 @@ mod tests {
             _expected_cache: Option<&PublicDiscoveryCacheCommitment>,
             _next_cache: &PublicDiscoveryCacheCommitment,
             _ciphertext: &[u8],
-            _signing: &Ed25519Identity,
+            _signing: &AgentSigningIdentity,
             _lease: &OperationLease,
         ) -> Result<(), RuntimeError> {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -8409,11 +9602,11 @@ mod tests {
     #[test]
     fn unchanged_manifest_batch_still_revalidates_durable_anchors() {
         let host = "http://127.0.0.1:5000".to_owned();
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("identity");
+        let encryption = agent_keys();
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -8421,7 +9614,10 @@ mod tests {
         let persistence = CountingManifestPersistence::default();
         let mut session = runtime_session(host, api, encryption);
         session.manifest_persistence = Some(&persistence);
-        session.profile_signing = Some(Ed25519Identity::from_seed(vec![9; 32]).expect("signing"));
+        session.profile_signing = Some(AgentSigningIdentity::new(
+            Ed25519Identity::from_seed(vec![9; 32]).expect("signing"),
+            None,
+        ));
         let batch = PreparedManifestBatch {
             items: Vec::new(),
             next_anchors: session.config.vault_trust_anchors.clone(),
@@ -8438,11 +9634,11 @@ mod tests {
     async fn epoch_rejection_clears_live_discovery_without_publishing_partial_state() {
         let (host, _) =
             single_response_server(200, r#"{"agentAccessEpoch":2,"items":[]}"#.to_owned()).await;
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("identity");
+        let encryption = agent_keys();
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -8450,7 +9646,10 @@ mod tests {
         let persistence = Box::leak(Box::new(CountingManifestPersistence::default()));
         let mut session = runtime_session(host, api, encryption);
         session.manifest_persistence = Some(persistence);
-        session.profile_signing = Some(Ed25519Identity::from_seed(vec![9; 32]).expect("signing"));
+        session.profile_signing = Some(AgentSigningIdentity::new(
+            Ed25519Identity::from_seed(vec![9; 32]).expect("signing"),
+            None,
+        ));
         {
             let mut live = session.discovery.lock().await;
             live.upsert(
@@ -8506,9 +9705,11 @@ mod tests {
             .get(&created.identity_id, SecretSlot::Ed25519SecretKey)
             .expect("read signing key")
             .expect("signing key");
-        let signing =
+        let signing = AgentSigningIdentity::new(
             Ed25519Identity::from_libsodium_secret(signing_secret.expose_secret().to_vec())
-                .expect("signing identity");
+                .expect("signing identity"),
+            None,
+        );
         let vault_signing_key = [3_u8; 32];
         let vault_signing_fingerprint =
             key_fingerprint(3, &vault_signing_key).expect("fingerprint");
@@ -8516,6 +9717,7 @@ mod tests {
             organization_id: "11111111-1111-4111-8111-111111111111".to_owned(),
             vault_id: "22222222-2222-4222-8222-222222222222".to_owned(),
             agent_access_epoch: 1,
+            vault_signing_key_suite_id: None,
             vault_signing_public_key: URL_SAFE_NO_PAD.encode(vault_signing_key),
             vault_signing_key_fingerprint: URL_SAFE_NO_PAD.encode(vault_signing_fingerprint),
             manifest_revision: "7".to_owned(),
@@ -8537,10 +9739,13 @@ mod tests {
                 agent_id: Some("55555555-5555-4555-8555-555555555555".to_owned()),
                 agent_active: true,
                 encryption_public_key: Some(created.encryption_public_key.clone()),
+                previous_encryption_public_key: None,
+                registration_public_key: None,
                 signing_public_key: Some(created.signing_public_key.clone()),
                 vault_trust_anchors: vec![anchor.clone()],
                 discovery_cache: None,
                 approver_trust_anchor: None,
+                signing_key: None,
                 binding_signature: STANDARD.encode([0_u8; 64]),
             };
             let binding = profile_binding_bytes(&config).expect("binding");
@@ -8562,14 +9767,19 @@ mod tests {
                 )
                 .expect("seed paired profile");
         }
-        let advanced = PinnedVaultTrust {
-            vault_id: Uuid::parse_str(&anchor.vault_id).expect("vault id"),
-            signing_public_key: vault_signing_key,
-            signing_key_fingerprint: vault_signing_fingerprint,
-            manifest_revision: 8,
-            manifest_signing_key_version: 2,
-            vdk_version: 4,
-        };
+        let advanced = PinnedVaultTrust::new(
+            Uuid::parse_str(&anchor.vault_id).expect("vault id"),
+            SigningKeyPublication {
+                signature_suite_id: SIGNATURE_SUITE_ED25519_V1.to_owned(),
+                key_kind: VAULT_SIGNING_KEY_KIND,
+                key_version: 2,
+                public_key: URL_SAFE_NO_PAD.encode(vault_signing_key),
+            },
+            8,
+            4,
+        )
+        .expect("advanced trust");
+        assert_eq!(advanced.signing_key_fingerprint, vault_signing_fingerprint);
         service
             .persist_advanced_manifest_revision(
                 &created.identity_id,
@@ -8593,7 +9803,7 @@ mod tests {
         assert_eq!(persisted.vault_trust_anchors[0].vdk_version, 4);
         let regressed = PinnedVaultTrust {
             manifest_revision: 7,
-            ..advanced
+            ..advanced.clone()
         };
         assert!(matches!(
             restarted.persist_advanced_manifest_revision(
@@ -8637,24 +9847,26 @@ mod tests {
             store.clone(),
         );
         let created = service.create_profile("default", None).expect("profile");
-        let signing = Ed25519Identity::from_libsodium_secret(
-            store
-                .get(&created.identity_id, SecretSlot::Ed25519SecretKey)
-                .expect("read signing key")
-                .expect("signing key")
-                .expose_secret()
-                .to_vec(),
-        )
-        .expect("signing identity");
-        let encryption = X25519Identity::from_private_bytes(
+        let signing = AgentSigningIdentity::new(
+            Ed25519Identity::from_libsodium_secret(
+                store
+                    .get(&created.identity_id, SecretSlot::Ed25519SecretKey)
+                    .expect("read signing key")
+                    .expect("signing key")
+                    .expose_secret()
+                    .to_vec(),
+            )
+            .expect("signing identity"),
+            None,
+        );
+        let encryption = legacy_agent_keys(
             store
                 .get(&created.identity_id, SecretSlot::X25519PrivateKey)
                 .expect("read encryption key")
                 .expect("encryption key")
                 .expose_secret()
                 .to_vec(),
-        )
-        .expect("encryption identity");
+        );
         let agent_id = "55555555-5555-4555-8555-555555555555";
         {
             let _lock = service
@@ -8671,10 +9883,13 @@ mod tests {
                 agent_id: Some(agent_id.to_owned()),
                 agent_active: true,
                 encryption_public_key: Some(created.encryption_public_key.clone()),
+                previous_encryption_public_key: None,
+                registration_public_key: None,
                 signing_public_key: Some(created.signing_public_key.clone()),
                 vault_trust_anchors: Vec::new(),
                 discovery_cache: None,
                 approver_trust_anchor: None,
+                signing_key: None,
                 binding_signature: STANDARD.encode([0_u8; 64]),
             };
             let binding = profile_binding_bytes(&config).expect("binding");
@@ -8723,9 +9938,12 @@ mod tests {
         let plaintext = index.encode_durable_cache().expect("encode cache");
         let first_binding =
             discovery_cache_binding(&created.identity_id, agent_id, 1).expect("cache binding");
-        let first_ciphertext =
-            seal_local_discovery_cache(encryption.public_key(), &first_binding, plaintext.as_ref())
-                .expect("seal cache");
+        let first_ciphertext = seal_local_discovery_cache(
+            &encryption.current().recipient_public_key(),
+            &first_binding,
+            plaintext.as_ref(),
+        )
+        .expect("seal cache");
         let first_commitment = PublicDiscoveryCacheCommitment {
             generation: 1,
             ciphertext_sha256: hex_digest(Sha256::digest(&first_ciphertext)),
@@ -8773,7 +9991,7 @@ mod tests {
         let second_binding =
             discovery_cache_binding(&created.identity_id, agent_id, 2).expect("cache binding");
         let second_ciphertext = seal_local_discovery_cache(
-            encryption.public_key(),
+            &encryption.current().recipient_public_key(),
             &second_binding,
             plaintext.as_ref(),
         )
@@ -8833,11 +10051,11 @@ mod tests {
         ];
         bodies.extend(non_granted_bodies);
         let (host, requests) = credential_server(bodies).await;
-        let encryption = X25519Identity::from_private_bytes(vec![7; 32]).expect("identity");
+        let encryption = agent_keys();
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -8859,10 +10077,13 @@ mod tests {
                 agent_id: None,
                 agent_active: false,
                 encryption_public_key: None,
+                previous_encryption_public_key: None,
+                registration_public_key: None,
                 signing_public_key: None,
                 vault_trust_anchors: Vec::new(),
                 discovery_cache: None,
                 approver_trust_anchor: None,
+                signing_key: None,
                 binding_signature: STANDARD.encode([0_u8; 64]),
             },
             api,
@@ -8939,7 +10160,7 @@ mod tests {
 
     #[tokio::test]
     async fn inject_binds_an_unchanged_discovery_projection_to_a_newer_granted_entry() {
-        let encryption = X25519Identity::from_private_bytes(vec![41; 32]).expect("test identity");
+        let encryption = agent_keys();
         let payload = r#"{"entryType":"credential","fields":[{"id":"credential.password","kind":"concealed","mode":"value","value":"synthetic-password"},{"id":"credential.url","kind":"url","mode":"value","value":"https://login.example.test"}],"schema":"palladin.grant-payload.v1"}"#;
         let mut body: serde_json::Value = serde_json::from_str(&grant_response_for_identity(
             &encryption,
@@ -8956,7 +10177,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -9072,19 +10293,7 @@ mod tests {
 
     #[tokio::test]
     async fn granted_inject_uses_one_credential_request_and_never_syncs_discovery() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../contracts/v1/encrypted-envelope.json"
-        ))
-        .expect("envelope fixture");
-        let private_key = STANDARD
-            .decode(
-                fixture
-                    .pointer("/keyFixture/privateKeyBase64")
-                    .and_then(serde_json::Value::as_str)
-                    .expect("private key"),
-            )
-            .expect("private key base64");
-        let encryption = X25519Identity::from_private_bytes(private_key).expect("identity");
+        let encryption = agent_keys();
         let payload = r#"{"entryType":"credential","fields":[{"id":"credential.password","kind":"concealed","mode":"value","value":"fixture-password-not-production"},{"id":"credential.url","kind":"url","mode":"value","value":"https://login.example.test/sign-in"},{"id":"credential.username","kind":"text","mode":"value","value":"fixture-user"}],"schema":"palladin.grant-payload.v1"}"#;
         let body = grant_response(
             &encryption,
@@ -9101,7 +10310,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -9139,7 +10348,7 @@ mod tests {
         let browser = service
             .provision_browser_host_authorization()
             .expect("authorization");
-        let encryption = X25519Identity::from_private_bytes(vec![41; 32]).expect("identity");
+        let encryption = agent_keys();
         let payload = r#"{"entryType":"credential","fields":[{"id":"credential.url","kind":"url","mode":"value","value":"https://login.example.test/"},{"id":"credential.username","kind":"text","mode":"value","value":"synthetic-user"}],"schema":"palladin.grant-payload.v1"}"#;
         let body = grant_response_for_identity(
             &encryption,
@@ -9154,7 +10363,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".into()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -9195,19 +10404,7 @@ mod tests {
 
     #[tokio::test]
     async fn native_exec_consumes_the_canonical_credential_envelope() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../contracts/v1/encrypted-envelope.json"
-        ))
-        .expect("envelope fixture");
-        let private_key = STANDARD
-            .decode(
-                fixture
-                    .pointer("/keyFixture/privateKeyBase64")
-                    .and_then(serde_json::Value::as_str)
-                    .expect("private key"),
-            )
-            .expect("private key base64");
-        let encryption = X25519Identity::from_private_bytes(private_key).expect("identity");
+        let encryption = agent_keys();
         let payload = r#"{"entryType":"credential","fields":[{"id":"credential.password","kind":"concealed","mode":"value","value":"fixture-password-not-production"},{"id":"credential.url","kind":"url","mode":"value","value":"https://example.test/login"},{"id":"credential.username","kind":"text","mode":"value","value":"fixture-user"}],"schema":"palladin.grant-payload.v1"}"#;
         let body = grant_response(
             &encryption,
@@ -9224,7 +10421,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -9278,19 +10475,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn legacy_script_delivery_never_falls_back_to_n_plus_one_reference_requests() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../contracts/v1/encrypted-envelope.json"
-        ))
-        .expect("identity fixture");
-        let private_key = STANDARD
-            .decode(
-                fixture
-                    .pointer("/keyFixture/privateKeyBase64")
-                    .and_then(serde_json::Value::as_str)
-                    .expect("private key"),
-            )
-            .expect("private key base64");
-        let encryption = X25519Identity::from_private_bytes(private_key).expect("identity");
+        let encryption = agent_keys();
         let main_payload = format!(
             r#"{{"entryType":"script","fields":[{{"id":"script.interpreter","kind":"interpreter","mode":"runtime","value":"sh"}},{{"id":"script.refs","kind":"refs","mode":"runtime","value":[{{"entryId":"{TEST_REFERENCE_ENTRY_ID}","env":"TEST_SECRET","fieldId":"credential.password","vaultId":"{TEST_VAULT_ID}"}}]}},{{"id":"script.source","kind":"script","mode":"runtime","value":"test \"$TEST_SECRET\" = fixture-password-not-production"}}],"schema":"palladin.grant-payload.v1"}}"#
         );
@@ -9305,7 +10490,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -9520,7 +10705,7 @@ mod tests {
     fn runtime_session(
         host: String,
         api: ApiClient,
-        encryption: X25519Identity,
+        encryption: AgentEncryptionKeys,
     ) -> RuntimeSession<'static> {
         RuntimeSession {
             profile: PublicAgentEntry {
@@ -9539,11 +10724,14 @@ mod tests {
                 agent_id: Some(TEST_AGENT_ID.to_owned()),
                 agent_active: true,
                 encryption_public_key: None,
+                previous_encryption_public_key: None,
+                registration_public_key: None,
                 signing_public_key: None,
                 vault_trust_anchors: vec![PublicVaultTrustAnchor {
                     organization_id: TEST_ORGANIZATION_ID.to_owned(),
                     vault_id: TEST_VAULT_ID.to_owned(),
                     agent_access_epoch: 1,
+                    vault_signing_key_suite_id: None,
                     vault_signing_public_key: STANDARD.encode([1_u8; 32]),
                     vault_signing_key_fingerprint: STANDARD.encode([2_u8; 32]),
                     manifest_revision: "1".to_owned(),
@@ -9552,6 +10740,7 @@ mod tests {
                 }],
                 discovery_cache: None,
                 approver_trust_anchor: None,
+                signing_key: None,
                 binding_signature: STANDARD.encode([0_u8; 64]),
             },
             api,
@@ -9579,11 +10768,14 @@ mod tests {
             agent_id: Some("agent-current".to_owned()),
             agent_active: true,
             encryption_public_key: None,
+            previous_encryption_public_key: None,
+            registration_public_key: None,
             signing_public_key: None,
             vault_trust_anchors: vec![PublicVaultTrustAnchor {
                 organization_id: TEST_ORGANIZATION_ID.to_owned(),
                 vault_id: TEST_VAULT_ID.to_owned(),
                 agent_access_epoch: 1,
+                vault_signing_key_suite_id: None,
                 vault_signing_public_key: STANDARD.encode([1_u8; 32]),
                 vault_signing_key_fingerprint: STANDARD.encode([2_u8; 32]),
                 manifest_revision: "1".to_owned(),
@@ -9592,6 +10784,7 @@ mod tests {
             }],
             discovery_cache: None,
             approver_trust_anchor: None,
+            signing_key: None,
             binding_signature: STANDARD.encode([0_u8; 64]),
         };
 
@@ -9605,20 +10798,27 @@ mod tests {
 
     #[test]
     fn confirmed_pairing_cannot_cross_agent_identity() {
-        let encryption = X25519Identity::generate().expect("encryption identity");
+        let encryption = agent_keys();
         let signing = Ed25519Identity::generate().expect("signing identity");
         let agent_id = Uuid::parse_str(TEST_AGENT_ID).expect("agent id");
         let organization_id = Uuid::parse_str(TEST_ORGANIZATION_ID).expect("organization id");
         let expected = AgentIdentityBinding {
             organization_id,
             agent_id,
-            x25519_fingerprint: key_fingerprint(1, encryption.public_key()).expect("fingerprint"),
+            encryption_fingerprint: encryption
+                .current()
+                .fingerprint(RecipientKeyKind::AgentEncryption),
+            previous_encryption_fingerprint: None,
             ed25519_fingerprint: key_fingerprint(2, signing.public_key()).expect("fingerprint"),
+            signing_keys: ed25519_signing_keys(
+                key_fingerprint(2, signing.public_key()).expect("fingerprint"),
+            ),
         };
         let anchor = PublicVaultTrustAnchor {
             organization_id: TEST_ORGANIZATION_ID.to_owned(),
             vault_id: TEST_VAULT_ID.to_owned(),
             agent_access_epoch: 1,
+            vault_signing_key_suite_id: None,
             vault_signing_public_key: STANDARD.encode([1_u8; 32]),
             vault_signing_key_fingerprint: STANDARD.encode([2_u8; 32]),
             manifest_revision: "1".to_owned(),
@@ -9633,11 +10833,14 @@ mod tests {
             retired_organization_credential_ids: Vec::new(),
             agent_id: Some(TEST_AGENT_ID.to_owned()),
             agent_active: true,
-            encryption_public_key: Some(STANDARD.encode(encryption.public_key())),
+            encryption_public_key: Some(STANDARD.encode(encryption.current().public_key())),
+            previous_encryption_public_key: None,
+            registration_public_key: None,
             signing_public_key: Some(STANDARD.encode(signing.public_key())),
             vault_trust_anchors: Vec::new(),
             discovery_cache: None,
             approver_trust_anchor: None,
+            signing_key: None,
             binding_signature: STANDARD.encode([0_u8; 64]),
         };
 
@@ -9645,7 +10848,7 @@ mod tests {
             &expected,
             std::slice::from_ref(&anchor),
             &config,
-            encryption.public_key(),
+            encryption.current(),
             signing.public_key(),
         )
         .expect("matching identity");
@@ -9656,7 +10859,7 @@ mod tests {
                 &expected,
                 &[anchor],
                 &config,
-                encryption.public_key(),
+                encryption.current(),
                 signing.public_key(),
             ),
             Err(RuntimeError::UntrustedVaultManifest)
@@ -9666,14 +10869,19 @@ mod tests {
     #[tokio::test]
     async fn pair_vaults_session_renews_polling_for_the_bound_activation() {
         let activation_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-        let encryption =
-            X25519Identity::from_private_bytes(vec![41; 32]).expect("encryption identity");
+        let encryption = agent_keys();
         let signing = Ed25519Identity::from_seed(vec![42; 32]).expect("signing identity");
         let identity = AgentIdentityBinding {
             organization_id: Uuid::parse_str(TEST_ORGANIZATION_ID).expect("organization id"),
             agent_id: Uuid::parse_str(TEST_AGENT_ID).expect("agent id"),
-            x25519_fingerprint: key_fingerprint(1, encryption.public_key()).expect("fingerprint"),
+            encryption_fingerprint: encryption
+                .current()
+                .fingerprint(RecipientKeyKind::AgentEncryption),
+            previous_encryption_fingerprint: None,
             ed25519_fingerprint: key_fingerprint(2, signing.public_key()).expect("fingerprint"),
+            signing_keys: ed25519_signing_keys(
+                key_fingerprint(2, signing.public_key()).expect("fingerprint"),
+            ),
         };
         let expected_candidate = prepare_pairing(
             Uuid::parse_str(activation_id).expect("activation id"),
@@ -9687,7 +10895,7 @@ mod tests {
             "organizationId": TEST_ORGANIZATION_ID,
             "agentId": TEST_AGENT_ID,
             "agentAccessEpoch": 1,
-            "agentX25519Fingerprint": URL_SAFE_NO_PAD.encode(identity.x25519_fingerprint),
+            "agentX25519Fingerprint": URL_SAFE_NO_PAD.encode(identity.encryption_fingerprint),
             "agentEd25519Fingerprint": URL_SAFE_NO_PAD.encode(identity.ed25519_fingerprint),
             "expiresAt": expires_at,
             "candidateManifests": [],
@@ -9711,7 +10919,7 @@ mod tests {
         let api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_pairing_fixture".to_owned()),
-            &encryption,
+            &STANDARD.encode(encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -9723,7 +10931,7 @@ mod tests {
             agent_type: None,
             config_digest: None,
         };
-        let config = |host: String, identity: &X25519Identity| PublicProfileConfig {
+        let config = |host: String, identity: &AgentEncryptionKeys| PublicProfileConfig {
             schema_version: PUBLIC_SCHEMA_VERSION,
             identity_id: "11111111111111111111111111111111".to_owned(),
             host,
@@ -9731,11 +10939,14 @@ mod tests {
             retired_organization_credential_ids: Vec::new(),
             agent_id: Some(TEST_AGENT_ID.to_owned()),
             agent_active: true,
-            encryption_public_key: Some(STANDARD.encode(identity.public_key())),
+            encryption_public_key: Some(STANDARD.encode(identity.current().public_key())),
+            previous_encryption_public_key: None,
+            registration_public_key: None,
             signing_public_key: Some(STANDARD.encode(signing.public_key())),
             vault_trust_anchors: Vec::new(),
             discovery_cache: None,
             approver_trust_anchor: None,
+            signing_key: None,
             binding_signature: STANDARD.encode([0_u8; 64]),
         };
         let session = RuntimeSession {
@@ -9768,12 +10979,11 @@ mod tests {
         );
         drop(session);
 
-        let renewed_encryption =
-            X25519Identity::from_private_bytes(vec![41; 32]).expect("renewed encryption identity");
+        let renewed_encryption = agent_keys();
         let renewed_api = ApiClient::new(
             ApiHost::parse(&host).expect("host"),
             OrganizationApiKey::new("pl_pairing_fixture".to_owned()),
-            &renewed_encryption,
+            &STANDARD.encode(renewed_encryption.current().public_key()),
             "fixture-host",
             None,
         )
@@ -9819,7 +11029,7 @@ mod tests {
     }
 
     fn grant_response(
-        recipient: &X25519Identity,
+        recipient: &AgentEncryptionKeys,
         entry_id: &str,
         plaintext: &str,
         field_ids: &[&str],
@@ -9836,7 +11046,7 @@ mod tests {
     }
 
     fn grant_response_with_expiry(
-        recipient: &X25519Identity,
+        recipient: &AgentEncryptionKeys,
         entry_id: &str,
         plaintext: &str,
         field_ids: &[&str],
@@ -9855,7 +11065,7 @@ mod tests {
     }
 
     pub(super) fn grant_response_for_identity(
-        recipient: &X25519Identity,
+        recipient: &AgentEncryptionKeys,
         (entry_id, entry_revision): (&str, u64),
         plaintext: &str,
         field_ids: &[&str],
@@ -9871,8 +11081,9 @@ mod tests {
             agent_id: Some(test_uuid(agent_id)),
             member_id: None,
         };
-        let fingerprint =
-            compute_key_fingerprint(recipient.public_key(), RecipientKeyKind::AgentX25519);
+        let fingerprint = recipient
+            .current()
+            .fingerprint(RecipientKeyKind::AgentEncryption);
         let commitment =
             compute_field_set_commitment(field_ids.iter().copied()).expect("field-set commitment");
         let descriptor = EnvelopeDescriptor {
@@ -9885,7 +11096,7 @@ mod tests {
             member_key_generation: Some(1),
             binding: EnvelopeBinding::Grant {
                 entry_revision,
-                wrapper_suite_id: X25519_WRAPPER_V1.to_owned(),
+                wrapper_suite_id: recipient.current().suite_id().to_owned(),
                 recipient_agent_key_version: 1,
                 recipient_agent_key_fingerprint: fingerprint,
                 approved_methods,
@@ -9906,20 +11117,20 @@ mod tests {
             XChaChaVaultSuite::seal(&payload_key, plaintext.as_bytes(), &aad).expect("payload");
         let wrapper_context = WrapperContext {
             protocol_version: 2,
-            wrapper_suite_id: X25519_WRAPPER_V1.to_owned(),
+            wrapper_suite_id: recipient.current().suite_id().to_owned(),
             purpose: WrapperPurpose::GrantDek,
             scope,
             resource_revision: 1,
             wrapped_key_version: 1,
             member_key_generation: Some(1),
-            recipient_key_kind: RecipientKeyKind::AgentX25519,
+            recipient_key_kind: RecipientKeyKind::AgentEncryption,
             recipient_key_version: 1,
             recipient_fingerprint: fingerprint,
             parent_descriptor_hash: Some(Sha256::digest(aad).into()),
         };
-        let wrapped =
-            X25519SealedBoxSuite::wrap(&grant_dek, *recipient.public_key(), &wrapper_context)
-                .expect("wrapped DEK");
+        let wrapped = wrapper_context
+            .seal(&grant_dek, &recipient.current().recipient_public_key())
+            .expect("wrapped DEK");
         let envelope = EncryptedCredential {
             descriptor: GrantEnvelopeDescriptor {
                 protocol_version: 2,
@@ -9938,7 +11149,7 @@ mod tests {
                 member_key_generation: Some(1),
                 binding: GrantEnvelopeBinding {
                     entry_revision: entry_revision.to_string(),
-                    wrapper_suite_id: X25519_WRAPPER_V1.to_owned(),
+                    wrapper_suite_id: recipient.current().suite_id().to_owned(),
                     recipient_key_version: 1,
                     recipient_key_fingerprint: URL_SAFE_NO_PAD.encode(fingerprint),
                     approved_methods,
@@ -9950,7 +11161,7 @@ mod tests {
                 },
             },
             encoded_suite_payload: URL_SAFE_NO_PAD.encode(payload.as_bytes()),
-            wrapped_grant_dek: WrappedGrantDek::from_context(&wrapper_context, &wrapped),
+            wrapped_grant_dek: WrappedGrantDek::from_context(&wrapper_context, wrapped.as_bytes()),
             field_ids: field_ids.iter().map(|value| (*value).to_owned()).collect(),
         };
         json!({

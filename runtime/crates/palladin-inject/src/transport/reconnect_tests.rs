@@ -1,7 +1,5 @@
 use super::*;
-use palladin_browser_bridge::local_transport::{
-    LocalSecureSession, LocalSessionOpen, accept_local_client,
-};
+use palladin_browser_bridge::local_transport::{LocalSecureSession, accept_local_client};
 use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use tokio::net::UnixListener;
@@ -14,10 +12,12 @@ fn listener(root: &Path) -> UnixListener {
 }
 async fn authenticate(listener: &UnixListener) -> (UnixStream, LocalSecureSession) {
     let (mut socket, _) = listener.accept().await.expect("accept");
-    let open: LocalSessionOpen = read_message(&mut socket).await.expect("open");
-    let (ready, session) =
-        accept_local_client(&BrowserHostIdentity::from_secret_bytes([41; 32]), &open)
-            .expect("authenticate");
+    let open: Value = read_message(&mut socket).await.expect("open");
+    let (ready, session) = accept_local_client(
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
+        &open,
+    )
+    .expect("authenticate");
     write_message(&mut socket, &ready).await.expect("ready");
     (socket, session)
 }
@@ -56,7 +56,7 @@ async fn respond(socket: &mut UnixStream, session: &mut LocalSecureSession, requ
 async fn connect(root: &Path) -> Result<(ExtensionClient, PrepareResult), NativeBrowserError> {
     ExtensionClient::connect_prepared_with_budget(
         root,
-        &BrowserHostIdentity::from_secret_bytes([41; 32]),
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
         &"A".repeat(64),
         Some(BrowserTarget {
             tab_id: 7,
@@ -88,7 +88,7 @@ async fn explicit_browser_session_routes_only_to_that_profile() {
     });
     let connected = ExtensionClient::connect_prepared_with_budget(
         root.path(),
-        &BrowserHostIdentity::from_secret_bytes([41; 32]),
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
         &"A".repeat(64),
         Some(BrowserTarget {
             tab_id: 7,
@@ -150,7 +150,7 @@ async fn multiple_profiles_without_an_exact_target_are_rejected_before_handshake
     assert!(matches!(
         ExtensionClient::connect(
             root.path(),
-            &BrowserHostIdentity::from_secret_bytes([41; 32]),
+            &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
             None
         )
         .await,
@@ -179,7 +179,7 @@ async fn missing_explicit_profile_never_falls_back_to_another_live_profile() {
     let other = listener(root.path());
     let result = ExtensionClient::connect(
         root.path(),
-        &BrowserHostIdentity::from_secret_bytes([41; 32]),
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
         Some(&"a".repeat(32)),
     )
     .await;
@@ -293,7 +293,7 @@ async fn unavailable_host_has_a_bounded_retry_budget() {
     let started = Instant::now();
     let result = ExtensionClient::connect_prepared_with_budget(
         root.path(),
-        &BrowserHostIdentity::from_secret_bytes([41; 32]),
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
         &"A".repeat(64),
         None,
         false,

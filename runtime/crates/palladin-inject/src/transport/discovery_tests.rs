@@ -15,7 +15,7 @@ async fn discovery_does_not_treat_a_socket_named_regular_file_as_a_browser() {
     assert!(matches!(
         discover_browser_sessions(
             root.path(),
-            &BrowserHostIdentity::from_secret_bytes([41; 32])
+            &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap()
         )
         .await,
         Err(NativeBrowserError::UnsafeSocket)
@@ -33,9 +33,11 @@ async fn discovery_authenticates_each_live_session_and_ignores_sockets_left_by_e
         hosts.push(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let open = read_message(&mut stream).await.unwrap();
-            let (ready, mut session) =
-                accept_local_client(&BrowserHostIdentity::from_secret_bytes([41; 32]), &open)
-                    .unwrap();
+            let (ready, mut session) = accept_local_client(
+                &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
+                &open,
+            )
+            .unwrap();
             write_message(&mut stream, &ready).await.unwrap();
             let frame: LocalSecureFrame = read_message(&mut stream).await.unwrap();
             let request: BrowserStatusRequest = session.open(&frame).unwrap();
@@ -63,7 +65,7 @@ async fn discovery_authenticates_each_live_session_and_ignores_sockets_left_by_e
     drop(listener);
     let report = discover_browser_sessions(
         root.path(),
-        &BrowserHostIdentity::from_secret_bytes([41; 32]),
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
     )
     .await
     .unwrap();
@@ -96,7 +98,7 @@ async fn discovery_does_not_probe_a_pre_discovery_legacy_host() {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let report = discover_browser_sessions(
         root.path(),
-        &BrowserHostIdentity::from_secret_bytes([41; 32]),
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
     )
     .await
     .unwrap();
@@ -118,13 +120,16 @@ async fn status_requires_both_the_request_nonce_and_the_selected_socket_session(
         "wrong-protocol",
         "unexpected-field",
     ] {
-        let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
         let (open, pending) = LocalClientHandshake::start(&identity).unwrap();
-        let (ready, mut server_session) = accept_local_client(&identity, &open).unwrap();
+        let (ready, mut server_session) =
+            accept_local_client(&identity, &serde_json::to_value(&open).unwrap()).unwrap();
         let (stream, mut server) = UnixStream::pair().unwrap();
         let mut client = ExtensionClient {
             stream,
-            session: pending.finish(&ready).unwrap(),
+            session: pending
+                .finish(&serde_json::to_value(&ready).unwrap())
+                .unwrap(),
         };
         let server = tokio::spawn(async move {
             let frame: LocalSecureFrame = read_message(&mut server).await.unwrap();
@@ -167,7 +172,7 @@ async fn discovery_still_reports_a_live_host_that_drops_the_handshake() {
     let host = tokio::spawn(async move { drop(listener.accept().await.unwrap()) });
     let report = discover_browser_sessions(
         root.path(),
-        &BrowserHostIdentity::from_secret_bytes([41; 32]),
+        &BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap(),
     )
     .await
     .unwrap();

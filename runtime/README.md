@@ -4,18 +4,22 @@ The Rust runtime is the client-side security boundary for Agent identities. It d
 
 ## Vault protocol 2 crypto boundary
 
-Vault protocol 2 parsing and cryptographic operations live in the native
-`palladin-crypto` crate. The crate rejects unknown protocol/suite values and
+Vault protocol 2 parsing and cryptographic operations live in the shared
+`palladin-crypto` Rust core from the
+[palladin-crypto](https://github.com/Palladin-io/palladin-crypto) repository,
+the same core the web, extension and mobile clients use. ML-DSA-65 comes from its
+vendored mldsa-native build (`palladin-mldsa`). The core also owns Agent request
+signing (`agent_request`); the sealed local discovery cache stays in
+`palladin-runtime` on top of the core's `seal_to_self`. The core rejects unknown protocol/suite values and
 stale revision, key-version, or Member-generation checkpoints before opening a
 payload. It constructs the registered binary AAD internally, derives projection
 keys with HKDF-SHA-256, opens XChaCha20-Poly1305 and libsodium sealed-box
 payloads, and verifies domain-separated Ed25519 signatures.
 
 Secret outputs use redacted, zeroizing buffers. The public Node launcher neither
-imports this crate nor receives its keys or plaintext. Canonical fixtures are
-vendored under `runtime/contracts/vault-v2/fixtures/v2` from a pinned Palladin
-root-repository commit; tests verify the fixture manifest and every file digest
-before exercising all positive and corruption vectors.
+imports this crate nor receives its keys or plaintext. The core pins the shared
+palladin-protocol vectors and its tests exercise every positive and corruption
+vector before a release.
 
 ### Agent Discovery authorization snapshots
 
@@ -113,7 +117,7 @@ command with no MCP path. The pin is bound into the signed profile and its secur
 a rolled-back or substituted pin fails integrity verification.
 
 Each submission uses a fresh random DEK and nonce, an identity-bound AAD, and DEK
-wraps for this Agent and the pinned approver key, signed with the Agent's Ed25519 key.
+wraps for this Agent and the pinned approver key, signed with the Agent's hybrid key (schema v3) or, before it is registered, its Ed25519 key.
 A POST is sent once; an ambiguous result is reconciled by the Agent-chosen submission
 ID, never by resending different bytes. `palladin submit update --type credential|key` reads the
 expected revision only from the side-effect-free `submission-target` endpoint, never from
@@ -140,11 +144,12 @@ call its full 32-minute worker window. This does not extend ordinary operation l
 consent, lock/logout revocation, cancellation, output limits or disconnection checks.
 
 - The API key belongs to an organization. Multiple Agent profiles may reference the same organization credential.
-- Every Agent has a separate stable identity ID and separate X25519 and Ed25519 keys.
+- Every Agent has a separate stable identity ID and separate encryption and Ed25519 keys. Browser pairing (`pair-agent`, agent-pairing v2) creates an X-Wing encryption key and uses its fingerprint as `X-Agent-Key`; API-key enrollment starts with X25519 and migrates to X-Wing once active.
 - Profile names are aliases. Renaming an alias never renames or copies a secret slot.
 - Public files contain only the host, opaque credential references, Agent ID, public keys, signatures, and integrity commitments.
 - A cross-process transaction lock serializes recovery, keychain mutation, and public commits for all profiles.
-- The secure store holds a small registry trust root. Registry and config digests plus an Agent Ed25519 binding signature are verified before any private identity or organization credential is read.
+- The secure store holds a small registry trust root. Registry and config digests plus the Agent's profile binding signature (Ed25519 for profile schema 3, the hybrid signing key for schema 4) are verified before any private identity or organization credential is read.
+- Request signing (CVT-690): browser pairing creates a hybrid `palladin-ed25519-mldsa65-v1` signing key (signing key version 2) next to Ed25519, registers it with an Ed25519 continuity signature and signs every request with X-Agent-Signature v2 (domain, version, suite and Agent or pairing id in the signed transcript). An active API-key Agent registers such a key on the next `status` or session (`POST /api/agent/signing-key`); the key is stored before registration so an interrupted rotation retries with it, and the profile moves to schema 4 only after the backend accepted it. The backend then rejects the unversioned format for that Agent. Once the hybrid key is registered it also signs submissions (schema v3), encrypted reasons and the encryption key rotation statement (palladin-protocol `agent-structure-signatures/v1`); the Ed25519 key then signs nothing new and only verifies the Agent's own submissions from before the rotation. An Agent without a hybrid key keeps the frozen Ed25519 formats. `contracts/agent-request-signature/v2/fixture.json` and `contracts/agent-structure-signatures/v1/fixture.json` are the shared interop fixtures.
 
 ## Secret input and storage
 
@@ -165,6 +170,8 @@ The organization API key remains organization-wide in both tiers; it is not a pe
 On Linux, PolKit is limited to one-shot authorization of changes to the root-owned dedicated-principal record. Interactive npm use remains Convenience. The record binds a locked nologin account and UID to a random non-reusable principal namespace, fixed profile, and root-approved origin; revoke leaves a fail-closed tombstone. A dedicated Agent UID is the complete workload trust domain, and an incomplete Hardened installation returns an error instead of opening Secret Service. The broker and one-shot executor run under distinct UIDs and communicate through a broker-only socket with peer-UID verification, so credential-bearing target processes cannot read broker state or memory through same-UID `/proc`, `ptrace`, or `process_vm_readv` access.
 
 Linux musl x64/arm64 is a separate static Convenience build and is exercised on Alpine 3.22 without glibc compatibility libraries. Alpine/OpenRC Hardened is explicitly unsupported in the MVP and no APK is published. Secret-bearing operations require a compatible Secret Service; absence of D-Bus or that service is an error without a file or environment fallback.
+
+Linux Secret Service access, used by local-development Convenience builds and by deletion of credentials left by the legacy TypeScript client, goes through a small in-tree adapter on `secret-service` 6 (Zbus 6). The published keyring adapters still require Zbus 5, whose split crates are unmaintained (RUSTSEC-2026-0370, -0371 and -0372), so the owner chose removing them over extending the exceptions (CVT-677). The adapter keeps their item schema (`service` and `username` attributes, `keyring:{account}@{service}` label, default collection) so existing items keep their identity. It opens only a DH-encrypted session, bounds each exchange with a timeout, and fails closed on locked or duplicate items without an unlock prompt or a fallback. macOS and Windows use `keyring-core` with the same native stores as before.
 
 `PALLADIN_HOME` is rejected by identity-opening commands. Tests inject an explicit temporary `ProfileRepository` instead of redirecting production state with an environment variable.
 
@@ -194,9 +201,11 @@ These controls are defense in depth inside the selected platform tier. The preci
 
 The provider-neutral form and origin-validation contract is implemented. The macOS Rust runtime now
 has a code-enabled, one-shot Chrome Native Messaging route with automatic official-extension
-authorization, a signed ephemeral extension session, mutually authenticated local CLI-to-host IPC, lifecycle
-revocation, and directional XChaCha20-Poly1305 frames. It accepts only the compiled Chromium origin
-and the exact schemas in [`contracts/inject-provider/v1`](contracts/inject-provider/v1/README.md).
+authorization, an X-Wing extension session signed by a hybrid Ed25519 + ML-DSA-65 host key,
+mutually authenticated local CLI-to-host IPC, lifecycle revocation, and directional
+XChaCha20-Poly1305 frames. It accepts only the compiled Chromium origin and the exact session
+schemas in [`contracts/inject-provider/v2`](contracts/inject-provider/v2/README.md); the
+withdrawn X25519/Ed25519 v1 session fails closed without fallback.
 The legacy Node extension socket remains unshipped and is never a fallback.
 
 CLI `inject` and MCP `inject_credential` call one shared native Inject service. That service owns

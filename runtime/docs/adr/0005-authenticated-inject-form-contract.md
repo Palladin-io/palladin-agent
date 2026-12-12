@@ -37,20 +37,25 @@ package proxies public navigation but returns `provider-unavailable` before requ
 spawning the Palladin runtime, or sending a secret-bearing daemon command. Re-enablement requires an
 upstream atomic element-bound fill primitive in addition to an authenticated session channel.
 
-The accepted extension transport uses a durable Ed25519 host identity in OS secure storage for the
-mutually authenticated CLI↔host hop and session signing. The extension stores no host key,
-fingerprint, or pairing state. Each Native Messaging connection starts with a strict value-free
-`session.offer`; the extension keeps that public key only for the current port, performs a
-host-signed ephemeral X25519 handshake, and derives independent
-directional XChaCha20-Poly1305 keys with HKDF-SHA256. Strict per-direction sequences authenticate
-and replay-protect the existing `prepare`, `inject`, and value-free result messages. The canonical
-wire definition and interoperability vector live in `contracts/inject-provider/v1`.
+The accepted extension transport uses a durable hybrid Ed25519 + ML-DSA-65 host identity
+(`palladin-ed25519-mldsa65-v1`, signing key kind 8) in OS secure storage for the mutually
+authenticated CLI↔host hop and session signing. The extension stores no host key, fingerprint, or
+pairing state. Each Native Messaging connection starts with a strict value-free `session.offer`;
+the extension keeps that public key only for the current port and sends a fresh X-Wing
+(ML-KEM-768 + X25519) key. The host encapsulates once and signs the transcript, and both sides
+derive independent directional XChaCha20-Poly1305 keys with HKDF-SHA256. Strict per-direction
+sequences authenticate and replay-protect the existing `prepare`, `inject`, and value-free result
+messages, which keep their `palladin.inject-provider.v1` identifier. The canonical wire definition
+and vectors are `palladin.inject-provider.v2` and `palladin.browser-host-ipc.v2` in
+palladin-protocol, vendored in `contracts/inject-provider/v2`. The earlier X25519/Ed25519 v1
+session was withdrawn on 2026-12-07 (CVT-690) with no negotiation or fallback; upgrading replaces
+the Ed25519 host key with a fresh hybrid key and revokes existing browser sessions.
 
 The macOS Google Chrome implementation installs an exact Native Messaging allowlist for the stable
 Palladin store and development extension IDs in both debug and release and dynamically validates the Google-signed Chrome parent before opening the
 host identity or socket. The browser/platform-authored identity, not a payload field or Palladin
 account/profile, authorizes the receiving extension. The CLI and Rust
-host also perform a separate mutually signed ephemeral handshake using the OS-secured host identity
+host also perform a separate mutually signed X-Wing handshake using the OS-secured host identity
 before deriving directional AEAD keys for the local socket. This prevents a fake same-user socket
 from receiving a credential and prevents an arbitrary local client from driving the real host.
 Other operating systems and browsers fail closed until they have equivalent platform launch
