@@ -650,7 +650,7 @@ fn contains_profile_selector(arguments: &[String]) -> bool {
 fn validate_operation(arguments: &[String]) -> Result<(), ServiceError> {
     let operation = arguments.first().map(String::as_str);
     match operation {
-        Some("init" | "doctor" | "status" | "pair") if arguments.len() == 1 => Ok(()),
+        Some("init" | "doctor" | "status") if arguments.len() == 1 => Ok(()),
         Some("connect")
             if arguments
                 .iter()
@@ -773,9 +773,8 @@ mod tests {
     }
 
     #[test]
-    fn hardened_pairing_allows_only_the_exact_command() {
-        assert!(validate_operation(&args(&["pair"])).is_ok());
-        assert!(validate_operation(&args(&["pair", "unexpected"])).is_err());
+    fn removed_vault_pairing_command_is_rejected() {
+        assert!(validate_operation(&args(&["pair"])).is_err());
     }
 
     #[test]

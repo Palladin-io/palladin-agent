@@ -6,20 +6,6 @@ all-features = true
 
 [advisories]
 ignore = [
-    # chrono is an upstream rmcp/schemars dependency with no patched version.
-    # This is a temporary maintenance exception, not a vulnerability waiver.
-    # Owner approved 2026-11-25 through 2026-12-07 UTC and, on 2026-12-08, extended
-    # through 2026-12-31 UTC; CI fails from 2027-01-01.
-    { id = "RUSTSEC-2026-0543", reason = "Temporary transitive chrono maintenance exception; expires 2027-01-01 UTC; PR #229" },
-    # Owner approved 2026-10-25 through 2026-11-23 UTC and, on 2026-11-24, extended
-    # through 2026-12-07 UTC for the 0.0.15 preview, and on 2026-12-08 extended
-    # through 2026-12-31 UTC for the 0.0.23 release; CI fails from 2027-01-01.
-    # CVT-677 tracks removal. Published Secret Service adapters still require Zbus 5.
-    # Maintenance notices only; no vulnerability or unsoundness policy is relaxed.
-    # Enforced by packaging/check_advisory_expiry.py before cargo-deny in CI.
-    { id = "RUSTSEC-2026-0370", reason = "Temporary Zbus 5 maintenance exception; expires 2027-01-01 UTC; CVT-677" },
-    { id = "RUSTSEC-2026-0371", reason = "Temporary Zbus 5 maintenance exception; expires 2027-01-01 UTC; CVT-677" },
-    { id = "RUSTSEC-2026-0372", reason = "Temporary Zbus 5 maintenance exception; expires 2027-01-01 UTC; CVT-677" },
     # The runtime uses rsa only to parse public keys and verify PKCS#1 v1.5
     # consent signatures. Private-key operations exist only in local unit tests,
     # so the remote timing/key-recovery precondition does not exist here. Remove
@@ -30,6 +16,11 @@ ignore = [
     # code is never compiled. Owner approved 2026-12-02 through 2026-12-31 UTC;
     # CI fails from 2027-01-01 until the dalek 5.1 migration lands.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend not compiled on stable; expires 2027-01-01 UTC; dalek 5.1 migration" },
+    # proc-macro-error2 is a compile-time proc-macro dependency of hax-lib (libcrux's
+    # verification annotations, via libcrux-intrinsics -> core-models) under the shared
+    # palladin-crypto core. It emits no runtime code. Approved 2026-12-08 through 2027-03-30 UTC;
+    # CI fails from 2027-03-31. Remove as soon as libcrux drops it. Mirrors palladin-crypto.
+    { id = "RUSTSEC-2026-0173", reason = "Unmaintained compile-time proc macro under libcrux-ml-kem's hax-lib; no runtime code; expires 2027-03-31 UTC" },
     { id = "RUSTSEC-2023-0071", reason = "Public-key verification only in production; no private RSA operation is exposed to remote timing observation" },
 ]
 
@@ -46,7 +37,13 @@ allow = [
     "MPL-2.0",
     "Unicode-3.0",
 ]
-exceptions = []
+# CC0-1.0 only for bip39 (BIP-39 English word list) and its bitcoin_hashes / hex-conservative
+# dependencies, pulled in by the shared palladin-crypto core. Mirrors palladin-crypto.
+exceptions = [
+    { crate = "bip39", allow = ["CC0-1.0"] },
+    { crate = "bitcoin_hashes", allow = ["CC0-1.0"] },
+    { crate = "hex-conservative", allow = ["CC0-1.0"] },
+]
 
 [licenses.private]
 ignore = false
@@ -71,7 +68,9 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Temporary: the unpublished CVT-690 palladin-crypto core, pinned by exact rev in
+# runtime/Cargo.toml. Remove together with the git dependency once the release is on crates.io.
+allow-git = ["https://github.com/Palladin-io/palladin-crypto"]
 
 [sources.allow-org]
 github = []

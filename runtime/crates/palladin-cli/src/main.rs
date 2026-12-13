@@ -5,9 +5,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use palladin_api::{
-    AgentPairingStatus, CredentialMethod, ReportCredentialStaleInput, StaleReasonCode,
-};
+use palladin_api::{CredentialMethod, ReportCredentialStaleInput, StaleReasonCode};
 use palladin_browser_bridge::{InjectionFormDefinition, ProviderId};
 use palladin_cli::args::{
     AgentsCommand, BrowserCommand, CharacterClassArg, Cli, Commands, ConnectArgs, ExecArgs,
@@ -19,10 +17,10 @@ use palladin_cli::browser::{
 };
 use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_action,
-    render_agent_list, render_approver_retrust, render_connect, render_init, render_legacy_cleanup,
-    render_legacy_cutover, render_live_flow, render_profile_created, render_report_stale,
-    render_search_human, render_security_upgrade, render_status, render_submission_result,
-    render_submission_status,
+    render_agent_list, render_approver_retrust, render_connect, render_encryption_key_migration,
+    render_init, render_legacy_cleanup, render_legacy_cutover, render_live_flow,
+    render_profile_created, render_report_stale, render_search_human, render_security_upgrade,
+    render_status, render_submission_result, render_submission_status,
 };
 use palladin_cli::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome, CredentialExecRequest,
@@ -69,7 +67,6 @@ use palladin_windows_broker::BrokerSecretStore;
 use secrecy::ExposeSecret;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const EXIT_FAILURE: u8 = 1;
@@ -219,7 +216,6 @@ async fn main() -> ExitCode {
         }
         Commands::PairAgent(args) => pair_agent(&service, cli.id.as_deref(), args).await,
         Commands::Status => status(&service, cli.id.as_deref(), runtime_storage_tier).await,
-        Commands::Pair => pair(&service, cli.id.as_deref()).await,
         Commands::Disconnect { purge, confirm } => disconnect(
             &service,
             cli.id.as_deref(),
@@ -788,7 +784,6 @@ const fn environment_requirement(command: &Commands) -> EnvironmentRequirement {
         | Commands::Connect(_)
         | Commands::PairAgent(_)
         | Commands::Status
-        | Commands::Pair
         | Commands::Disconnect { .. }
         | Commands::Search(_)
         | Commands::Get(_)
@@ -1176,106 +1171,15 @@ async fn status(
         Ok(outcome) => outcome,
         Err(error) => return fail(&error.to_string()),
     };
-    emit_output(render_status(
+    let exit_code = emit_output(render_status(
         &outcome.profile.name,
         outcome.profile.agent_type.as_deref(),
         &outcome.config.host,
         &outcome.registration,
         runtime_storage_tier,
-    ))
-}
-
-async fn pair(service: &RuntimeService<RuntimeSecretStore>, profile: Option<&str>) -> ExitCode {
-    let hostname = match operating_system_hostname() {
-        Ok(hostname) => hostname,
-        Err(error) => return fail(error),
-    };
-    let connection = match OperationConnection::new() {
-        Ok(connection) => connection,
-        Err(error) => return fail(&error.to_string()),
-    };
-    let activation_id = match pairing_activation_id() {
-        Ok(activation_id) => activation_id,
-        Err(error) => return fail(&error.to_string()),
-    };
-    let mut session = match service.open_session(
-        profile,
-        &hostname,
-        &connection,
-        OperationDescriptor::PairVaults {
-            activation_id: activation_id.clone(),
-        },
-    ) {
-        Ok(session) => session,
-        Err(error) => return fail(&error.to_string()),
-    };
-    let candidate = match session.create_pairing_activation(&activation_id).await {
-        Ok(candidate) => candidate,
-        Err(error) => return fail(&error.to_string()),
-    };
-    println!(
-        "Pairing activation: {}",
-        palladin_core::terminal::shorten_identifier(&activation_id)
-    );
-    println!(
-        "Verification code: {}",
-        candidate.short_authentication_string()
-    );
-    println!("Approve the matching code in Palladin. Waiting for confirmation...");
-
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-        let response = match session.get_pairing_status(&activation_id).await {
-            Ok(response) => response,
-            Err(RuntimeError::OperationAuthorizationExpired) => {
-                drop(session);
-                let renewed = match service.open_session(
-                    profile,
-                    &hostname,
-                    &connection,
-                    OperationDescriptor::PairVaults {
-                        activation_id: activation_id.clone(),
-                    },
-                ) {
-                    Ok(session) => session,
-                    Err(error) => return fail(&error.to_string()),
-                };
-                if let Err(error) = renewed.resume_pairing_polling(&activation_id) {
-                    return fail(&error.to_string());
-                }
-                session = renewed;
-                continue;
-            }
-            Err(error) => return fail(&error.to_string()),
-        };
-        if response.status == AgentPairingStatus::Pending {
-            continue;
-        }
-        let confirmed =
-            match candidate.confirm_from_relay(response, time::OffsetDateTime::now_utc()) {
-                Ok(confirmed) => confirmed,
-                Err(error) => return fail(&error.to_string()),
-            };
-        drop(session);
-        let config =
-            match service.persist_pairing_anchors(profile, &hostname, &connection, confirmed) {
-                Ok(config) => config,
-                Err(error) => return fail(&error.to_string()),
-            };
-        println!(
-            "Pairing complete: {} vault(s) trusted.",
-            config.vault_trust_anchors.len()
-        );
-        return ExitCode::SUCCESS;
-    }
-}
-
-fn pairing_activation_id() -> Result<String, RuntimeError> {
-    let mut bytes = [0_u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| RuntimeError::RandomGenerationFailed)?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Ok(Uuid::from_bytes(bytes).to_string())
+    ));
+    emit_output(render_encryption_key_migration(outcome.encryption_key));
+    exit_code
 }
 
 async fn search(
@@ -1301,7 +1205,10 @@ async fn search(
         cursor: args.cursor.clone(),
         page_size: args.page_size,
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
@@ -1375,7 +1282,10 @@ async fn get(
         field_id: args.field_id.clone(),
         output: CredentialOutputPolicy::CliSecretStdout,
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
@@ -1522,7 +1432,10 @@ async fn exec(
         parameters_digest,
         output: CredentialOutputPolicy::CliChildProcess,
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
@@ -1742,7 +1655,10 @@ async fn report_stale(
         entry_id: input.entry_id.clone(),
         code: stale_reason_code_name(input.code).to_owned(),
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
@@ -1858,7 +1774,10 @@ async fn submit_entry(
         surface: InvocationSurface::Cli,
         request_digest: request.digest(secret_args.generate),
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
@@ -1919,7 +1838,10 @@ async fn submit_browser_capture(
         surface: InvocationSurface::Cli,
         request_digest: digest.finalize().into(),
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
@@ -1992,7 +1914,10 @@ async fn submission_status(
         surface: InvocationSurface::Cli,
         submission_id: submission_id.clone(),
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
@@ -2024,7 +1949,10 @@ async fn trust_approvers(
     let descriptor = OperationDescriptor::TrustApprovers {
         signing_key_fingerprint: fingerprint.to_owned(),
     };
-    let session = match service.open_session(profile, &hostname, &connection, descriptor) {
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };

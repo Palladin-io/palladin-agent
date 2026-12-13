@@ -1,0 +1,511 @@
+{
+  "contract": "palladin-script-execution-fixtures",
+  "contractVersion": 1,
+  "syntheticOnly": true,
+  "script": {
+    "vaultId": "11111111-1111-4111-8111-111111111111",
+    "scriptEntryId": "22222222-2222-4222-8222-222222222222",
+    "scriptRevision": "7",
+    "description": "Pobiera użytkowników z bazy",
+    "parameters": [
+      {
+        "name": "activeOnly",
+        "description": "Zwróć tylko aktywnych użytkowników",
+        "type": "boolean",
+        "required": true
+      },
+      {
+        "name": "limit",
+        "description": "Maksymalna liczba użytkowników",
+        "type": "integer",
+        "required": true,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "name": "role",
+        "description": "Opcjonalny filtr roli",
+        "type": "string",
+        "required": false,
+        "minLength": 5,
+        "maxLength": 6,
+        "enum": ["admin", "member", "viewer"]
+      }
+    ],
+    "returnResultToAgent": true,
+    "references": [
+      {
+        "env": "DB_HOST",
+        "entryId": "33333333-3333-4333-8333-333333333331",
+        "fieldId": "credential.url",
+        "entryRevision": "3"
+      },
+      {
+        "env": "DB_PASSWORD",
+        "entryId": "33333333-3333-4333-8333-333333333334",
+        "fieldId": "credential.password",
+        "entryRevision": "6"
+      },
+      {
+        "env": "DB_PORT",
+        "entryId": "33333333-3333-4333-8333-333333333332",
+        "fieldId": "key.value",
+        "entryRevision": "1"
+      },
+      {
+        "env": "DB_USER",
+        "entryId": "33333333-3333-4333-8333-333333333333",
+        "fieldId": "credential.username",
+        "entryRevision": "4"
+      }
+    ]
+  },
+  "parameterCases": [
+    {
+      "id": "valid-required-and-optional",
+      "parameters": {
+        "activeOnly": true,
+        "limit": 25,
+        "role": "member"
+      },
+      "accepted": true
+    },
+    {
+      "id": "valid-with-optional-omitted",
+      "parameters": {
+        "activeOnly": false,
+        "limit": 10
+      },
+      "accepted": true
+    },
+    {
+      "id": "missing-required",
+      "parameters": {
+        "activeOnly": true
+      },
+      "accepted": false,
+      "code": "invalid-parameters"
+    },
+    {
+      "id": "additional-parameter",
+      "parameters": {
+        "activeOnly": true,
+        "limit": 10,
+        "debug": true
+      },
+      "accepted": false,
+      "code": "invalid-parameters"
+    },
+    {
+      "id": "wrong-type",
+      "parameters": {
+        "activeOnly": true,
+        "limit": "10"
+      },
+      "accepted": false,
+      "code": "invalid-parameters"
+    },
+    {
+      "id": "enum-rejected",
+      "parameters": {
+        "activeOnly": true,
+        "limit": 10,
+        "role": "owner"
+      },
+      "accepted": false,
+      "code": "invalid-parameters"
+    },
+    {
+      "id": "string-too-short",
+      "parameters": {
+        "activeOnly": true,
+        "limit": 10,
+        "role": "x"
+      },
+      "accepted": false,
+      "code": "invalid-parameters"
+    }
+  ],
+  "authorizationCases": [
+    {
+      "id": "direct-one-grant-one-request-one-use",
+      "source": "scriptExecution",
+      "grantId": "44444444-4444-4444-8444-444444444444",
+      "grantIdAfterPackageRefresh": "44444444-4444-4444-8444-444444444444",
+      "packageRevisionBeforeRefresh": "8",
+      "packageRevisionAfterRefresh": "9",
+      "requestCount": 1,
+      "grantUseDelta": 1,
+      "durableReferenceGrantCount": 0,
+      "accepted": true
+    },
+    {
+      "id": "full-one-grant-one-request-one-use",
+      "source": "full",
+      "grantId": "55555555-5555-4555-8555-555555555555",
+      "requestCount": 1,
+      "grantUseDelta": 1,
+      "perScriptMaterialCount": 0,
+      "accepted": true
+    },
+    {
+      "id": "overlap-rejected",
+      "sources": ["full", "scriptExecution"],
+      "accepted": false,
+      "code": "invalid-package"
+    }
+  ],
+  "resultCases": [
+    {
+      "id": "enabled-safe-result",
+      "returnResultToAgent": true,
+      "stdout": "[{\"id\":\"user-001\",\"name\":\"Test User\"}]",
+      "response": {
+        "status": "completed",
+        "exitCode": 0,
+        "result": "[{\"id\":\"user-001\",\"name\":\"Test User\"}]"
+      }
+    },
+    {
+      "id": "disabled-result",
+      "returnResultToAgent": false,
+      "stdout": "synthetic output",
+      "response": {
+        "status": "completed",
+        "exitCode": 0,
+        "withheld": "policy-disabled"
+      }
+    },
+    {
+      "id": "legacy-missing-policy",
+      "stdout": "synthetic output",
+      "response": {
+        "status": "completed",
+        "exitCode": 0,
+        "withheld": "legacy-policy-default"
+      }
+    },
+    {
+      "id": "literal-secret-withholds-entire-result",
+      "returnResultToAgent": true,
+      "protectedLiterals": ["fixture-password-never-production"],
+      "stdout": "connected with fixture-password-never-production",
+      "response": {
+        "status": "completed",
+        "exitCode": 0,
+        "withheld": "protected-literal-detected"
+      }
+    },
+    {
+      "id": "oversize-withholds-without-truncation",
+      "returnResultToAgent": true,
+      "stdoutGenerator": {
+        "utf8Byte": "x",
+        "count": 65537
+      },
+      "response": {
+        "status": "completed",
+        "exitCode": 0,
+        "withheld": "result-too-large"
+      }
+    },
+    {
+      "id": "invalid-utf8-withholds",
+      "returnResultToAgent": true,
+      "stdoutBase64": "wyg=",
+      "response": {
+        "status": "completed",
+        "exitCode": 0,
+        "withheld": "result-invalid-text"
+      }
+    }
+  ],
+  "packageRejections": [
+    "missing-reference",
+    "extra-reference",
+    "duplicate-reference",
+    "stale-script-revision",
+    "stale-reference-revision",
+    "stale-package-revision",
+    "substituted-agent",
+    "substituted-vault",
+    "substituted-script",
+    "substituted-grant",
+    "invalid-producer-signature",
+    "invalid-package-wrapper",
+    "invalid-package-ciphertext",
+    "unknown-contract-version"
+  ],
+  "referenceModeCases": [
+    {
+      "name": "credential-username-discovery-is-runtime",
+      "memberSecret": {
+        "schema": "palladin.member-secret.v1",
+        "memberLabel": "Synthetic",
+        "agentLabel": "Synthetic agent",
+        "discoverable": true,
+        "description": null,
+        "icon": null,
+        "color": null,
+        "entryType": "credential",
+        "agentFieldAccess": {
+          "memberLabel": "never",
+          "agentLabel": "discovery",
+          "description": "never",
+          "icon": "never",
+          "color": "never",
+          "entryType": "discovery",
+          "credential.username": "discovery",
+          "credential.password": "onGrantValue",
+          "credential.url": "never",
+          "credential.urlDomain": "discovery",
+          "credential.totp": "never",
+          "notes": "never"
+        },
+        "content": {
+          "username": "synthetic-user",
+          "password": "synthetic-password",
+          "url": "https://example.com/login",
+          "urlDomain": "example.com",
+          "totp": null,
+          "notes": null,
+          "customFields": []
+        }
+      },
+      "fieldIds": [
+        "credential.username"
+      ],
+      "fields": [
+        {
+          "id": "credential.username",
+          "kind": "text",
+          "mode": "runtime",
+          "value": "synthetic-user"
+        }
+      ]
+    },
+    {
+      "name": "credential-url-domain-discovery-is-runtime",
+      "memberSecret": {
+        "schema": "palladin.member-secret.v1",
+        "memberLabel": "Synthetic",
+        "agentLabel": "Synthetic agent",
+        "discoverable": true,
+        "description": null,
+        "icon": null,
+        "color": null,
+        "entryType": "credential",
+        "agentFieldAccess": {
+          "memberLabel": "never",
+          "agentLabel": "discovery",
+          "description": "never",
+          "icon": "never",
+          "color": "never",
+          "entryType": "discovery",
+          "credential.username": "discovery",
+          "credential.password": "onGrantValue",
+          "credential.url": "never",
+          "credential.urlDomain": "discovery",
+          "credential.totp": "never",
+          "notes": "never"
+        },
+        "content": {
+          "username": "synthetic-user",
+          "password": "synthetic-password",
+          "url": "https://example.com/login",
+          "urlDomain": "example.com",
+          "totp": null,
+          "notes": null,
+          "customFields": []
+        }
+      },
+      "fieldIds": [
+        "credential.urlDomain"
+      ],
+      "fields": [
+        {
+          "id": "credential.urlDomain",
+          "kind": "text",
+          "mode": "runtime",
+          "value": "example.com"
+        }
+      ]
+    },
+    {
+      "name": "credential-username-on-grant-value-stays-value",
+      "memberSecret": {
+        "schema": "palladin.member-secret.v1",
+        "memberLabel": "Synthetic",
+        "agentLabel": "Synthetic agent",
+        "discoverable": true,
+        "description": null,
+        "icon": null,
+        "color": null,
+        "entryType": "credential",
+        "agentFieldAccess": {
+          "memberLabel": "never",
+          "agentLabel": "discovery",
+          "description": "never",
+          "icon": "never",
+          "color": "never",
+          "entryType": "discovery",
+          "credential.username": "onGrantValue",
+          "credential.password": "onGrantValue",
+          "credential.url": "never",
+          "credential.urlDomain": "discovery",
+          "credential.totp": "never",
+          "notes": "never"
+        },
+        "content": {
+          "username": "synthetic-user",
+          "password": "synthetic-password",
+          "url": "https://example.com/login",
+          "urlDomain": "example.com",
+          "totp": null,
+          "notes": null,
+          "customFields": []
+        }
+      },
+      "fieldIds": [
+        "credential.username"
+      ],
+      "fields": [
+        {
+          "id": "credential.username",
+          "kind": "text",
+          "mode": "value",
+          "value": "synthetic-user"
+        }
+      ]
+    },
+    {
+      "name": "key-custom-text-discovery-is-runtime",
+      "memberSecret": {
+        "schema": "palladin.member-secret.v1",
+        "memberLabel": "Synthetic key",
+        "agentLabel": "Synthetic agent",
+        "discoverable": true,
+        "description": null,
+        "icon": null,
+        "color": null,
+        "entryType": "key",
+        "agentFieldAccess": {
+          "memberLabel": "never",
+          "agentLabel": "discovery",
+          "description": "never",
+          "icon": "never",
+          "color": "never",
+          "entryType": "discovery",
+          "key.value": "onGrantValue",
+          "key.url": "never",
+          "notes": "never",
+          "custom:0190a3c4-7777-7aaa-8bbb-000000000007": "discovery"
+        },
+        "content": {
+          "value": "synthetic-key",
+          "url": null,
+          "notes": null,
+          "customFields": [
+            {
+              "id": "custom:0190a3c4-7777-7aaa-8bbb-000000000007",
+              "label": "Region",
+              "type": "text",
+              "value": "eu-central-1"
+            }
+          ]
+        }
+      },
+      "fieldIds": [
+        "custom:0190a3c4-7777-7aaa-8bbb-000000000007"
+      ],
+      "fields": [
+        {
+          "id": "custom:0190a3c4-7777-7aaa-8bbb-000000000007",
+          "kind": "text",
+          "mode": "runtime",
+          "value": "eu-central-1"
+        }
+      ]
+    },
+    {
+      "name": "credential-username-never-is-rejected",
+      "memberSecret": {
+        "schema": "palladin.member-secret.v1",
+        "memberLabel": "Synthetic",
+        "agentLabel": "Synthetic agent",
+        "discoverable": true,
+        "description": null,
+        "icon": null,
+        "color": null,
+        "entryType": "credential",
+        "agentFieldAccess": {
+          "memberLabel": "never",
+          "agentLabel": "discovery",
+          "description": "never",
+          "icon": "never",
+          "color": "never",
+          "entryType": "discovery",
+          "credential.username": "never",
+          "credential.password": "onGrantValue",
+          "credential.url": "never",
+          "credential.urlDomain": "discovery",
+          "credential.totp": "never",
+          "notes": "never"
+        },
+        "content": {
+          "username": "synthetic-user",
+          "password": "synthetic-password",
+          "url": "https://example.com/login",
+          "urlDomain": "example.com",
+          "totp": null,
+          "notes": null,
+          "customFields": []
+        }
+      },
+      "fieldIds": [
+        "credential.username"
+      ],
+      "rejected": true
+    },
+    {
+      "name": "credential-unregistered-field-is-rejected",
+      "memberSecret": {
+        "schema": "palladin.member-secret.v1",
+        "memberLabel": "Synthetic",
+        "agentLabel": "Synthetic agent",
+        "discoverable": true,
+        "description": null,
+        "icon": null,
+        "color": null,
+        "entryType": "credential",
+        "agentFieldAccess": {
+          "memberLabel": "never",
+          "agentLabel": "discovery",
+          "description": "never",
+          "icon": "never",
+          "color": "never",
+          "entryType": "discovery",
+          "credential.username": "discovery",
+          "credential.password": "onGrantValue",
+          "credential.url": "never",
+          "credential.urlDomain": "discovery",
+          "credential.totp": "never",
+          "notes": "never"
+        },
+        "content": {
+          "username": "synthetic-user",
+          "password": "synthetic-password",
+          "url": "https://example.com/login",
+          "urlDomain": "example.com",
+          "totp": null,
+          "notes": null,
+          "customFields": []
+        }
+      },
+      "fieldIds": [
+        "credential.unknown"
+      ],
+      "rejected": true
+    }
+  ]
+}

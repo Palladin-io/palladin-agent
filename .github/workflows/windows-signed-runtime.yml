@@ -119,6 +119,10 @@ jobs:
       SOURCE_SHA: ${{ inputs.source_sha }}
       PALLADIN_PRODUCTION_BUILD: "1"
       PALLADIN_VERSION_POLICY_PUBLIC_KEY: ${{ vars.PALLADIN_VERSION_POLICY_PUBLIC_KEY }}
+      # palladin-mldsa (shared crypto core) compiles the vendored mldsa-native C; MSVC cl.exe
+      # cannot build it, so the C sources for the target use clang-cl.
+      CC_x86_64_pc_windows_msvc: clang-cl
+      CC_aarch64_pc_windows_msvc: clang-cl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

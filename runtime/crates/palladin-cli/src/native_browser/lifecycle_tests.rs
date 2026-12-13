@@ -25,7 +25,7 @@ async fn start_host_with(
     let root = root.to_owned();
     let (host_io, mut extension_io) = tokio::io::duplex(32768);
     let host = tokio::spawn(async move {
-        let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
         let origin = ChromeExtensionOrigin::from_native_arguments(
             [std::ffi::OsString::from(
                 "chrome-extension://hmljnknogdeonphikmeofcbkikmpokba/",
@@ -63,7 +63,7 @@ async fn inject_once(
     peer: &ExtensionPeer,
     sequence: u64,
 ) {
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let client = async {
         let mut client = ExtensionClient::connect(root, &identity)
             .await
@@ -175,7 +175,7 @@ async fn idle_browser_connection_survives_five_minutes() {
 async fn wrong_local_identity_does_not_disconnect_the_browser() {
     let root = tempfile::tempdir().unwrap();
     let (host, mut extension, peer) = start_host(root.path()).await;
-    let wrong = BrowserHostIdentity::from_secret_bytes([43; 32]);
+    let wrong = BrowserHostIdentity::from_secret_slice(&[43; 64]).unwrap();
     assert!(ExtensionClient::connect(root.path(), &wrong).await.is_err());
     inject_once(root.path(), &mut extension, &peer, 1).await;
     host.abort();
@@ -199,7 +199,7 @@ async fn reset_authorization_ends_the_old_host_when_a_new_identity_connects() {
     })
     .await;
     revoked.store(true, Ordering::SeqCst);
-    let replacement = BrowserHostIdentity::from_secret_bytes([43; 32]);
+    let replacement = BrowserHostIdentity::from_secret_slice(&[43; 64]).unwrap();
     assert!(
         ExtensionClient::connect(root.path(), &replacement)
             .await
@@ -253,7 +253,7 @@ async fn revoked_host_process_exits_while_the_browser_keeps_its_port_open() {
     .await
     .expect("host process publishes its socket");
     std::fs::write(root.path().join("revoked"), b"").unwrap();
-    let replacement = BrowserHostIdentity::from_secret_bytes([43; 32]);
+    let replacement = BrowserHostIdentity::from_secret_slice(&[43; 64]).unwrap();
     assert!(
         ExtensionClient::connect(root.path(), &replacement)
             .await
@@ -277,7 +277,7 @@ async fn revoked_host_process_exits_while_the_browser_keeps_its_port_open() {
 #[ignore = "subprocess helper"]
 async fn revoked_host_process_helper() {
     let root = PathBuf::from(std::env::var_os(HOST_PROCESS_ROOT).expect("test root"));
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     let origin = ChromeExtensionOrigin::from_native_arguments(
         [std::ffi::OsString::from(
             "chrome-extension://hmljnknogdeonphikmeofcbkikmpokba/",
@@ -321,7 +321,7 @@ async fn unverifiable_authorization_denies_the_client_but_keeps_the_connection()
     .await;
     unavailable.store(true, Ordering::SeqCst);
     for secret in [41, 43] {
-        let identity = BrowserHostIdentity::from_secret_bytes([secret; 32]);
+        let identity = BrowserHostIdentity::from_secret_slice(&[secret; 64]).unwrap();
         assert!(
             ExtensionClient::connect(root.path(), &identity)
                 .await
@@ -385,7 +385,7 @@ async fn two_browser_profiles_publish_independent_authenticated_routes() {
         .iter()
         .find(|path| !first_paths.contains(path))
         .unwrap();
-    let identity = BrowserHostIdentity::from_secret_bytes([41; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
     for (path, extension, peer, tab) in [
         (first_path, &mut first_extension, &first_peer, 11),
         (second_path, &mut second_extension, &second_peer, 22),
@@ -394,7 +394,7 @@ async fn two_browser_profiles_publish_independent_authenticated_routes() {
             let mut socket = UnixStream::connect(path).await.unwrap();
             let (open, pending) = LocalClientHandshake::start(&identity).unwrap();
             write_message(&mut socket, &open).await.unwrap();
-            let ready: LocalSessionReady = read_message(&mut socket).await.unwrap();
+            let ready: serde_json::Value = read_message(&mut socket).await.unwrap();
             let mut client = ExtensionClient {
                 stream: socket,
                 session: pending.finish(&ready).unwrap(),

@@ -12,6 +12,8 @@ macos-hardened = []
 
 [target.'cfg(windows)'.dependencies]
 directories.workspace = true
+keyring-core.workspace = true
+windows-native-keyring-store.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 hex.workspace = true
@@ -21,10 +23,14 @@ nix.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring-core.workspace = true
 linux-keyutils-keyring-store.workspace = true
+secret-service.workspace = true
+zruntime.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
 block2.workspace = true
 core-foundation.workspace = true
+keyring-core.workspace = true
 objc2.workspace = true
 objc2-app-kit.workspace = true
 objc2-foundation.workspace = true
@@ -35,7 +41,6 @@ security-framework-sys.workspace = true
 [dependencies]
 getrandom.workspace = true
 hmac.workspace = true
-keyring.workspace = true
 rsa.workspace = true
 secrecy.workspace = true
 serde.workspace = true

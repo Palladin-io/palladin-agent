@@ -5,16 +5,14 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use palladin_browser_bridge::framing::{read_message, write_message};
-use palladin_browser_bridge::local_transport::{
-    LocalSecureFrame, LocalSessionOpen, accept_local_client,
-};
+use palladin_browser_bridge::local_transport::{LocalSecureFrame, accept_local_client};
 use palladin_browser_bridge::secure_transport::{BrowserHostIdentity, INJECT_PROVIDER_PROTOCOL};
 use palladin_cli::browser::local_socket_path;
 use palladin_cli::native_browser::ExtensionClient;
 use serde_json::{Value, json};
 
 const TEST_ROOT_ENV: &str = "PALLADIN_NATIVE_HOST_TEST_ROOT";
-const FIXTURE_IDENTITY: [u8; 32] = [71_u8; 32];
+const FIXTURE_IDENTITY: [u8; 64] = [71_u8; 64];
 
 #[tokio::test]
 async fn cli_authenticates_a_separate_host_process_before_prepare() {
@@ -45,7 +43,8 @@ async fn cli_authenticates_a_separate_host_process_before_prepare() {
     }
     assert!(socket.exists(), "host helper did not open its socket");
 
-    let identity = BrowserHostIdentity::from_secret_bytes(FIXTURE_IDENTITY);
+    let identity =
+        BrowserHostIdentity::from_secret_slice(&FIXTURE_IDENTITY).expect("fixture identity");
     let mut client = ExtensionClient::connect(temporary.path(), &identity)
         .await
         .expect("mutually authenticated process connection");
@@ -70,9 +69,10 @@ async fn authenticated_host_process_helper() {
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind socket");
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
         .expect("socket permissions");
-    let identity = BrowserHostIdentity::from_secret_bytes(FIXTURE_IDENTITY);
+    let identity =
+        BrowserHostIdentity::from_secret_slice(&FIXTURE_IDENTITY).expect("fixture identity");
     let (mut stream, _) = listener.accept().await.expect("accept CLI");
-    let open: LocalSessionOpen = read_message(&mut stream).await.expect("session open");
+    let open: Value = read_message(&mut stream).await.expect("session open");
     let (ready, mut session) = accept_local_client(&identity, &open).expect("authenticate CLI");
     write_message(&mut stream, &ready)
         .await

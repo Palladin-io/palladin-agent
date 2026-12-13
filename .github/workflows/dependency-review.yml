@@ -61,7 +61,11 @@ jobs:
           # v8.0.2 LICENSE.md at upstream commit 613f3ab84c8e1b14de492534bfcb81d1499610a3
           # grant BSD-2-Clause. The preceding lock guard is required because this
           # action ignores the version component while matching purl exceptions.
-          allow-dependencies-licenses: pkg:npm/json-schema-typed@8.0.2
+          # CC0-1.0 crates of the shared palladin-crypto core, matching the per-crate
+          # exceptions in deny.toml (cargo-deny enforces exact crate scope).
+          allow-dependencies-licenses: >-
+            pkg:npm/json-schema-typed@8.0.2,
+            pkg:cargo/bip39, pkg:cargo/bitcoin_hashes, pkg:cargo/hex-conservative
           comment-summary-in-pr: never
           retry-on-snapshot-warnings: false
 

@@ -4,7 +4,8 @@
 `tests/fixtures/protocol/deferred-live-v2.json` fixture, jointly authored during the
 2026-09-20 deferred identifier implementation. All values are synthetic. This is
 an additive private live contract, not a revision of the immutable v1 stored-map
-contract or a production-page capture.
+contract or a production-page capture. Like every application message, these
+travel only inside the authenticated `palladin.inject-provider.v2` session.
 
 The four messages show fill, submit-ready, value-free commit, and best-effort
 cancel. Native and extension parsers reject unknown keys and scope widening.

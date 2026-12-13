@@ -8,6 +8,7 @@ use secrecy::{ExposeSecret, SecretSlice};
 use security_framework::os::macos::keychain::SecKeychain;
 use zeroize::Zeroizing;
 
+use crate::os_credential::OsCredential;
 use crate::palladin_root;
 use crate::secure_store::{OsSecretStore, SecretSlot, SecretStore, StoreError};
 
@@ -35,28 +36,28 @@ struct DevelopmentHelperSecretStore;
 
 impl SecretStore for DevelopmentHelperSecretStore {
     fn get(&self, owner_id: &str, slot: SecretSlot) -> Result<Option<SecretSlice<u8>>, StoreError> {
-        let entry = development_helper_entry(owner_id, slot)?;
-        match entry.get_secret() {
-            Ok(secret) => Ok(Some(secret.into())),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(StoreError::Unavailable),
-        }
+        let account = development_helper_account(owner_id, slot)?;
+        OsCredential::new(DEVELOPMENT_HELPER_SERVICE, &account)
+            .get()
+            .map_err(|_| StoreError::Unavailable)
     }
 
     fn set(&self, owner_id: &str, slot: SecretSlot, secret: &[u8]) -> Result<(), StoreError> {
         if secret.is_empty() || secret.len() > MAX_SECRET_BYTES {
             return Err(StoreError::InvalidSecret);
         }
-        development_helper_entry(owner_id, slot)?
-            .set_secret(secret)
+        let account = development_helper_account(owner_id, slot)?;
+        OsCredential::new(DEVELOPMENT_HELPER_SERVICE, &account)
+            .set(secret)
             .map_err(|_| StoreError::Unavailable)
     }
 
     fn delete(&self, owner_id: &str, slot: SecretSlot) -> Result<(), StoreError> {
-        match development_helper_entry(owner_id, slot)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(StoreError::Unavailable),
-        }
+        let account = development_helper_account(owner_id, slot)?;
+        OsCredential::new(DEVELOPMENT_HELPER_SERVICE, &account)
+            .delete()
+            .map(drop)
+            .map_err(|_| StoreError::Unavailable)
     }
 }
 
@@ -287,15 +288,11 @@ fn access_existing_development_keychain_item(
     }
 }
 
-fn development_helper_entry(
-    owner_id: &str,
-    slot: SecretSlot,
-) -> Result<keyring::Entry, StoreError> {
+fn development_helper_account(owner_id: &str, slot: SecretSlot) -> Result<String, StoreError> {
     if !super::secure_store::valid_opaque_id(owner_id) {
         return Err(StoreError::InvalidOwner);
     }
-    let account = super::secure_store::account_name(owner_id, slot);
-    keyring::Entry::new(DEVELOPMENT_HELPER_SERVICE, &account).map_err(|_| StoreError::Unavailable)
+    Ok(super::secure_store::account_name(owner_id, slot))
 }
 
 struct ParsedRequest<'a> {
@@ -359,6 +356,9 @@ fn slot_code(slot: SecretSlot) -> u8 {
         SecretSlot::LegacyOrganizationApiKeyV2 => 8,
         SecretSlot::LegacyX25519PrivateKeyV2 => 9,
         SecretSlot::LegacyEd25519SecretKeyV2 => 10,
+        SecretSlot::EncryptionKeyV4 => 11,
+        SecretSlot::HybridSigningKeyV1 => 12,
+        SecretSlot::BrowserHostHybridSigningKeyV1 => 13,
     }
 }
 
@@ -374,6 +374,9 @@ fn slot_from_code(code: u8) -> Result<SecretSlot, StoreError> {
         8 => Ok(SecretSlot::LegacyOrganizationApiKeyV2),
         9 => Ok(SecretSlot::LegacyX25519PrivateKeyV2),
         10 => Ok(SecretSlot::LegacyEd25519SecretKeyV2),
+        11 => Ok(SecretSlot::EncryptionKeyV4),
+        12 => Ok(SecretSlot::HybridSigningKeyV1),
+        13 => Ok(SecretSlot::BrowserHostHybridSigningKeyV1),
         _ => Err(StoreError::Unavailable),
     }
 }
@@ -443,11 +446,11 @@ mod tests {
 
     #[test]
     fn authorization_slot_codes_accept_only_the_bounded_protocol_allowlist() {
-        for code in 1..=10 {
+        for code in 1..=13 {
             assert!(slot_from_code(code).is_ok());
         }
         assert!(slot_from_code(0).is_err());
-        assert!(slot_from_code(11).is_err());
+        assert!(slot_from_code(14).is_err());
         assert!(slot_from_code(u8::MAX).is_err());
     }
 }

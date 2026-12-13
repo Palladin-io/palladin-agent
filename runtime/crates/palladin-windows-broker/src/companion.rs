@@ -883,7 +883,6 @@ const fn operation_display_name(operation: SecureOperation) -> &'static str {
         SecureOperation::Connect => "connect organization credential",
         SecureOperation::PairAgent => "pair Agent through Palladin",
         SecureOperation::Status => "read Agent status",
-        SecureOperation::Pair => "pair vault trust anchors",
         SecureOperation::Disconnect => "disconnect Agent profile",
         SecureOperation::Search => "search vault metadata",
         SecureOperation::Get => "release credential",

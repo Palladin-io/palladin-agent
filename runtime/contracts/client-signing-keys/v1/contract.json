@@ -1,0 +1,157 @@
+{
+  "contract": "palladin-client-signing-keys",
+  "contractVersion": 1,
+  "status": "active",
+  "protocolVersion": 2,
+  "summary": "Hybrid successors of the signing keys held by human clients: the Vault signing key (key kind 3: VaultManifest and the ProducerSignature of AgentWrappedVaultKey and ScriptExecutionPackage) and the organization approver signing key (key kind 7: OrganizationApproverManifest). Every new key generation is palladin-ed25519-mldsa65-v1. An existing Ed25519 key moves to the hybrid suite as keyVersion + 1 with a continuity proof signed by the previous key.",
+  "signatureSuiteContract": "signature-suite/v1",
+  "suites": {
+    "ed25519": "palladin-ed25519-v1",
+    "hybrid": "palladin-ed25519-mldsa65-v1"
+  },
+  "rules": [
+    "The verifier selects the suite from the pinned signing key publication, never from the signed object. A signed object's signatureSuiteId must equal the pinned suite (suite-mismatch), and its key version and fingerprint must equal the pinned ones (signer-mismatch).",
+    "A frozen Ed25519 format is accepted only while the pinned key is palladin-ed25519-v1. After the pin moves to a hybrid key, a frozen format fails with legacy-format-rejected. There is no downgrade.",
+    "A successor format never names palladin-ed25519-v1 (unsupported-suite).",
+    "A new key generation is always palladin-ed25519-mldsa65-v1 with a fresh key pair: its Ed25519 component never equals the previous Ed25519 key or the previous hybrid key's Ed25519 component (key-reuse, RFC 10073 Section 9.3).",
+    "A pinned key accepts a successor only through the continuity proof of every generation between them, each signed by its direct predecessor in the predecessor's suite. A missing generation fails with continuity-missing; a wrong proof fails with continuity-invalid.",
+    "Objects signed by a previous key stay verifiable read-only with that key for history. After the pin moves, they are never accepted as current input.",
+    "Composite ML-DSA is not strongly unforgeable (RFC 10073 Section 9.2.2). Idempotency and deduplication never compare signatures."
+  ],
+  "vaultSigningKey": {
+    "keyKind": 3,
+    "publication": {
+      "shape": {
+        "signatureSuiteId": "palladin-ed25519-v1 or palladin-ed25519-mldsa65-v1",
+        "keyKind": 3,
+        "keyVersion": "positive u32; equals the Vault manifestSigningKeyVersion",
+        "publicKey": "canonical unpadded base64url of the exact suite public key: Ed25519 32 bytes, hybrid 1984 bytes"
+      },
+      "fingerprint": "signature-suite v1 fingerprint with key kind 3. palladin-ed25519-v1 keeps the frozen vault-v2 fingerprint.",
+      "existingApiField": "VaultPublicKeyContract with keyKind manifestSigning: schemeId carries signatureSuiteId, encodedPublicKey the key and fingerprint the suite fingerprint."
+    },
+    "privateKey": {
+      "envelope": "Vault envelope purpose 4 (manifest private key by VK), keyVersion = the signing key version",
+      "plaintext": "64 bytes. palladin-ed25519-v1: the frozen libsodium secret key (seed[32] || publicKey[32]) or a 32-byte seed. palladin-ed25519-mldsa65-v1: ML-DSA-65 seed[32] || Ed25519 seed[32] (signature-suite v1 private key).",
+      "suiteAuthority": "The suite comes from the Vault's authenticated publication of that keyVersion, never from the plaintext length.",
+      "preSignCheck": "Before signing, the client derives the public key from the opened private key and compares it in constant time with the publication; a mismatch aborts without signing."
+    },
+    "continuity": {
+      "context": "PLDNV2SIG:VAULT-SIGNING-KEY-CONTINUITY:",
+      "transcript": "context || u16be(2) || organizationId[16] || vaultId[16] || u16be(len) || previousSignatureSuiteId || u32be(previousKeyVersion) || previousFingerprint[32] || u16be(len) || nextSignatureSuiteId || u32be(nextKeyVersion) || nextFingerprint[32]",
+      "uuidEncoding": "RFC 4122 big-endian bytes of the lowercase UUID",
+      "signer": "the previous key, in the previous key's suite: Ed25519 signs the transcript directly; the hybrid suite uses the context above",
+      "nextKeyVersion": "previousKeyVersion + 1",
+      "nextSuite": "palladin-ed25519-mldsa65-v1"
+    },
+    "publicationChain": {
+      "meaning": "Append-only history of a Vault's signing key generations, kept by the backend and served to Agents with the Vault manifests.",
+      "item": {
+        "signatureSuiteId": "suite of this generation",
+        "keyKind": 3,
+        "keyVersion": "positive u32",
+        "publicKey": "canonical unpadded base64url",
+        "continuitySignature": "present on every generation introduced through continuity; absent only on the base generation"
+      },
+      "order": "ascending keyVersion without gaps",
+      "base": "The first item: the Vault's first signing key, or for a Vault that existed before this contract, its signing key at the time the history was created.",
+      "walk": "From the pinned keyVersion k to the target keyVersion n > k the verifier requires items k..n. Item k must equal the pin (signer-mismatch). Every item k+1..n must carry a continuity signature by its predecessor that verifies over the transcript above (continuity-missing, continuity-invalid), name the hybrid suite (legacy-format-rejected) and not reuse the predecessor's Ed25519 component (key-reuse). The pin then moves to item n."
+    }
+  },
+  "vaultManifest": {
+    "context": "PLDNV2SIG:VAULT-MANIFEST:",
+    "transcript": "context || u16be(2) || RFC8785-UTF8(manifest without signature)",
+    "frozen": {
+      "signatureSuiteId": "palladin-ed25519-v1",
+      "agentField": "agentEd25519Fingerprint"
+    },
+    "hybrid": {
+      "signatureSuiteId": "palladin-ed25519-mldsa65-v1",
+      "removedFields": ["agentEd25519Fingerprint"],
+      "addedFields": ["agentSigningKeySuiteId", "agentSigningKeyVersion", "agentSigningKeyFingerprint"],
+      "vaultSigningPublicKey": "the exact hybrid public key (1984 bytes, 2646 base64url characters)",
+      "vaultSigningKeyFingerprint": "signature-suite v1 fingerprint with key kind 3"
+    },
+    "formatSelector": "signatureSuiteId palladin-ed25519-v1 selects the frozen field set; any other value selects the hybrid field set. A field set that does not match fails with malformed-object.",
+    "agentSigningKeyBinding": {
+      "authority": "The Agent's signing key publications from authenticated Palladin state: the backend's Agent row or Vault replica, the agentSigningKey field of the discovery provisioning response, or the Agent runtime's own keys.",
+      "accepted": [
+        "the Agent's current signing key: suite, keyVersion and signature-suite fingerprint (key kind 2)",
+        "the generation directly before the current one (keyVersion = current - 1) only when Palladin holds the Agent's continuity proof from that generation to the current key"
+      ],
+      "rejected": "any other key, an older generation or a previous generation without a stored continuity proof (agent-key-mismatch)",
+      "reason": "The field binds the manifest to the Agent identity; it verifies no signature. Accepting the direct predecessor keeps discovery working between an Agent's own signing key rotation and the next re-signed manifest."
+    }
+  },
+  "producerSignatures": {
+    "agentWrappedVaultKey": {
+      "context": "PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:",
+      "transcript": "context || u16be(2) || RFC8785-UTF8(object without producerSignature)",
+      "addedFields": ["signatureSuiteId"],
+      "keyBinding": "vaultSigningKeyVersion and vaultSigningKeyFingerprint equal the pinned Vault signing key",
+      "frozenCanonicalization": {
+        "rule": "The frozen Ed25519 format keeps the transcript every producer and verifier used before this contract: each descriptor field and scope identifier below that is absent from the wrapper is written as JSON null. The wire object itself never carries an explicit null (key-wrapper v1 absentFields). The hybrid format omits absent fields.",
+        "descriptorFields": ["memberKeyGeneration", "parentDescriptorHash"],
+        "scopeFields": ["agentId", "entryId", "grantOrRequestId", "memberId"]
+      }
+    },
+    "scriptExecutionPackage": {
+      "context": "PLDNV2SIG:SCRIPT-EXECUTION-PACKAGE:",
+      "transcript": "context || u16be(2) || RFC8785-UTF8(direct transport fields without producerSignature)",
+      "addedFields": ["signatureSuiteId"],
+      "transportAad": "signatureSuiteId is a direct transport field and therefore part of the package transport AAD: transportAad = RFC8785-UTF8(direct transport fields without encodedPackageCiphertext and producerSignature), parentDescriptorHash = SHA-256(ASCII(PLDNSCRIPTAAD1) || transportAad). The hybrid vector publishes both.",
+      "keyBinding": "vaultSigningKeyVersion and vaultSigningKeyFingerprint equal the pinned Vault signing key",
+      "migration": "The transport AAD binds the signing key version and fingerprint, so moving a package to a new signing key rebuilds it as an in-place refresh (packageRevision + 1, fresh package DEK) instead of re-signing the old ciphertext."
+    },
+    "formatSelector": "Absent signatureSuiteId selects the frozen Ed25519 format; a present one selects the successor format."
+  },
+  "approverManifest": {
+    "schema": "palladin.organization-approver-manifest.v3",
+    "frozenSchemas": ["palladin.organization-approver-manifest.v1", "palladin.organization-approver-manifest.v2"],
+    "signatureContext": "PLDNSUB1SIG:APPROVER-MANIFEST:",
+    "continuityContext": "PLDNSUB1SIG:APPROVER-CONTINUITY:",
+    "transcript": "context || u16be(2) || RFC8785-UTF8(manifest without signature and continuitySignature)",
+    "requiredFields": ["schema", "contractVersion", "protocolVersion", "organizationId", "keyVersion", "manifestRevision", "approverSetRevision", "approverSetDigest", "messagePublicKey", "messageKeyFingerprint", "messageKeySuiteId", "signingKeySuiteId", "signingPublicKey", "signingKeyFingerprint", "signatureSuiteId", "issuedAt", "signature"],
+    "conditionalFields": ["previousSigningKeyFingerprint", "previousSigningKeySuiteId", "continuitySignature"],
+    "addedFields": ["signingKeySuiteId", "signatureSuiteId", "previousSigningKeySuiteId"],
+    "fieldRules": {
+      "signingKeySuiteId": "palladin-ed25519-mldsa65-v1; equals signatureSuiteId (suite-mismatch)",
+      "signingPublicKey": "exact suite public key",
+      "signingKeyFingerprint": "signature-suite v1 fingerprint with key kind 7",
+      "signature": "by this manifest's signing key with signatureContext",
+      "continuity": "previousSigningKeyFingerprint, previousSigningKeySuiteId and continuitySignature are present together exactly on the manifest that introduces a keyVersion by rotation; continuitySignature is by the previous keyVersion's signing key, in its suite, with continuityContext over the same transcript bytes"
+    },
+    "chain": [
+      "A pinned frozen (v1 or v2) key accepts a v3 manifest only as keyVersion + 1 with continuity by the pinned Ed25519 key; previousSigningKeySuiteId is palladin-ed25519-v1.",
+      "After a v3 manifest is pinned, a v1 or v2 manifest fails with legacy-format-rejected.",
+      "Same keyVersion: strictly higher manifestRevision (rollback-revision), unchanged signing and message keys and no continuity fields (signer-mismatch).",
+      "keyVersion + 1 without continuity is a re-bootstrap (reintroduction-required); a larger jump fails with continuity-missing.",
+      "previousSigningKeyFingerprint and previousSigningKeySuiteId must equal the pin (continuity-invalid)."
+    ],
+    "privateKeyDistribution": {
+      "purpose": 10,
+      "purposeName": "approver-hybrid-signing-seed-root",
+      "wrappedKey": "32-byte random root, wrapped exactly like purpose 9 (scope bitmap 33, recipient Member encryption key, resourceRevision approverSetRevision, wrappedKeyVersion keyVersion)",
+      "derivation": "privateKey[64] = HKDF-SHA-256(ikm = root, salt = empty, info = ASCII(PLDNSUB1KDF:APPROVER-HYBRID-SIGNING-KEY:) || organizationId[16] || u32be(keyVersion), length = 64); ML-DSA-65 seed = privateKey[0..32], Ed25519 seed = privateKey[32..64]",
+      "schemaBinding": "v3 key sets wrap purpose 10; v1 and v2 key sets wrap purpose 9 (Ed25519 seed). One message-key wrap and one signing wrap per approver.",
+      "preSignCheck": "The client derives the public key from the derived private key and compares it with the manifest's signingPublicKey before signing; a mismatch aborts.",
+      "memory": "The root, the derived private key and both seeds are wiped after use in every implementation."
+    }
+  },
+  "errors": [
+    "unsupported-suite",
+    "malformed-publication",
+    "malformed-object",
+    "signer-mismatch",
+    "suite-mismatch",
+    "malformed-signature",
+    "verification-failed",
+    "legacy-format-rejected",
+    "continuity-missing",
+    "continuity-invalid",
+    "key-reuse",
+    "agent-key-mismatch",
+    "rollback-revision",
+    "reintroduction-required"
+  ]
+}

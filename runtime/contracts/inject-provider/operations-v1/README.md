@@ -1,7 +1,8 @@
 # Concurrent Inject operations, version 1
 
-This capability extends the existing authenticated `palladin.inject-provider.v1`
-secure channel. It does not replace its identity, signature, sequence, origin,
+This capability extends the `palladin.inject-provider.v1` application messages
+carried inside the authenticated `palladin.inject-provider.v2` secure session
+(see `../v2`). It does not replace its identity, signature, sequence, origin,
 document, grant, expiry, or replay checks. No plaintext envelope travels outside
 the encrypted channel.
 

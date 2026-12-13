@@ -5,7 +5,6 @@ members = [
     "crates/palladin-cli",
     "crates/palladin-core",
     "crates/palladin-credential",
-    "crates/palladin-crypto",
     "crates/palladin-exec",
     "crates/palladin-inject",
     "crates/palladin-linux-broker",
@@ -29,7 +28,6 @@ repository = "https://github.com/Palladin-io/palladin-agent"
 [workspace.dependencies]
 futures-util = "0.3.33"
 base64 = "0.22.1"
-blake2 = "0.10.6"
 block2 = "0.6.2"
 chacha20poly1305 = "0.10.1"
 clap = { version = "4.6.1", features = ["derive"] }
@@ -44,18 +42,22 @@ hostname = "0.4.1"
 hex = "0.4.3"
 hmac = "0.12.1"
 hkdf = "0.12.4"
-keyring = "4.1.4"
+apple-native-keyring-store = { version = "1.0.1", features = ["keychain"] }
 keyring-core = "1.0.0"
 libc = "0.2.180"
 linux-keyutils-keyring-store = "1.0.0"
 nix = { version = "0.31.3", default-features = false, features = ["fs", "process", "socket", "time", "user"] }
+# Shared Palladin crypto core. Pinned to an exact commit of the unpublished CVT-690 branch;
+# must move to the published `=x.y.z` release before this pull request merges.
+palladin-crypto = { git = "https://github.com/Palladin-io/palladin-crypto", rev = "d3e83e09fdc76309f5e5a9b2174962919631ff42" }
 percent-encoding = "2.3.2"
-rand_core = { version = "0.6.4", features = ["getrandom"] }
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
 rsa = "0.9.10"
+rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rpassword = "7.5.4"
-rmcp = { version = "3.11.0", default-features = false, features = ["server", "transport-async-rw"] }
-salsa20 = "0.10.2"
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-async-rw"] }
+secret-service = { version = "6.0.0", default-features = false, features = ["rt-default", "crypto-rust"] }
 secrecy = "0.10.3"
 security-framework = { version = "3.7.0", features = ["OSX_10_15"] }
 security-framework-sys = "2.17.0"
@@ -78,8 +80,10 @@ tokio-util = "0.7.18"
 tracing = { version = "0.1.44", features = ["max_level_off", "release_max_level_off"] }
 url = "2.5.9"
 uuid = "1.18.1"
+webpki-roots = "1.0.10"
 unicode-normalization = "0.1.24"
-x25519-dalek = { version = "2.0.1", features = ["static_secrets", "zeroize"] }
+windows-native-keyring-store = "1.1.0"
+zruntime = { version = "0.2.4", default-features = false, features = ["helper"] }
 zeroize = { version = "1.9.0", features = ["derive"] }
 windows = "0.62.2"
 windows-service = "0.8.0"

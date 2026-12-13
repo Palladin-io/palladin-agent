@@ -29,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Changing this file models `browser uninstall` followed by `browser install`.
     let generation_path = root.join("generation");
     let generation = read_generation(&generation_path);
-    let identity = BrowserHostIdentity::from_secret_bytes([generation; 32]);
+    let identity = BrowserHostIdentity::from_secret_slice(&[generation; 64])?;
     if mode == "host" {
         let origin = palladin_cli::browser::ChromeExtensionOrigin::from_native_arguments(
             args.map(Into::into),

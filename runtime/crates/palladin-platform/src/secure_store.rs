@@ -9,6 +9,9 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
+use crate::os_credential::OsCredential;
+
+#[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
 const SERVICE: &str = "io.palladin.agent";
 
 /// Fixed non-profile owner for the single installation-scoped browser host identity.
@@ -20,13 +23,20 @@ pub enum SecretSlot {
     IntegrityTrustStateV1,
     /// Monotonic sequence and digest for the signed public runtime policy.
     VersionPolicyTrustStateV1,
-    /// Durable Ed25519 identity for the authenticated browser Native Messaging host.
+    /// Withdrawn Ed25519 browser-host identity, kept only so upgrade and revocation delete it.
     BrowserHostEd25519SecretKeyV1,
+    /// Durable hybrid Ed25519 + ML-DSA-65 seed of the browser Native Messaging host.
+    BrowserHostHybridSigningKeyV1,
     /// Random integrity token rotated whenever browser-host sessions are revoked.
     BrowserHostLifecycleTokenV1,
     OrganizationApiKey,
+    /// Pre-suite Agent encryption key, kept only until nothing addresses it after rotation.
     X25519PrivateKey,
+    /// Suite-tagged Agent encryption key seed.
+    EncryptionKeyV4,
     Ed25519SecretKey,
+    /// Hybrid Ed25519 + ML-DSA-65 Agent signing key seed (signing key version 2).
+    HybridSigningKeyV1,
     /// Random per-identity capability root, private to hardened macOS.
     #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
     InvocationAuthorizationSeedV2,
@@ -44,10 +54,13 @@ impl SecretSlot {
             Self::IntegrityTrustStateV1 => "integrity-trust-state-v1",
             Self::VersionPolicyTrustStateV1 => "version-policy-trust-state-v1",
             Self::BrowserHostEd25519SecretKeyV1 => "browser-host-ed25519-secret-key-v1",
+            Self::BrowserHostHybridSigningKeyV1 => "browser-host-hybrid-signing-key-v1",
             Self::BrowserHostLifecycleTokenV1 => "browser-host-lifecycle-token-v1",
             Self::OrganizationApiKey => "organization-api-key-v3",
             Self::X25519PrivateKey => "x25519-private-key-v3",
+            Self::EncryptionKeyV4 => "encryption-key-v4",
             Self::Ed25519SecretKey => "ed25519-secret-key-v3",
+            Self::HybridSigningKeyV1 => "hybrid-signing-key-v1",
             #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
             Self::InvocationAuthorizationSeedV2 => "invocation-authorization-seed-v2",
             Self::LegacyOrganizationApiKeyV2 => "organization-api-key",
@@ -62,10 +75,13 @@ impl SecretSlot {
             Self::IntegrityTrustStateV1 => "Palladin profile integrity root",
             Self::VersionPolicyTrustStateV1 => "Palladin version policy trust state",
             Self::BrowserHostEd25519SecretKeyV1 => "Palladin browser host identity",
+            Self::BrowserHostHybridSigningKeyV1 => "Palladin browser host hybrid identity",
             Self::BrowserHostLifecycleTokenV1 => "Palladin browser host lifecycle token",
             Self::OrganizationApiKey => "Palladin organization credential",
             Self::X25519PrivateKey => "Palladin Agent encryption identity",
+            Self::EncryptionKeyV4 => "Palladin Agent encryption key",
             Self::Ed25519SecretKey => "Palladin Agent signing identity",
+            Self::HybridSigningKeyV1 => "Palladin Agent hybrid signing key",
             Self::InvocationAuthorizationSeedV2 => "Palladin operation authorization",
             Self::LegacyOrganizationApiKeyV2 => "Legacy Palladin organization credential",
             Self::LegacyX25519PrivateKeyV2 => "Legacy Palladin Agent encryption identity",
@@ -125,9 +141,10 @@ impl OperationScope {
 
     fn allows(&self, owner_id: &str, slot: SecretSlot) -> bool {
         match slot {
-            SecretSlot::X25519PrivateKey | SecretSlot::Ed25519SecretKey => {
-                owner_id == self.identity_owner
-            }
+            SecretSlot::X25519PrivateKey
+            | SecretSlot::EncryptionKeyV4
+            | SecretSlot::Ed25519SecretKey
+            | SecretSlot::HybridSigningKeyV1 => owner_id == self.identity_owner,
             SecretSlot::OrganizationApiKey => self
                 .organization_owners
                 .binary_search_by(|candidate| candidate.as_str().cmp(owner_id))
@@ -135,6 +152,7 @@ impl OperationScope {
             SecretSlot::IntegrityTrustStateV1
             | SecretSlot::VersionPolicyTrustStateV1
             | SecretSlot::BrowserHostEd25519SecretKeyV1
+            | SecretSlot::BrowserHostHybridSigningKeyV1
             | SecretSlot::BrowserHostLifecycleTokenV1
             | SecretSlot::LegacyOrganizationApiKeyV2
             | SecretSlot::LegacyX25519PrivateKeyV2
@@ -572,28 +590,28 @@ pub struct OsSecretStore;
 #[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
 impl SecretStore for OsSecretStore {
     fn get(&self, owner_id: &str, slot: SecretSlot) -> Result<Option<SecretSlice<u8>>, StoreError> {
-        let entry = entry(owner_id, slot)?;
-        match entry.get_secret() {
-            Ok(secret) => Ok(Some(secret.into())),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(StoreError::Unavailable),
-        }
+        let account = os_account(owner_id, slot)?;
+        OsCredential::new(SERVICE, &account)
+            .get()
+            .map_err(|_| StoreError::Unavailable)
     }
 
     fn set(&self, owner_id: &str, slot: SecretSlot, secret: &[u8]) -> Result<(), StoreError> {
         if secret.is_empty() {
             return Err(StoreError::InvalidSecret);
         }
-        entry(owner_id, slot)?
-            .set_secret(secret)
+        let account = os_account(owner_id, slot)?;
+        OsCredential::new(SERVICE, &account)
+            .set(secret)
             .map_err(|_| StoreError::Unavailable)
     }
 
     fn delete(&self, owner_id: &str, slot: SecretSlot) -> Result<(), StoreError> {
-        match entry(owner_id, slot)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(StoreError::Unavailable),
-        }
+        let account = os_account(owner_id, slot)?;
+        OsCredential::new(SERVICE, &account)
+            .delete()
+            .map(drop)
+            .map_err(|_| StoreError::Unavailable)
     }
 
     fn requires_operation_authorization(&self) -> bool {
@@ -630,7 +648,9 @@ impl SecretStore for OsSecretStore {
 
 pub fn delete_identity<S: SecretStore>(store: &S, identity_id: &str) -> Result<(), StoreError> {
     store.delete(identity_id, SecretSlot::X25519PrivateKey)?;
+    store.delete(identity_id, SecretSlot::EncryptionKeyV4)?;
     store.delete(identity_id, SecretSlot::Ed25519SecretKey)?;
+    store.delete(identity_id, SecretSlot::HybridSigningKeyV1)?;
     #[cfg(all(target_os = "macos", feature = "macos-hardened"))]
     store.delete(identity_id, SecretSlot::InvocationAuthorizationSeedV2)?;
     Ok(())
@@ -706,12 +726,11 @@ pub type NativeSecretStore = crate::macos_development_store::MacDevelopmentSecre
 pub type NativeSecretStore = OsSecretStore;
 
 #[cfg(not(all(target_os = "macos", feature = "macos-hardened")))]
-fn entry(owner_id: &str, slot: SecretSlot) -> Result<keyring::Entry, StoreError> {
+fn os_account(owner_id: &str, slot: SecretSlot) -> Result<String, StoreError> {
     if !valid_opaque_id(owner_id) {
         return Err(StoreError::InvalidOwner);
     }
-    let account = account_name(owner_id, slot);
-    keyring::Entry::new(SERVICE, &account).map_err(|_| StoreError::Unavailable)
+    Ok(account_name(owner_id, slot))
 }
 
 pub(crate) fn account_name(owner_id: &str, slot: SecretSlot) -> String {
@@ -877,6 +896,10 @@ mod tests {
         assert_eq!(
             SecretSlot::BrowserHostEd25519SecretKeyV1.account_suffix(),
             "browser-host-ed25519-secret-key-v1"
+        );
+        assert_eq!(
+            SecretSlot::BrowserHostHybridSigningKeyV1.account_suffix(),
+            "browser-host-hybrid-signing-key-v1"
         );
         assert_eq!(
             SecretSlot::BrowserHostLifecycleTokenV1.account_suffix(),

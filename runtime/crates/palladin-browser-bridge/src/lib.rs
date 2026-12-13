@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod capture;
+#[cfg(test)]
+mod contract_vectors;
 pub mod discovery;
 pub mod target_probe;
 

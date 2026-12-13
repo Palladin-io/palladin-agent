@@ -310,7 +310,7 @@
       ]
     },
     {
-      "id": "SHA1-minimum128bits",
+      "id": "SHA1-minimum80bits",
       "plaintext": {
         "schema": "palladin.grant-payload.v2",
         "entryType": "credential",
@@ -321,7 +321,7 @@
             "mode": "derived",
             "value": {
               "source": "totp",
-              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY",
+              "secret": "GEZDGNBVGY3TQOJQ",
               "algorithm": "SHA1",
               "digits": 6,
               "period": 60
@@ -333,7 +333,7 @@
             "mode": "derived",
             "value": {
               "source": "totp",
-              "secret": "GEZDGNBVGY3TQOJQGEZDGNBVGY",
+              "secret": "GEZDGNBVGY3TQOJQ",
               "algorithm": "SHA1",
               "digits": 6,
               "period": 60
@@ -341,28 +341,28 @@
           }
         ]
       },
-      "plaintextCanonical": "{\"entryType\":\"credential\",\"fields\":[{\"id\":\"credential.totp\",\"kind\":\"totp\",\"mode\":\"derived\",\"value\":{\"algorithm\":\"SHA1\",\"digits\":6,\"period\":60,\"secret\":\"GEZDGNBVGY3TQOJQGEZDGNBVGY\",\"source\":\"totp\"}},{\"id\":\"custom:11111111-2222-4333-8444-555555555555\",\"kind\":\"totp\",\"mode\":\"derived\",\"value\":{\"algorithm\":\"SHA1\",\"digits\":6,\"period\":60,\"secret\":\"GEZDGNBVGY3TQOJQGEZDGNBVGY\",\"source\":\"totp\"}}],\"schema\":\"palladin.grant-payload.v2\"}",
-      "plaintextHex": "7b22656e74727954797065223a2263726564656e7469616c222c226669656c6473223a5b7b226964223a2263726564656e7469616c2e746f7470222c226b696e64223a22746f7470222c226d6f6465223a2264657269766564222c2276616c7565223a7b22616c676f726974686d223a2253484131222c22646967697473223a362c22706572696f64223a36302c22736563726574223a2247455a44474e425647593354514f4a5147455a44474e42564759222c22736f75726365223a22746f7470227d7d2c7b226964223a22637573746f6d3a31313131313131312d323232322d343333332d383434342d353535353535353535353535222c226b696e64223a22746f7470222c226d6f6465223a2264657269766564222c2276616c7565223a7b22616c676f726974686d223a2253484131222c22646967697473223a362c22706572696f64223a36302c22736563726574223a2247455a44474e425647593354514f4a5147455a44474e42564759222c22736f75726365223a22746f7470227d7d5d2c22736368656d61223a2270616c6c6164696e2e6772616e742d7061796c6f61642e7632227d",
-      "plaintextSha256": "83cc47ad34271f1315c493121f5766841ee2b7657b102b17537ff13a9d744eb0",
+      "plaintextCanonical": "{\"entryType\":\"credential\",\"fields\":[{\"id\":\"credential.totp\",\"kind\":\"totp\",\"mode\":\"derived\",\"value\":{\"algorithm\":\"SHA1\",\"digits\":6,\"period\":60,\"secret\":\"GEZDGNBVGY3TQOJQ\",\"source\":\"totp\"}},{\"id\":\"custom:11111111-2222-4333-8444-555555555555\",\"kind\":\"totp\",\"mode\":\"derived\",\"value\":{\"algorithm\":\"SHA1\",\"digits\":6,\"period\":60,\"secret\":\"GEZDGNBVGY3TQOJQ\",\"source\":\"totp\"}}],\"schema\":\"palladin.grant-payload.v2\"}",
+      "plaintextHex": "7b22656e74727954797065223a2263726564656e7469616c222c226669656c6473223a5b7b226964223a2263726564656e7469616c2e746f7470222c226b696e64223a22746f7470222c226d6f6465223a2264657269766564222c2276616c7565223a7b22616c676f726974686d223a2253484131222c22646967697473223a362c22706572696f64223a36302c22736563726574223a2247455a44474e425647593354514f4a51222c22736f75726365223a22746f7470227d7d2c7b226964223a22637573746f6d3a31313131313131312d323232322d343333332d383434342d353535353535353535353535222c226b696e64223a22746f7470222c226d6f6465223a2264657269766564222c2276616c7565223a7b22616c676f726974686d223a2253484131222c22646967697473223a362c22706572696f64223a36302c22736563726574223a2247455a44474e425647593354514f4a51222c22736f75726365223a22746f7470227d7d5d2c22736368656d61223a2270616c6c6164696e2e6772616e742d7061796c6f61642e7632227d",
+      "plaintextSha256": "88625a57baefd052bb3d96ab69d95a879162e6569c86ecc998f7ce5d48475583",
       "derivations": [
         {
           "unixSeconds": 0,
-          "code": "504023",
+          "code": "891490",
           "expiresIn": 60
         },
         {
           "unixSeconds": 60,
-          "code": "970934",
+          "code": "263420",
           "expiresIn": 60
         },
         {
           "unixSeconds": 61,
-          "code": "970934",
+          "code": "263420",
           "expiresIn": 59
         },
         {
           "unixSeconds": 90,
-          "code": "970934",
+          "code": "263420",
           "expiresIn": 30
         }
       ]
@@ -439,7 +439,7 @@
       }
     },
     {
-      "id": "below128bits",
+      "id": "below80bits",
       "plaintext": {
         "schema": "palladin.grant-payload.v2",
         "entryType": "credential",
@@ -450,7 +450,7 @@
             "mode": "derived",
             "value": {
               "source": "totp",
-              "secret": "GEZDGNBVGY3TQOJQGEZDGNBV",
+              "secret": "GEZDGNBVGY3TQOI",
               "algorithm": "SHA1",
               "digits": 8,
               "period": 30

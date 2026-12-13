@@ -129,7 +129,6 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Connect(_) => "connect",
         Commands::PairAgent(_) => "pair-agent",
         Commands::Status => "status",
-        Commands::Pair => "pair",
         Commands::Disconnect { .. } => "disconnect",
         Commands::Search(_) => "search",
         Commands::Get(_) => "get",

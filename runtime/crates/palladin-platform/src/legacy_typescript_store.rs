@@ -62,8 +62,11 @@ fn delete_os_credential(service: &str, account: &str) -> Result<(), LegacyCreden
 
 #[cfg(target_os = "linux")]
 fn delete_linux_secret_service_credential(service: &str, account: &str) -> CredentialDeleteState {
-    match keyring::Entry::new(service, account) {
-        Ok(entry) => delete_keyring_entry(&entry.inner),
+    use crate::os_credential::{OsCredential, OsCredentialDeletion};
+
+    match OsCredential::new(service, account).delete() {
+        Ok(OsCredentialDeletion::Deleted) => CredentialDeleteState::Deleted,
+        Ok(OsCredentialDeletion::Missing) => CredentialDeleteState::Missing,
         Err(_) => CredentialDeleteState::Unavailable,
     }
 }
@@ -116,12 +119,10 @@ fn delete_keyring_entry(entry: &keyring_core::Entry) -> CredentialDeleteState {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn delete_os_credential(service: &str, account: &str) -> Result<(), LegacyCredentialError> {
-    let entry =
-        keyring::Entry::new(service, account).map_err(|_| LegacyCredentialError::Unavailable)?;
-    match entry.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err(LegacyCredentialError::Unavailable),
-    }
+    crate::os_credential::OsCredential::new(service, account)
+        .delete()
+        .map(drop)
+        .map_err(|_| LegacyCredentialError::Unavailable)
 }
 
 /// Deletes all known legacy TypeScript identity credentials for one profile.

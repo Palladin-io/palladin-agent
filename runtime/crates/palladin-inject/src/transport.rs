@@ -12,7 +12,7 @@ use palladin_browser_bridge::discovery::{
 };
 use palladin_browser_bridge::framing::{read_message, write_message};
 use palladin_browser_bridge::local_transport::{
-    LOCAL_TRANSPORT_PROTOCOL, LocalClientHandshake, LocalSecureFrame, LocalSessionReady,
+    LOCAL_TRANSPORT_PROTOCOL, LocalClientHandshake, LocalSecureFrame,
 };
 use palladin_browser_bridge::secure_transport::{BrowserHostIdentity, INJECT_PROVIDER_PROTOCOL};
 use serde::{Deserialize, Serialize};
@@ -327,7 +327,7 @@ impl ExtensionClient {
         timeout(HANDSHAKE_TIMEOUT, write_message(&mut stream, &open))
             .await
             .map_err(|_| NativeBrowserError::Unavailable)??;
-        let ready: LocalSessionReady = timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream))
+        let ready: serde_json::Value = timeout(HANDSHAKE_TIMEOUT, read_message(&mut stream))
             .await
             .map_err(|_| NativeBrowserError::Unavailable)??;
         let session = pending.finish(&ready)?;

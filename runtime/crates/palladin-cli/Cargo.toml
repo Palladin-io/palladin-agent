@@ -29,7 +29,7 @@ hostname.workspace = true
 palladin-api = { path = "../palladin-api" }
 palladin-browser-bridge = { path = "../palladin-browser-bridge" }
 palladin-core = { path = "../palladin-core" }
-palladin-crypto = { path = "../palladin-crypto" }
+palladin-crypto.workspace = true
 palladin-credential = { path = "../palladin-credential" }
 palladin-inject = { path = "../palladin-inject" }
 palladin-platform = { path = "../palladin-platform" }
@@ -50,12 +50,13 @@ zeroize.workspace = true
 
 [dev-dependencies]
 serde_jcs.workspace = true
+crypto_box.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 chacha20poly1305.workspace = true
 hkdf.workspace = true
-x25519-dalek.workspace = true
 ed25519-dalek.workspace = true
 palladin-core = { path = "../palladin-core", features = ["local-development"] }
+palladin-crypto = { workspace = true, features = ["test-vectors"] }
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]
