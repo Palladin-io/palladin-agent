@@ -202,6 +202,7 @@ pub(super) fn token_state(access_token: &str, refresh_token: &str) -> Value {
     json!({
         "schema": "palladin.mcp-token-state.v1",
         "issuer": "https://auth.example.com",
+        "serverOrigin": "https://mcp.example.com",
         "clientId": "https://panel.example.invalid/oauth/mcp/client.json",
         "clientSecret": "synthetic-client-secret",
         "accessToken": access_token,

@@ -739,6 +739,54 @@ async fn a_key_version_that_changed_between_reads_is_read_again_once() {
 }
 
 #[tokio::test]
+async fn tokens_of_another_server_or_issuer_are_never_sent() {
+    for (field, value) in [
+        ("serverOrigin", "https://other.example.com"),
+        ("issuer", "https://other.example.com"),
+    ] {
+        let (palladin, upstream) = connected().await;
+        palladin.served().token_state.as_mut().expect("state")[field] = json!(value);
+        let failure = failure(call(&palladin, &upstream, "query").await);
+        assert_eq!(failure.code, "invalid-package");
+        assert!(failure.message.contains("do not match"));
+        // One more read, in case the server was changed in between.
+        assert_eq!(palladin.received("/access").len(), 2);
+        assert!(upstream.requests().is_empty());
+        assert!(queued(&palladin).is_empty());
+        assert!(palladin.received("/reconnect-required").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn only_tools_that_members_can_see_are_called() {
+    let (palladin, upstream) = connected().await;
+    upstream.always("tools/list", |request| {
+        let id = &request.body["id"];
+        let tools = [
+            r#"{"name":"query","annotations":{"readOnlyHint":true}}"#,
+            r#"{"name":"twice","annotations":{"readOnlyHint":false,"readOnlyHint":true}}"#,
+            r#"{"name":"header","inputSchema":{"properties":{"a":{"type":"string","x-mcp-header":"b d"}}}}"#,
+        ]
+        .join(",");
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{tools}]}}}}"#);
+        Reply::new(200, "application/json", body)
+    });
+    completed(call(&palladin, &upstream, "query").await);
+    for hidden in ["twice", "header"] {
+        let failure = failure(call(&palladin, &upstream, hidden).await);
+        assert_eq!(failure.code, "outside-scope", "{hidden}");
+    }
+    assert_eq!(upstream.count("tools/call"), 1);
+
+    let same_name = vec![tool("query", json!({})), tool("query", json!({}))];
+    let (palladin, upstream) = connected().await;
+    upstream.set_tools(same_name);
+    let failure = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(failure.code, "upstream-error");
+    assert_eq!(upstream.count("tools/call"), 0);
+}
+
+#[tokio::test]
 async fn a_tool_gone_after_a_401_is_not_reported_as_never_sent() {
     let (palladin, upstream) = connected().await;
     let served = Arc::clone(&palladin.served);

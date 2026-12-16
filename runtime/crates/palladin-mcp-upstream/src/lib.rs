@@ -11,8 +11,15 @@ mod network;
 mod param_headers;
 mod transport;
 
-pub use client::{ListedTool, UpstreamClient};
+pub use client::UpstreamClient;
 pub use network::Network;
+
+/// Whether the `x-mcp-header` annotations of a tool are valid. The MCP specification demands that
+/// a client hides a tool where they are not.
+#[must_use]
+pub fn has_valid_param_headers(input_schema: &serde_json::Value) -> bool {
+    param_headers::parse(input_schema).is_some()
+}
 
 /// Why an upstream request failed. `Debug` and `Display` never contain text the server sent.
 #[derive(thiserror::Error)]

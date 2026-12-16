@@ -100,7 +100,11 @@ fn same_origin_target(endpoint: &Url, response: &Response) -> Result<Url, Upstre
 /// What a 2xx or a 4xx with a JSON-RPC body said about the request. The result is not parsed
 /// yet: parsing has a depth limit, and one hostile tool must not hide the others.
 pub(crate) enum Answer {
-    Result(Box<RawValue>),
+    Result {
+        /// The whole response as the server wrote it.
+        message: String,
+        result: Box<RawValue>,
+    },
     Error {
         code: i64,
         message: String,
@@ -213,13 +217,17 @@ async fn read_stream(
 }
 
 fn answer_to(message: &[u8], id: u64) -> Option<Answer> {
-    let message = serde_json::from_slice::<Message>(message).ok()?;
+    let text = std::str::from_utf8(message).ok()?;
+    let message = serde_json::from_str::<Message>(text).ok()?;
     if message.id.as_u64() != Some(id) {
         return None;
     }
     match message.error {
         Some(error) => Some(error.into()),
-        None => message.result.map(Answer::Result),
+        None => message.result.map(|result| Answer::Result {
+            message: text.to_owned(),
+            result,
+        }),
     }
 }
 

@@ -7,7 +7,7 @@ use std::time::Duration;
 use palladin_mcp_fake::{
     Chunk, Era, FakeUpstream, MCP_HOST, MCP_URL, OTHER_HOST, Reply, SESSION_ID, tool, tool_result,
 };
-use palladin_mcp_upstream::{ListedTool, UpstreamClient, UpstreamError};
+use palladin_mcp_upstream::{UpstreamClient, UpstreamError, has_valid_param_headers};
 use serde_json::{Value, json};
 
 const API_KEY: &str = "Bearer synthetic-api-key";
@@ -28,14 +28,32 @@ fn client_for(fake: &FakeUpstream, url: &str) -> UpstreamClient {
     UpstreamClient::new(&fake.network(), url, &headers).expect("client")
 }
 
-async fn listed(client: &mut UpstreamClient) -> ListedTool {
-    client.list_tools().await.expect("tools").remove(0)
+async fn listed(client: &mut UpstreamClient) -> Vec<Value> {
+    let pages = client.list_tools().await.expect("pages");
+    pages
+        .iter()
+        .flat_map(|page| {
+            let page: Value = serde_json::from_str(page).expect("response");
+            page["result"]["tools"].as_array().expect("tools").clone()
+        })
+        .collect()
+}
+
+async fn call_listed(
+    client: &mut UpstreamClient,
+    tool: &Value,
+    arguments: &Value,
+) -> Result<Value, UpstreamError> {
+    let name = tool["name"].as_str().expect("name");
+    client
+        .call_tool(name, &tool["inputSchema"], arguments)
+        .await
 }
 
 async fn call(fake: &FakeUpstream) -> Result<Value, UpstreamError> {
     let mut client = client(fake);
-    let tool = listed(&mut client).await;
-    client.call_tool(&tool, &json!({})).await
+    let tools = listed(&mut client).await;
+    call_listed(&mut client, &tools[0], &json!({})).await
 }
 
 fn code<T>(result: Result<T, UpstreamError>) -> &'static str {
@@ -47,11 +65,10 @@ async fn both_protocol_eras_list_every_page_and_call_a_tool() {
     for era in [Era::Modern, Era::Legacy] {
         let fake = fake(era).await;
         let mut client = client(&fake);
-        let tools = client.list_tools().await.expect("tools");
-        let names = tools.iter().map(ListedTool::name).collect::<Vec<_>>();
+        let tools = listed(&mut client).await;
+        let names = tools.iter().map(|tool| &tool["name"]).collect::<Vec<_>>();
         assert_eq!(names, ["alpha", "beta", "gamma"]);
-        let result = client
-            .call_tool(&tools[1], &json!({ "limit": 1 }))
+        let result = call_listed(&mut client, &tools[1], &json!({ "limit": 1 }))
             .await
             .expect("result");
         assert_eq!(result, tool_result("done"));
@@ -116,7 +133,10 @@ async fn a_credential_never_follows_a_redirect_to_another_origin() {
             fake.always(method, move |_| Reply::redirect(307, &target));
             let mut client = client(&fake);
             let result = match client.list_tools().await {
-                Ok(tools) => client.call_tool(&tools[0], &json!({})).await.map(|_| ()),
+                Ok(_) => client
+                    .call_tool("alpha", &Value::Null, &json!({}))
+                    .await
+                    .map(|_| ()),
                 Err(error) => Err(error),
             };
             assert_eq!(code(result), "upstream-redirect-rejected", "{location}");
@@ -202,9 +222,9 @@ async fn a_name_that_turns_private_later_is_refused_on_the_new_connection() {
     });
     let headers = [("Authorization", API_KEY)];
     let mut client = UpstreamClient::new(&network, MCP_URL, &headers).expect("client");
-    let tool = listed(&mut client).await;
+    let tool = listed(&mut client).await.remove(0);
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let result = client.call_tool(&tool, &json!({})).await;
+    let result = call_listed(&mut client, &tool, &json!({})).await;
     assert_eq!(code(result), "upstream-unreachable");
     assert_eq!(fake.count("tools/call"), 0);
 }
@@ -284,7 +304,7 @@ async fn oversized_and_endless_answers_stop_at_the_limit() {
     });
     let result = client(&fake).list_tools().await;
     assert_eq!(code(result), "upstream-response-too-large");
-    assert_eq!(fake.count("tools/list"), 101);
+    assert_eq!(fake.count("tools/list"), 100);
 
     let fake = self::fake(Era::Modern).await;
     fake.always("tools/list", |request| {
@@ -347,55 +367,27 @@ async fn a_request_for_input_or_an_unknown_result_is_an_error() {
 }
 
 #[tokio::test]
-async fn repeated_names_fail_the_list_and_unusable_tools_are_left_out() {
+async fn a_page_is_returned_exactly_as_the_server_wrote_it() {
     let fake = fake(Era::Modern).await;
-    fake.set_tools(vec![
-        tool("alpha", json!({ "readOnlyHint": true })),
-        tool("beta", json!({})),
-        tool("alpha", json!({ "destructiveHint": true })),
-    ]);
-    assert_eq!(code(client(&fake).list_tools().await), "upstream-error");
-
-    let mut bad_header = tool("bad-header", json!({}));
-    bad_header["inputSchema"] = json!({ "properties": {
-        "a": { "type": "string", "x-mcp-header": "bad\r\nname" } } });
-    fake.set_tools(vec![
-        tool("usable", json!({})),
-        tool("with space", json!({})),
-        tool("", json!({})),
-        tool(&"n".repeat(129), json!({})),
-        json!({ "name": 7 }),
-        tool("text-hint", json!({ "readOnlyHint": "true" })),
-        tool("list-hints", json!(["readOnlyHint"])),
-        tool("large-hints", json!({ "title": "t".repeat(4096) })),
-        bad_header,
-    ]);
-    let tools = client(&fake).list_tools().await.expect("tools");
-    let names = tools.iter().map(ListedTool::name).collect::<Vec<_>>();
-    assert_eq!(names, ["usable"]);
+    let text = |id: &Value| {
+        format!(
+            r#"{{"jsonrpc":"2.0", "id":{id},"result":{{"tools":[{{"name":"a","name":"b","n":1e999}}]}}}}"#
+        )
+    };
+    fake.always("tools/list", move |request| {
+        Reply::new(200, "application/json", text(&request.body["id"]))
+    });
+    let pages = client(&fake).list_tools().await.expect("pages");
+    assert_eq!(pages, [text(&json!(1))]);
 }
 
-#[tokio::test]
-async fn one_unparsable_tool_does_not_hide_the_others() {
-    let deep = |levels: usize| format!("{}1{}", r#"{"a":"#.repeat(levels), "}".repeat(levels));
-    let fake = fake(Era::Modern).await;
-    let tools = [
-        r#"{"name":"first"}"#.to_owned(),
-        r#"{"name":"surrogate","description":"\ud800"}"#.to_owned(),
-        format!(r#"{{"name":"deep-schema","inputSchema":{}}}"#, deep(200)),
-        format!(r#"{{"name":"deep-hints","annotations":{}}}"#, deep(65)),
-        format!(r#"{{"name":"allowed-hints","annotations":{}}}"#, deep(64)),
-        r#"{"name":"last"}"#.to_owned(),
-    ]
-    .join(",");
-    fake.always("tools/list", move |request| {
-        let id = &request.body["id"];
-        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{tools}]}}}}"#);
-        Reply::new(200, "application/json", body)
-    });
-    let tools = client(&fake).list_tools().await.expect("tools");
-    let names = tools.iter().map(ListedTool::name).collect::<Vec<_>>();
-    assert_eq!(names, ["first", "allowed-hints", "last"]);
+#[test]
+fn a_tool_with_invalid_header_annotations_is_recognized() {
+    let schema =
+        |name: &str| json!({ "properties": { "a": { "type": "string", "x-mcp-header": name } } });
+    assert!(has_valid_param_headers(&schema("Region")));
+    assert!(has_valid_param_headers(&Value::Null));
+    assert!(!has_valid_param_headers(&schema("bad\r\nname")));
 }
 
 #[tokio::test]
@@ -406,9 +398,11 @@ async fn an_argument_cannot_add_a_header() {
         "region": { "type": "string", "x-mcp-header": "Region" } } });
     fake.set_tools(vec![annotated]);
     let mut client = client(&fake);
-    let tool = listed(&mut client).await;
+    let tool = listed(&mut client).await.remove(0);
     let arguments = json!({ "region": "eu\r\nX-Injected: 1" });
-    client.call_tool(&tool, &arguments).await.expect("result");
+    call_listed(&mut client, &tool, &arguments)
+        .await
+        .expect("result");
     let sent = fake.requests().pop().expect("call");
     assert_eq!(sent.header("x-injected"), None);
     assert_eq!(
@@ -430,8 +424,10 @@ async fn errors_and_debug_output_hold_no_credential_url_or_server_text() {
         Reply::error(200, &request.body["id"], -32603, &echo)
     });
     let mut client = client_for(&fake, &secret_url);
-    let tool = listed(&mut client).await;
-    let rpc = client.call_tool(&tool, &json!({})).await.expect_err("rpc");
+    let tool = listed(&mut client).await.remove(0);
+    let rpc = call_listed(&mut client, &tool, &json!({}))
+        .await
+        .expect_err("rpc");
     fake.always("tools/list", |_| Reply::hang_up());
     let broken = client.list_tools().await.expect_err("hang up");
     let down = UpstreamClient::new(&fake.unreachable_network(), &secret_url, &[])
@@ -474,8 +470,8 @@ async fn a_silent_server_times_out() {
         let network = fake.network().with_timeouts(operation, silence);
         let headers = [("Authorization", API_KEY)];
         let mut client = UpstreamClient::new(&network, MCP_URL, &headers).expect("client");
-        let tool = listed(&mut client).await;
-        let result = client.call_tool(&tool, &json!({})).await;
+        let tool = listed(&mut client).await.remove(0);
+        let result = call_listed(&mut client, &tool, &json!({})).await;
         assert_eq!(code(result), "upstream-timeout");
         assert_eq!(fake.count("tools/call"), 1);
     }

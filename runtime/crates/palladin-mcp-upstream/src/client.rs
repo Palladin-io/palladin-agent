@@ -1,15 +1,13 @@
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Response, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crate::param_headers::{self, ParamHeader};
+use crate::param_headers;
 use crate::transport::{self, Answer};
 use crate::{Network, UpstreamError};
 
@@ -25,47 +23,17 @@ const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 const MAX_CATALOG_PAGES: usize = 100;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 1024;
-const MAX_ANNOTATION_BYTES: usize = 4096;
-const MAX_ANNOTATION_DEPTH: usize = 64;
-const HINTS: [&str; 4] = [
-    "readOnlyHint",
-    "destructiveHint",
-    "idempotentHint",
-    "openWorldHint",
-];
 
 const PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
 const SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
 const METHOD: HeaderName = HeaderName::from_static("mcp-method");
 const NAME: HeaderName = HeaderName::from_static("mcp-name");
 
-/// A tool from the server's current list. Only such a tool can be called.
-#[derive(Clone, Debug)]
-pub struct ListedTool {
-    name: String,
-    annotations: Value,
-    param_headers: Vec<ParamHeader>,
-}
-
-impl ListedTool {
-    #[must_use]
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// The server's own, untrusted hints.
-    #[must_use]
-    pub fn annotations(&self) -> &Value {
-        &self.annotations
-    }
-}
-
-/// One page of `tools/list`. Each tool is parsed on its own.
+/// How one page of `tools/list` points to the next. Whoever reads the tools checks the rest.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ToolPage {
-    tools: Vec<Box<RawValue>>,
-    next_cursor: Option<Value>,
+struct PageEnd {
+    next_cursor: Option<String>,
 }
 
 enum Era {
@@ -125,39 +93,34 @@ impl UpstreamClient {
         })
     }
 
-    /// The complete current tool list. The first request also finds out which protocol the
-    /// server speaks. Tools that cannot be named in a Palladin catalog are left out.
-    pub async fn list_tools(&mut self) -> Result<Vec<ListedTool>, UpstreamError> {
+    /// The complete current tool list as raw JSON-RPC responses, one per page. The first request
+    /// also finds out which protocol the server speaks.
+    pub async fn list_tools(&mut self) -> Result<Vec<String>, UpstreamError> {
         within(self.operation_timeout, self.list_pages()).await
     }
 
-    async fn list_pages(&mut self) -> Result<Vec<ListedTool>, UpstreamError> {
+    async fn list_pages(&mut self) -> Result<Vec<String>, UpstreamError> {
         let mut budget = MAX_CATALOG_BYTES;
-        let mut tools = Vec::new();
-        let mut names = BTreeSet::new();
-        let mut page = self.first_page(&mut budget).await?;
-        for _ in 0..MAX_CATALOG_PAGES {
-            for tool in page.tools.iter().filter_map(|tool| listed_tool(tool)) {
-                // Two definitions of one name: a member's classification would fit either.
-                if !names.insert(tool.name().to_owned()) {
-                    return Err(UpstreamError::InvalidResponse);
-                }
-                tools.push(tool);
-            }
-            let Some(cursor) = page.next_cursor else {
-                return Ok(tools);
+        let (mut message, mut end) = self.first_page(&mut budget).await?;
+        let mut pages = Vec::new();
+        loop {
+            pages.push(message);
+            let Some(cursor) = end.next_cursor else {
+                return Ok(pages);
             };
-            let params = Map::from_iter([("cursor".to_owned(), cursor)]);
-            page = self
+            if pages.len() == MAX_CATALOG_PAGES {
+                return Err(UpstreamError::ResponseTooLarge);
+            }
+            let params = Map::from_iter([("cursor".to_owned(), Value::String(cursor))]);
+            (message, end) = self
                 .request("tools/list", params, Vec::new(), &mut budget)
                 .await?;
         }
-        Err(UpstreamError::ResponseTooLarge)
     }
 
     /// Tries the stateless protocol and falls back to `initialize` when the server does not know
     /// it. Listing has no side effect, so asking twice is safe.
-    async fn first_page(&mut self, budget: &mut usize) -> Result<ToolPage, UpstreamError> {
+    async fn first_page(&mut self, budget: &mut usize) -> Result<(String, PageEnd), UpstreamError> {
         self.era = Era::Modern;
         let (id, response) = self.send("tools/list", Map::new(), Vec::new()).await?;
         if !matches!(
@@ -200,7 +163,7 @@ impl UpstreamClient {
         ]);
         let (id, response) = self.send("initialize", params, Vec::new()).await?;
         let session = response.headers().get(&SESSION_ID).cloned();
-        let result: Value =
+        let (_, result): (_, Value) =
             completed(transport::read_answer(response, id, budget, self.stream_silence).await?)?;
         let version = LEGACY_VERSIONS
             .into_iter()
@@ -227,13 +190,15 @@ impl UpstreamClient {
     /// the caller may repeat it, and only after [`UpstreamError::Unauthorized`].
     pub async fn call_tool(
         &mut self,
-        tool: &ListedTool,
+        name: &str,
+        input_schema: &Value,
         arguments: &Value,
     ) -> Result<Value, UpstreamError> {
         let mut headers = Vec::new();
         if matches!(self.era, Era::Modern) {
-            headers.push((NAME, header_value(tool.name())?));
-            let params = param_headers::values(&tool.param_headers, arguments)
+            headers.push((NAME, header_value(name)?));
+            let params = param_headers::parse(input_schema)
+                .and_then(|headers| param_headers::values(&headers, arguments))
                 .ok_or(UpstreamError::InvalidConfiguration)?;
             for (name, value) in params {
                 let name = HeaderName::from_bytes(name.as_bytes())
@@ -242,15 +207,16 @@ impl UpstreamClient {
             }
         }
         let params = Map::from_iter([
-            ("name".to_owned(), json!(tool.name())),
+            ("name".to_owned(), json!(name)),
             ("arguments".to_owned(), arguments.clone()),
         ]);
         let mut budget = MAX_RESULT_BYTES;
-        within(
+        let (_, result) = within(
             self.operation_timeout,
             self.request("tools/call", params, headers, &mut budget),
         )
-        .await
+        .await?;
+        Ok(result)
     }
 
     async fn request<T: DeserializeOwned>(
@@ -259,7 +225,7 @@ impl UpstreamClient {
         params: Map<String, Value>,
         headers: Vec<(HeaderName, HeaderValue)>,
         budget: &mut usize,
-    ) -> Result<T, UpstreamError> {
+    ) -> Result<(String, T), UpstreamError> {
         let (id, response) = self.send(method, params, headers).await?;
         completed(transport::read_answer(response, id, budget, self.stream_silence).await?)
     }
@@ -325,14 +291,15 @@ async fn within<T>(
         .map_err(|_| UpstreamError::Timeout)?
 }
 
-fn completed<T: DeserializeOwned>(answer: Answer) -> Result<T, UpstreamError> {
+/// The response text and its result.
+fn completed<T: DeserializeOwned>(answer: Answer) -> Result<(String, T), UpstreamError> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Kind {
         result_type: Option<String>,
     }
-    let result = match answer {
-        Answer::Result(result) => result,
+    let (message, result) = match answer {
+        Answer::Result { message, result } => (message, result),
         Answer::Error { code, message, .. } => return Err(UpstreamError::Rpc { code, message }),
     };
     // Also makes sure that the result is an object.
@@ -343,54 +310,11 @@ fn completed<T: DeserializeOwned>(answer: Answer) -> Result<T, UpstreamError> {
         .flatten()
         .ok_or(UpstreamError::InvalidResponse)?;
     match kind.result_type.as_deref() {
-        None | Some("complete") => {
-            serde_json::from_str(result.get()).map_err(|_| UpstreamError::InvalidResponse)
-        }
+        None | Some("complete") => serde_json::from_str(result.get())
+            .map(|result| (message, result))
+            .map_err(|_| UpstreamError::InvalidResponse),
         Some("input_required") => Err(UpstreamError::InputRequired),
         Some(_) => Err(UpstreamError::InvalidResponse),
-    }
-}
-
-fn listed_tool(tool: &RawValue) -> Option<ListedTool> {
-    let tool = serde_json::from_str::<Value>(tool.get()).ok()?;
-    let name = tool.get("name")?.as_str()?;
-    let nameable = (1..=128).contains(&name.len())
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte));
-    let annotations = tool.get("annotations").unwrap_or(&Value::Null);
-    if !nameable || !readable_annotations(annotations) {
-        return None;
-    }
-    Some(ListedTool {
-        name: name.to_owned(),
-        annotations: annotations.clone(),
-        param_headers: param_headers::parse(tool.get("inputSchema").unwrap_or(&Value::Null))?,
-    })
-}
-
-/// Hints decide which grants cover a tool, so hints that cannot be read hide it instead of
-/// counting as absent.
-fn readable_annotations(annotations: &Value) -> bool {
-    match annotations {
-        Value::Null => true,
-        Value::Object(members) => {
-            HINTS
-                .iter()
-                .all(|hint| members.get(*hint).is_none_or(Value::is_boolean))
-                && annotations.to_string().len() <= MAX_ANNOTATION_BYTES
-                && depth(annotations) <= MAX_ANNOTATION_DEPTH
-        }
-        _ => false,
-    }
-}
-
-/// Nesting levels; an object or array is one.
-fn depth(value: &Value) -> usize {
-    match value {
-        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
-        Value::Object(members) => 1 + members.values().map(depth).max().unwrap_or(0),
-        _ => 0,
     }
 }
 
