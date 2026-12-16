@@ -465,10 +465,10 @@ fn disconnect_purge_requires_an_explicit_two_flag_acknowledgement() {
 }
 
 #[test]
-#[ignore = "starts the program; off until the account directory guard is verified"]
 fn frozen_process_outputs_keep_stdout_stderr_and_exit_codes_distinct() {
     for case in contract().process_cases {
-        let output = Sandbox::new()
+        let sandbox = Sandbox::new();
+        let output = sandbox
             .command()
             .envs(&case.environment)
             .args(&case.argv)
@@ -770,7 +770,6 @@ fn assert_rendered(actual: RenderedOutput, expected: &CommandOutputSnapshot, nam
 }
 
 #[test]
-#[ignore = "starts the program; off until the account directory guard is verified"]
 fn api_key_canary_is_rejected_anywhere_in_argv_without_echo() {
     let canary = "pl_synthetic_cli_contract_must_not_echo";
     for argument in [
@@ -779,7 +778,8 @@ fn api_key_canary_is_rejected_anywhere_in_argv_without_echo() {
         format!("key={canary}"),
         format!("prefix-{canary}-suffix"),
     ] {
-        let output = Sandbox::new()
+        let sandbox = Sandbox::new();
+        let output = sandbox
             .command()
             .args(["connect", &argument])
             .output()
@@ -794,14 +794,14 @@ fn api_key_canary_is_rejected_anywhere_in_argv_without_echo() {
 }
 
 #[test]
-#[ignore = "starts the program; off until the account directory guard is verified"]
 fn clap_never_receives_terminal_control_or_bidi_arguments() {
     for argument in [
         "unknown\nforged-line",
         "unknown\u{1b}[31mred",
         "unknown\u{202e}spoofed",
     ] {
-        let output = Sandbox::new()
+        let sandbox = Sandbox::new();
+        let output = sandbox
             .command()
             .arg(argument)
             .output()
@@ -819,9 +819,9 @@ fn clap_never_receives_terminal_control_or_bidi_arguments() {
 }
 
 #[test]
-#[ignore = "starts the program; off until the account directory guard is verified"]
 fn connect_word_inside_another_command_does_not_trigger_the_id_deprecation() {
-    let output = Sandbox::new()
+    let sandbox = Sandbox::new();
+    let output = sandbox
         .command()
         .args(["search", "connect", "--id", "build", "--help"])
         .output()
@@ -871,10 +871,10 @@ fn submitted_flow_origin_change_has_neutral_success_exit_without_auth_claim() {
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
-#[ignore = "starts the program; off until the account directory guard is verified"]
 fn browser_native_host_rejects_a_non_chrome_parent() {
     for origin in palladin_cli::browser::CHROME_EXTENSION_ORIGINS {
-        let output = Sandbox::new()
+        let sandbox = Sandbox::new();
+        let output = sandbox
             .command()
             .arg(origin)
             .output()

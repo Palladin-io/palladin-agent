@@ -7,25 +7,24 @@ use std::process::{Command, Output};
 
 use support::Sandbox;
 
-fn runtime_copy() -> (tempfile::TempDir, PathBuf) {
-    let root = tempfile::Builder::new()
-        .prefix("palladin shell contract ")
-        .tempdir()
-        .expect("temporary directory");
-    let binary_name = if cfg!(windows) {
+/// A copy in a directory with spaces in its name, which is inside the sandbox.
+fn runtime_copy() -> (Sandbox, PathBuf) {
+    let sandbox = Sandbox::new();
+    let directory = sandbox.home().join("palladin shell contract");
+    std::fs::create_dir(&directory).expect("directory");
+    let target = directory.join(if cfg!(windows) {
         "palladin-runtime.exe"
     } else {
         "palladin runtime"
-    };
-    let target = root.path().join(binary_name);
-    std::fs::copy(Sandbox::program(), &target).expect("copy runtime");
-    (root, target)
+    });
+    std::fs::copy(sandbox.program(), &target).expect("copy runtime");
+    (sandbox, target)
 }
 
 /// The shell keeps its environment, but the program in it gets the directory of the sandbox.
-fn isolated(program: impl AsRef<std::ffi::OsStr>) -> Command {
+fn isolated(sandbox: &Sandbox, program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
-    Sandbox::new().isolate(&mut command);
+    sandbox.isolate(&mut command);
     command
 }
 
@@ -51,8 +50,8 @@ fn assert_usage_error(output: Output, shell: &str) {
 }
 
 #[cfg(unix)]
-fn unix_shell(shell: &Path, runtime: &Path) -> Output {
-    isolated(shell)
+fn unix_shell(sandbox: &Sandbox, shell: &Path, runtime: &Path) -> Output {
+    isolated(sandbox, shell)
         .args(["-c", "\"$1\" --version", "palladin-shell"])
         .arg(runtime)
         .output()
@@ -60,8 +59,8 @@ fn unix_shell(shell: &Path, runtime: &Path) -> Output {
 }
 
 #[cfg(unix)]
-fn unix_shell_usage_error(shell: &Path, runtime: &Path) -> Output {
-    isolated(shell)
+fn unix_shell_usage_error(sandbox: &Sandbox, shell: &Path, runtime: &Path) -> Output {
+    isolated(sandbox, shell)
         .args(["-c", "\"$1\" definitely-unknown", "palladin-shell"])
         .arg(runtime)
         .output()
@@ -70,40 +69,42 @@ fn unix_shell_usage_error(shell: &Path, runtime: &Path) -> Output {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "starts the program; off until the account directory guard is verified"]
 fn bash_and_zsh_preserve_path_quoting_stdout_and_exit_code() {
-    let (_root, runtime) = runtime_copy();
-    assert_version(unix_shell(Path::new("/bin/bash"), &runtime), "bash");
+    let (sandbox, runtime) = runtime_copy();
+    assert_version(
+        unix_shell(&sandbox, Path::new("/bin/bash"), &runtime),
+        "bash",
+    );
     assert_usage_error(
-        unix_shell_usage_error(Path::new("/bin/bash"), &runtime),
+        unix_shell_usage_error(&sandbox, Path::new("/bin/bash"), &runtime),
         "bash",
     );
 
     let zsh = Path::new("/bin/zsh");
     if zsh.exists() {
-        assert_version(unix_shell(zsh, &runtime), "zsh");
-        assert_usage_error(unix_shell_usage_error(zsh, &runtime), "zsh");
+        assert_version(unix_shell(&sandbox, zsh, &runtime), "zsh");
+        assert_usage_error(unix_shell_usage_error(&sandbox, zsh, &runtime), "zsh");
     }
 }
 
 #[cfg(windows)]
 #[test]
-#[ignore = "starts the program; off until the account directory guard is verified"]
 fn cmd_and_powershell_preserve_path_quoting_stdout_and_exit_code() {
-    let (root, runtime) = runtime_copy();
-    assert!(root.path().to_string_lossy().contains(' '));
+    let (sandbox, runtime) = runtime_copy();
+    let directory = runtime.parent().expect("directory");
+    assert!(directory.to_string_lossy().contains(' '));
     let cmd = std::env::var_os("ComSpec").unwrap_or_else(|| "cmd.exe".into());
     assert_version(
-        isolated(&cmd)
-            .current_dir(root.path())
+        isolated(&sandbox, &cmd)
+            .current_dir(directory)
             .args(["/D", "/S", "/C", ".\\palladin-runtime.exe --version"])
             .output()
             .expect("run cmd"),
         "cmd",
     );
     assert_usage_error(
-        isolated(cmd)
-            .current_dir(root.path())
+        isolated(&sandbox, cmd)
+            .current_dir(directory)
             .args([
                 "/D",
                 "/S",
@@ -116,7 +117,7 @@ fn cmd_and_powershell_preserve_path_quoting_stdout_and_exit_code() {
     );
 
     assert_version(
-        isolated("powershell.exe")
+        isolated(&sandbox, "powershell.exe")
             .env("PALLADIN_TEST_RUNTIME", &runtime)
             .args([
                 "-NoLogo",
@@ -130,7 +131,7 @@ fn cmd_and_powershell_preserve_path_quoting_stdout_and_exit_code() {
         "PowerShell",
     );
     assert_usage_error(
-        isolated("powershell.exe")
+        isolated(&sandbox, "powershell.exe")
             .env("PALLADIN_TEST_RUNTIME", &runtime)
             .args([
                 "-NoLogo",

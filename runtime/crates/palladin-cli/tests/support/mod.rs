@@ -29,12 +29,12 @@ impl Sandbox {
         self.0.path()
     }
 
-    pub fn program() -> &'static Path {
-        panic!("no test starts the program until the account directory guard is verified")
+    pub fn program(&self) -> PathBuf {
+        built_program()
     }
 
     pub fn command(&self) -> Command {
-        let mut command = Command::new(Self::program());
+        let mut command = Command::new(self.program());
         command.env_clear();
         // Programs do not start without it on Windows.
         if let Some(root) = std::env::var_os("SystemRoot") {
@@ -54,6 +54,7 @@ impl Sandbox {
     }
 }
 
+/// To look at, not to start.
 pub fn built_program() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_palladin"))
 }
