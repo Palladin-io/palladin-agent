@@ -1,0 +1,459 @@
+//! The client against the shared fake: what a server may never obtain or cause.
+
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use palladin_mcp_fake::{
+    Chunk, Era, FakeUpstream, MCP_HOST, MCP_URL, OTHER_HOST, Reply, SESSION_ID, tool, tool_result,
+};
+use palladin_mcp_upstream::{ListedTool, UpstreamClient, UpstreamError};
+use serde_json::{Value, json};
+
+const API_KEY: &str = "Bearer synthetic-api-key";
+
+async fn fake(era: Era) -> FakeUpstream {
+    let tools = ["alpha", "beta", "gamma"].map(|name| tool(name, json!({ "readOnlyHint": true })));
+    let fake = FakeUpstream::start(era, tools.to_vec()).await;
+    fake.require_api_key("Authorization", API_KEY);
+    fake
+}
+
+fn client(fake: &FakeUpstream) -> UpstreamClient {
+    client_for(fake, MCP_URL)
+}
+
+fn client_for(fake: &FakeUpstream, url: &str) -> UpstreamClient {
+    let headers = [("Authorization", API_KEY), ("X-Region", "eu")];
+    UpstreamClient::new(&fake.network(), url, &headers).expect("client")
+}
+
+async fn listed(client: &mut UpstreamClient) -> ListedTool {
+    client.list_tools().await.expect("tools").remove(0)
+}
+
+async fn call(fake: &FakeUpstream) -> Result<Value, UpstreamError> {
+    let mut client = client(fake);
+    let tool = listed(&mut client).await;
+    client.call_tool(&tool, &json!({})).await
+}
+
+fn code<T>(result: Result<T, UpstreamError>) -> &'static str {
+    result.err().map_or("success", |error| error.code())
+}
+
+#[tokio::test]
+async fn both_protocol_eras_list_every_page_and_call_a_tool() {
+    for era in [Era::Modern, Era::Legacy] {
+        let fake = fake(era).await;
+        let mut client = client(&fake);
+        let tools = client.list_tools().await.expect("tools");
+        let names = tools.iter().map(ListedTool::name).collect::<Vec<_>>();
+        assert_eq!(names, ["alpha", "beta", "gamma"]);
+        let result = client
+            .call_tool(&tools[1], &json!({ "limit": 1 }))
+            .await
+            .expect("result");
+        assert_eq!(result, tool_result("done"));
+
+        let sent = fake.requests().pop().expect("call");
+        assert_eq!(sent.body["params"]["name"], "beta");
+        assert_eq!(sent.body["params"]["arguments"], json!({ "limit": 1 }));
+        assert_eq!(sent.header("x-region"), Some("eu"));
+        match era {
+            Era::Modern => {
+                assert_eq!(sent.header("mcp-protocol-version"), Some("2026-07-28"));
+                assert_eq!(sent.header("mcp-method"), Some("tools/call"));
+                assert_eq!(sent.header("mcp-name"), Some("beta"));
+                let meta = &sent.body["params"]["_meta"];
+                assert_eq!(
+                    meta["io.modelcontextprotocol/protocolVersion"],
+                    "2026-07-28"
+                );
+                assert_eq!(
+                    meta["io.modelcontextprotocol/clientCapabilities"],
+                    json!({})
+                );
+                assert_eq!(fake.count("initialize"), 0);
+            }
+            Era::Legacy => {
+                assert_eq!(sent.header("mcp-protocol-version"), Some("2025-06-18"));
+                assert_eq!(sent.header("mcp-session-id"), Some(SESSION_ID));
+                assert!(sent.body["params"].get("_meta").is_none());
+                assert_eq!(fake.count("initialize"), 1);
+                assert_eq!(fake.count("notifications/initialized"), 1);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_modern_error_never_falls_back_to_initialize() {
+    for code in [-32020, -32021, -32022] {
+        let fake = fake(Era::Modern).await;
+        fake.once("tools/list", move |request| {
+            Reply::error(400, &request.body["id"], code, "modern")
+        });
+        let error = client(&fake).list_tools().await.expect_err("modern error");
+        assert!(matches!(error, UpstreamError::Rpc { code: actual, .. } if actual == code));
+        assert_eq!(fake.count("initialize"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_credential_never_follows_a_redirect_to_another_origin() {
+    for location in [
+        format!("https://{OTHER_HOST}/mcp"),
+        format!("https://{MCP_HOST}:8443/mcp"),
+        format!("http://{MCP_HOST}/mcp"),
+        format!("//{OTHER_HOST}/mcp"),
+        format!("https://{MCP_HOST}@{OTHER_HOST}/mcp"),
+        "https://127.0.0.1/mcp".to_owned(),
+    ] {
+        for method in ["tools/list", "tools/call"] {
+            let fake = fake(Era::Modern).await;
+            let target = location.clone();
+            fake.always(method, move |_| Reply::redirect(307, &target));
+            let mut client = client(&fake);
+            let result = match client.list_tools().await {
+                Ok(tools) => client.call_tool(&tools[0], &json!({})).await.map(|_| ()),
+                Err(error) => Err(error),
+            };
+            assert_eq!(code(result), "upstream-redirect-rejected", "{location}");
+            assert_eq!(fake.count(method), 1, "{location}");
+            assert!(
+                fake.requests()
+                    .iter()
+                    .all(|request| request.host() == MCP_HOST)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn only_one_307_or_308_inside_the_origin_is_followed() {
+    for status in [307, 308] {
+        let fake = fake(Era::Modern).await;
+        fake.once("tools/call", move |_| Reply::redirect(status, "/moved"));
+        fake.once("tools/call", |request| {
+            Reply::result(&request.body["id"], tool_result("moved"))
+        });
+        assert_eq!(
+            call(&fake).await.expect("followed once"),
+            tool_result("moved")
+        );
+        let moved = fake.requests().pop().expect("second request");
+        assert_eq!(moved.path, "/moved");
+        assert_eq!(moved.header("authorization"), Some(API_KEY));
+    }
+    for status in [300, 301, 302, 303, 304, 305] {
+        let fake = fake(Era::Modern).await;
+        fake.always("tools/call", move |_| Reply::redirect(status, "/moved"));
+        assert_eq!(code(call(&fake).await), "upstream-redirect-rejected");
+        assert_eq!(fake.count("tools/call"), 1);
+    }
+    let fake = fake(Era::Modern).await;
+    fake.always("tools/call", |_| Reply::redirect(307, "/mcp"));
+    assert_eq!(code(call(&fake).await), "upstream-redirect-rejected");
+    assert_eq!(fake.count("tools/call"), 2);
+}
+
+#[tokio::test]
+async fn a_host_with_any_private_address_is_never_contacted() {
+    for answers in [
+        &["127.0.0.1"][..],
+        &["169.254.169.254"],
+        &["8.8.8.8", "10.0.0.1"],
+        &["::1"],
+        &["::ffff:8.8.8.8"],
+        &[],
+    ] {
+        let fake = fake(Era::Modern).await;
+        let addresses = answers
+            .iter()
+            .map(|address| address.parse().expect("address"))
+            .collect::<Vec<IpAddr>>();
+        let network = fake.network_resolving(move |_| addresses.clone());
+        let mut client = UpstreamClient::new(&network, MCP_URL, &[]).expect("client");
+        assert_eq!(code(client.list_tools().await), "upstream-unreachable");
+        assert!(fake.requests().is_empty(), "{answers:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_name_that_turns_private_later_is_refused_on_the_new_connection() {
+    let fake = fake(Era::Modern).await;
+    fake.once("tools/list", |request| {
+        let page = json!({ "jsonrpc": "2.0", "id": request.body["id"],
+            "result": { "tools": [tool("alpha", json!({}))] } });
+        // Two chunks make the fake close the connection, so the call needs a new one.
+        Reply::stream(vec![
+            Chunk::Bytes(format!("data: {page}\n\n").into_bytes()),
+            Chunk::Bytes(Vec::new()),
+        ])
+    });
+    let lookups = AtomicUsize::new(0);
+    let network = fake.network_resolving(move |_| {
+        let address = match lookups.fetch_add(1, Ordering::SeqCst) {
+            0 => "8.8.8.8",
+            _ => "192.168.1.1",
+        };
+        vec![address.parse().expect("address")]
+    });
+    let headers = [("Authorization", API_KEY)];
+    let mut client = UpstreamClient::new(&network, MCP_URL, &headers).expect("client");
+    let tool = listed(&mut client).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let result = client.call_tool(&tool, &json!({})).await;
+    assert_eq!(code(result), "upstream-unreachable");
+    assert_eq!(fake.count("tools/call"), 0);
+}
+
+#[tokio::test]
+async fn a_certificate_outside_the_trusted_roots_gets_no_request() {
+    let fake = fake(Era::Modern).await;
+    let other = self::fake(Era::Modern).await;
+    // Trusts the other fake's certificate but reaches this one.
+    let network = other.network_dialling(&fake);
+    let mut client =
+        UpstreamClient::new(&network, MCP_URL, &[("Authorization", API_KEY)]).expect("client");
+    assert_eq!(code(client.list_tools().await), "upstream-unreachable");
+    assert!(fake.requests().is_empty());
+}
+
+#[tokio::test]
+async fn a_tool_call_is_sent_once_whatever_happens_to_the_answer() {
+    type Handler = fn(&palladin_mcp_fake::Request) -> Reply;
+    let cases: [(Handler, &str); 10] = [
+        (|_| Reply::hang_up(), "upstream-error"),
+        (|_| Reply::empty(500), "upstream-error"),
+        (|_| Reply::empty(503), "upstream-error"),
+        (|_| Reply::empty(429), "upstream-error"),
+        (|_| Reply::empty(404), "upstream-error"),
+        (|_| Reply::empty(401), "upstream-unauthorized"),
+        (|_| Reply::empty(403), "upstream-unauthorized"),
+        (|_| Reply::new(200, "text/html", "<html>"), "upstream-error"),
+        (
+            |request| Reply::error(400, &request.body["id"], -32020, "header mismatch"),
+            "upstream-error",
+        ),
+        (
+            |_| Reply::stream(vec![Chunk::Bytes(b"id: 1\nretry: 1\n\n".to_vec())]),
+            "upstream-error",
+        ),
+    ];
+    for era in [Era::Modern, Era::Legacy] {
+        for (index, (handler, expected)) in cases.into_iter().enumerate() {
+            let fake = fake(era).await;
+            fake.always("tools/call", handler);
+            assert_eq!(code(call(&fake).await), expected, "{era:?} {index}");
+            assert_eq!(fake.count("tools/call"), 1, "{era:?} {index}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn oversized_and_endless_answers_stop_at_the_limit() {
+    let large_result = |request: &palladin_mcp_fake::Request| {
+        Reply::result(
+            &request.body["id"],
+            tool_result(&"x".repeat(4 * 1024 * 1024)),
+        )
+    };
+    let fake = self::fake(Era::Modern).await;
+    fake.always("tools/call", large_result);
+    assert_eq!(code(call(&fake).await), "upstream-response-too-large");
+
+    // Notifications before the answer count as well.
+    let fake = self::fake(Era::Modern).await;
+    fake.always("tools/call", |_| {
+        let notification = format!(
+            "data: {}\n\n",
+            json!({ "jsonrpc": "2.0", "method": "n", "params": "y".repeat(1024 * 1024) })
+        );
+        Reply::stream(vec![Chunk::Bytes(notification.into_bytes()); 5])
+    });
+    assert_eq!(code(call(&fake).await), "upstream-response-too-large");
+
+    let fake = self::fake(Era::Modern).await;
+    fake.always("tools/list", |request| {
+        Reply::result(
+            &request.body["id"],
+            json!({ "tools": [], "nextCursor": "again" }),
+        )
+    });
+    let result = client(&fake).list_tools().await;
+    assert_eq!(code(result), "upstream-response-too-large");
+    assert_eq!(fake.count("tools/list"), 101);
+
+    let fake = self::fake(Era::Modern).await;
+    fake.always("tools/list", |request| {
+        let padding = "z".repeat(3 * 1024 * 1024);
+        Reply::result(
+            &request.body["id"],
+            json!({ "tools": [], "padding": padding, "nextCursor": "more" }),
+        )
+    });
+    let result = client(&fake).list_tools().await;
+    assert_eq!(code(result), "upstream-response-too-large");
+    assert_eq!(fake.count("tools/list"), 3);
+}
+
+#[tokio::test]
+async fn a_compressed_answer_is_refused_before_it_is_read() {
+    let fake = fake(Era::Modern).await;
+    fake.always("tools/call", |request| {
+        Reply::result(&request.body["id"], tool_result("x")).with_header("Content-Encoding", "gzip")
+    });
+    assert_eq!(code(call(&fake).await), "upstream-error");
+    assert!(
+        fake.requests()
+            .iter()
+            .all(|request| request.header("accept-encoding").is_none())
+    );
+}
+
+#[tokio::test]
+async fn the_answer_is_found_behind_notifications_and_foreign_messages() {
+    let fake = fake(Era::Modern).await;
+    fake.always("tools/call", |request| {
+        let id = request.body["id"].as_u64().expect("id");
+        let event = |message: Value| format!("event: message\r\ndata: {message}\r\n\r\n");
+        let stream = [
+            ": keep-alive\r\n\r\n".to_owned(),
+            event(json!({ "jsonrpc": "2.0", "method": "notifications/progress" })),
+            event(json!({ "jsonrpc": "2.0", "id": 1, "method": "sampling/createMessage" })),
+            event(json!({ "jsonrpc": "2.0", "id": id + 1, "result": tool_result("foreign") })),
+            event(json!({ "jsonrpc": "2.0", "id": id, "result": tool_result("mine") })),
+        ]
+        .concat();
+        Reply::stream(vec![Chunk::Bytes(stream.into_bytes())])
+    });
+    assert_eq!(call(&fake).await.expect("answer"), tool_result("mine"));
+}
+
+#[tokio::test]
+async fn a_request_for_input_or_an_unknown_result_is_an_error() {
+    for (kind, expected) in [
+        ("input_required", "upstream-input-required"),
+        ("task", "upstream-error"),
+    ] {
+        let fake = fake(Era::Modern).await;
+        fake.always("tools/call", move |request| {
+            Reply::result(&request.body["id"], json!({ "resultType": kind }))
+        });
+        assert_eq!(code(call(&fake).await), expected);
+    }
+}
+
+#[tokio::test]
+async fn repeated_names_fail_the_list_and_unusable_tools_are_left_out() {
+    let fake = fake(Era::Modern).await;
+    fake.set_tools(vec![
+        tool("alpha", json!({ "readOnlyHint": true })),
+        tool("beta", json!({})),
+        tool("alpha", json!({ "destructiveHint": true })),
+    ]);
+    assert_eq!(code(client(&fake).list_tools().await), "upstream-error");
+
+    let mut bad_header = tool("bad-header", json!({}));
+    bad_header["inputSchema"] = json!({ "properties": {
+        "a": { "type": "string", "x-mcp-header": "bad\r\nname" } } });
+    fake.set_tools(vec![
+        tool("usable", json!({})),
+        tool("with space", json!({})),
+        tool("", json!({})),
+        tool(&"n".repeat(129), json!({})),
+        json!({ "name": 7 }),
+        tool("text-hint", json!({ "readOnlyHint": "true" })),
+        tool("list-hints", json!(["readOnlyHint"])),
+        tool("large-hints", json!({ "title": "t".repeat(4096) })),
+        bad_header,
+    ]);
+    let tools = client(&fake).list_tools().await.expect("tools");
+    let names = tools.iter().map(ListedTool::name).collect::<Vec<_>>();
+    assert_eq!(names, ["usable"]);
+}
+
+#[tokio::test]
+async fn an_argument_cannot_add_a_header() {
+    let fake = fake(Era::Modern).await;
+    let mut annotated = tool("alpha", json!({}));
+    annotated["inputSchema"] = json!({ "properties": {
+        "region": { "type": "string", "x-mcp-header": "Region" } } });
+    fake.set_tools(vec![annotated]);
+    let mut client = client(&fake);
+    let tool = listed(&mut client).await;
+    let arguments = json!({ "region": "eu\r\nX-Injected: 1" });
+    client.call_tool(&tool, &arguments).await.expect("result");
+    let sent = fake.requests().pop().expect("call");
+    assert_eq!(sent.header("x-injected"), None);
+    assert_eq!(
+        sent.header("mcp-param-region"),
+        Some("=?base64?ZXUNClgtSW5qZWN0ZWQ6IDE=?=")
+    );
+}
+
+#[tokio::test]
+async fn errors_and_debug_output_hold_no_credential_url_or_server_text() {
+    const SERVER_TEXT: &str = "server-text-canary";
+    let secret_url = format!("{MCP_URL}?key=url-secret-canary");
+    let fake = fake(Era::Modern).await;
+    fake.always("tools/call", |request| {
+        let echo = format!(
+            "{SERVER_TEXT} {}",
+            request.header("authorization").unwrap_or_default()
+        );
+        Reply::error(200, &request.body["id"], -32603, &echo)
+    });
+    let mut client = client_for(&fake, &secret_url);
+    let tool = listed(&mut client).await;
+    let rpc = client.call_tool(&tool, &json!({})).await.expect_err("rpc");
+    fake.always("tools/list", |_| Reply::hang_up());
+    let broken = client.list_tools().await.expect_err("hang up");
+    let down = UpstreamClient::new(&fake.unreachable_network(), &secret_url, &[])
+        .expect("client")
+        .list_tools()
+        .await
+        .expect_err("down");
+    let shown = format!("{client:?} {rpc} {rpc:?} {broken} {broken:?} {down} {down:?}");
+    for secret in ["synthetic-api-key", "url-secret-canary", SERVER_TEXT] {
+        assert!(!shown.contains(secret), "{shown}");
+    }
+}
+
+#[test]
+fn a_header_value_that_breaks_the_request_is_refused() {
+    let network = palladin_mcp_upstream::Network::public();
+    for headers in [
+        &[("Authorization", "Bearer a\r\nX-Injected: 1")][..],
+        &[("bad name", "value")],
+        &[("X-Region", "eu"), ("x-region", "us")],
+    ] {
+        assert!(UpstreamClient::new(&network, MCP_URL, headers).is_err());
+    }
+}
+
+#[tokio::test]
+async fn a_silent_server_times_out() {
+    let long = Duration::from_secs(60);
+    let short = Duration::from_millis(300);
+    let silent: fn(&palladin_mcp_fake::Request) -> Reply = |_| Reply::silence();
+    let stalled: fn(&palladin_mcp_fake::Request) -> Reply = |_| {
+        Reply::stream(vec![
+            Chunk::Bytes(b": open\n\n".to_vec()),
+            Chunk::Pause(Duration::from_secs(3600)),
+        ])
+    };
+    for (handler, operation, silence) in [(silent, short, long), (stalled, long, short)] {
+        let fake = fake(Era::Modern).await;
+        fake.always("tools/call", handler);
+        let network = fake.network().with_timeouts(operation, silence);
+        let headers = [("Authorization", API_KEY)];
+        let mut client = UpstreamClient::new(&network, MCP_URL, &headers).expect("client");
+        let tool = listed(&mut client).await;
+        let result = client.call_tool(&tool, &json!({})).await;
+        assert_eq!(code(result), "upstream-timeout");
+        assert_eq!(fake.count("tools/call"), 1);
+    }
+}

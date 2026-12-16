@@ -1,0 +1,24 @@
+[package]
+name = "palladin-mcp-upstream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Lets tests answer DNS and dial a local fake. The address check itself cannot be turned off.
+test-support = []
+
+[dependencies]
+base64.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+palladin-mcp-fake = { path = "../palladin-mcp-fake" }

@@ -1,0 +1,684 @@
+//! A Palladin API with one Vault and one MCP server, built from the shared protocol keys. It
+//! seals real material, so the runtime under test verifies and opens everything as in
+//! production.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use palladin_core::host::ApiHost;
+use palladin_core::secret::OrganizationApiKey;
+use palladin_crypto::mcp_access::McpAccessPackage;
+use palladin_crypto::mcp_access_producer::{
+    McpAccessGrant, McpKeyEntry, SealMcpAccessInput, VaultSigner, seal_package,
+};
+use palladin_crypto::mcp_objects::{self, McpEntryScope, McpObjectContext};
+use palladin_crypto::vault_plaintext::encode_member_secret;
+use palladin_crypto::{
+    AgentEncryptionKeys, AgentSigningIdentity, AgentWrappedVaultKey, Ed25519Identity,
+    EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope,
+    HybridSigningIdentity, RecipientKeyKind, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+    SigningKeyPublication, VaultManifestV2, WrapperContext, WrapperPurpose, XChaChaVaultSuite,
+    pin_signing_key, sign_with_suite, vault_manifest_transcript,
+};
+use palladin_mcp_fake::{Reply, Request, serve_plain};
+use secrecy::{ExposeSecret, SecretBox, SecretSlice};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+const FIXTURE: &str = include_str!("../../../../contracts/mcp-access/v1/fixture.json");
+pub(super) const LABEL: &str = "analytics";
+pub(super) const EPOCH: u32 = 2;
+const MANIFEST_DOMAIN: &str = "PLDNV2SIG:VAULT-MANIFEST:";
+const VAULT_KEY_DOMAIN: &str = "PLDNV2SIG:AGENT-WRAPPED-VAULT-KEY:";
+const XCHACHA: &str = "palladin-vault-xchacha-v1";
+const VAULT_KEY: [u8; 32] = [41; 32];
+const ENTRY_KEY: [u8; 32] = [42; 32];
+const DISCOVERY_KEY: [u8; 32] = [43; 32];
+
+/// What the API currently serves. Tests change it between or during calls.
+pub(super) struct Served {
+    pub member_secret: Value,
+    pub key_entry_secret: Value,
+    pub key_revision: u64,
+    pub grant_scope: Value,
+    pub policy: Value,
+    pub auto_approve: bool,
+    pub token_state: Option<Value>,
+    pub state_revision: u64,
+    /// State key version the token state is sealed under; the package keeps version 1.
+    pub state_sealed_version: u32,
+    pub package_revision: u64,
+    pub query_limit: Option<u32>,
+    pub full: bool,
+    /// Applied to the finished access response.
+    pub tamper: Option<fn(&mut Value)>,
+    /// Answers the next requests to a path ending instead of the normal handler.
+    pub overrides: Vec<(&'static str, Reply)>,
+    pub requests: Vec<Request>,
+}
+
+pub(super) struct FakePalladin {
+    pub host: String,
+    pub served: Arc<Mutex<Served>>,
+    ids: Ids,
+}
+
+#[derive(Clone)]
+pub(super) struct Ids {
+    pub scope: McpEntryScope,
+    pub key_entry: Uuid,
+    pub grant: Uuid,
+    pub agent: Uuid,
+}
+
+pub(super) fn fixture() -> Value {
+    serde_json::from_str(FIXTURE).expect("fixture")
+}
+
+fn ids() -> Ids {
+    let fixture = fixture();
+    let id = |name: &str| Uuid::parse_str(fixture["ids"][name].as_str().expect(name)).expect(name);
+    Ids {
+        scope: McpEntryScope {
+            organization_id: id("organizationId"),
+            vault_id: id("vaultId"),
+            entry_id: id("entryId"),
+        },
+        key_entry: id("keyEntryId"),
+        grant: id("grantId"),
+        agent: id("agentId"),
+    }
+}
+
+fn hex_field(value: &Value) -> Vec<u8> {
+    hex::decode(value.as_str().expect("hex")).expect("hex")
+}
+
+fn x_wing(seed: &[u8]) -> EncryptionIdentity {
+    let mut stored = b"PLDNEK01".to_vec();
+    stored.push(17);
+    stored.extend_from_slice(b"palladin-xwing-v1");
+    stored.extend_from_slice(seed);
+    EncryptionIdentity::from_secure_storage(&stored).expect("X-Wing key")
+}
+
+fn agent_key() -> EncryptionIdentity {
+    x_wing(&hex_field(
+        &fixture()["keys"]["agentEncryption"]["privateKeyHex"],
+    ))
+}
+
+/// Opens the access reasons the Agent seals to the Vault.
+pub(super) fn vault_message_key() -> EncryptionIdentity {
+    x_wing(&[44; 32])
+}
+
+pub(super) fn agent_signing() -> AgentSigningIdentity {
+    AgentSigningIdentity::new(
+        Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519"),
+        Some(HybridSigningIdentity::from_secure_storage([7; 64].to_vec()).expect("hybrid")),
+    )
+}
+
+fn vault_signing() -> (SigningKeyPublication, SecretSlice<u8>) {
+    let key = &fixture()["keys"]["vaultSigning"]["current"];
+    (
+        serde_json::from_value(key["publication"].clone()).expect("publication"),
+        SecretSlice::from(hex_field(&key["privateKeyHex"])),
+    )
+}
+
+pub(super) fn member_secret(kind: &str) -> Value {
+    fixture()["entry"]["memberSecrets"][kind].clone()
+}
+
+pub(super) fn token_state(access_token: &str, refresh_token: &str) -> Value {
+    json!({
+        "schema": "palladin.mcp-token-state.v1",
+        "issuer": "https://auth.example.com",
+        "clientId": "https://panel.example.invalid/oauth/mcp/client.json",
+        "clientSecret": null,
+        "accessToken": access_token,
+        "accessTokenExpiresAt": null,
+        "refreshToken": refresh_token,
+        "refreshTokenExpiresAt": null,
+        "obtainedAt": "2026-12-16T11:00:00Z",
+        "scopes": ["mcp"],
+        "subject": null,
+    })
+}
+
+pub(super) fn policy(classifications: Value) -> Value {
+    json!({
+        "schema": "palladin.mcp-tool-policy.v1",
+        "autoApproveToolChanges": true,
+        "agentsCanReconnect": true,
+        "approvedCatalogRef": null,
+        "approvedToolsDigest": null,
+        "classifications": classifications,
+    })
+}
+
+impl FakePalladin {
+    /// An OAuth server with a grant for every tool.
+    pub(super) async fn start() -> Self {
+        let mut secret = member_secret("oauth");
+        secret["content"]["server"]["url"] = json!(palladin_mcp_fake::MCP_URL);
+        let ids = ids();
+        let served = Arc::new(Mutex::new(Served {
+            member_secret: secret,
+            key_entry_secret: member_secret("key"),
+            key_revision: 5,
+            grant_scope: json!({ "kind": "all" }),
+            policy: policy(json!([])),
+            auto_approve: true,
+            token_state: None,
+            state_revision: 7,
+            state_sealed_version: 1,
+            package_revision: 1,
+            query_limit: None,
+            full: false,
+            tamper: None,
+            overrides: Vec::new(),
+            requests: Vec::new(),
+        }));
+        let (state, route_ids) = (Arc::clone(&served), ids.clone());
+        let address = serve_plain(move |request| {
+            let mut served = state.lock().expect("served");
+            served.requests.push(request.clone());
+            served.answer(&route_ids, &request)
+        })
+        .await;
+        Self {
+            host: format!("http://{address}"),
+            served,
+            ids,
+        }
+    }
+
+    /// Turns the server into one with an API key in the `Authorization` header.
+    pub(super) fn use_api_key(&self, key: &str) {
+        let mut served = self.served();
+        let mut secret = member_secret("header");
+        secret["content"]["server"]["url"] = json!(palladin_mcp_fake::MCP_URL);
+        served.member_secret = secret;
+        served.key_entry_secret["content"]["value"] = json!(key);
+        served.token_state = None;
+    }
+
+    pub(super) fn served(&self) -> MutexGuard<'_, Served> {
+        self.served.lock().expect("served")
+    }
+
+    pub(super) fn ids(&self) -> &Ids {
+        &self.ids
+    }
+
+    /// Requests whose path ends with `suffix`.
+    pub(super) fn received(&self, suffix: &str) -> Vec<Request> {
+        self.served()
+            .requests
+            .iter()
+            .filter(|request| request.path.ends_with(suffix))
+            .cloned()
+            .collect()
+    }
+
+    pub(super) fn api(&self) -> palladin_api::ApiClient {
+        palladin_api::ApiClient::new(
+            ApiHost::parse(&self.host).expect("host"),
+            OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
+            &STANDARD.encode(agent_key().public_key()),
+            "fixture-host",
+            Some(palladin_api::SigningContext {
+                agent_id: self.ids.agent.to_string(),
+                identity: agent_signing(),
+            }),
+        )
+        .expect("API client")
+    }
+
+    pub(super) fn agent_keys() -> AgentEncryptionKeys {
+        AgentEncryptionKeys::new(agent_key(), None).expect("Agent keys")
+    }
+}
+
+impl Served {
+    fn answer(&mut self, ids: &Ids, request: &Request) -> Reply {
+        let path = request.path.as_str();
+        if let Some(index) = self
+            .overrides
+            .iter()
+            .position(|(suffix, _)| path.ends_with(suffix))
+        {
+            return self.overrides.remove(index).1;
+        }
+        let server = format!(
+            "/api/agent/vaults/{}/mcp-servers/{}/",
+            ids.scope.vault_id, ids.scope.entry_id
+        );
+        match path {
+            "/api/agent/vault-manifests" => Reply::json(200, &manifests(ids)),
+            "/api/agent/encryption-key" => Reply::json(
+                200,
+                &json!({
+                    "wrapperSuiteId": "palladin-xwing-v1",
+                    "keyVersion": 2,
+                    "keyFingerprint": fingerprint(&agent_key()),
+                }),
+            ),
+            _ if path.ends_with("/discovery/sync/snapshot") => synchronized(&json!({
+                "snapshotBaseSequence": "1",
+                "items": [discovery_head(ids)],
+                "nextCursor": null,
+            })),
+            _ if path.ends_with("/discovery/sync/delta") => synchronized(&json!({
+                "deltaUpperBound": "1",
+                "appliedThroughSequence": "1",
+                "items": [],
+                "continuationCursor": null,
+            })),
+            _ => match path.strip_prefix(&server) {
+                Some("access") => Reply::json(200, &self.access(ids)),
+                Some("uses") => Reply::json(200, &json!({ "queryCount": 1, "remainingUses": 1 })),
+                _ => Reply::json(404, &Value::Null),
+            },
+        }
+    }
+
+    fn access(&self, ids: &Ids) -> Value {
+        let seal = |key: &str, context: &McpObjectContext, document: &Value| {
+            let key = mcp_objects::decode_key(
+                self.member_secret["content"][key]["value"]
+                    .as_str()
+                    .expect("key"),
+            )
+            .expect("key");
+            mcp_objects::seal_object(&key, context, document.clone()).expect("object")
+        };
+        let token_state = self.token_state.as_ref().map(|state| {
+            let context = McpObjectContext::token_state(
+                ids.scope,
+                self.state_revision,
+                self.state_sealed_version,
+            );
+            seal("stateKey", &context, state)
+        });
+        let policy = seal(
+            "policyKey",
+            &McpObjectContext::tool_policy(ids.scope, 2, 1),
+            &self.policy,
+        );
+        let (package, vault_key, entries) = if self.full {
+            let (vault_key, entries) = self.full_material(ids);
+            (None, Some(vault_key), Some(entries))
+        } else {
+            (Some(self.package(ids)), None, None)
+        };
+        let mut response = json!({
+            "status": "granted",
+            "authorizationSource": if self.full { "full" } else { "mcpAccess" },
+            "grantId": ids.grant.to_string(),
+            "grantType": if self.full { "full" } else { "mcpAccess" },
+            "expiresAt": null,
+            "queryLimit": self.query_limit,
+            "queryCount": 0,
+            "mcpRevision": "3",
+            "packageRevision": package.as_ref().map(|package| package.package_revision.clone()),
+            "recheckAfter": "2026-12-16T12:05:00Z",
+            "offlineUntil": "2026-12-16T13:00:00Z",
+            "connectionState": "connected",
+            "stateRevision": token_state.as_ref().map(|_| self.state_revision.to_string()),
+            "tokenState": token_state,
+            "policyRevision": "2",
+            "policy": policy,
+            "autoApproveToolChanges": self.auto_approve,
+            "agentsCanReconnect": true,
+            "catalogRevision": "4",
+            "catalogRef": "fZzmVAiMGxWpQGIJ8_3wX73hQyHGnpuqB0_IMnGpoH8",
+            "package": package,
+            "agentWrappedVaultKey": vault_key,
+            "vaultEntries": entries,
+        });
+        if let Some(tamper) = self.tamper {
+            tamper(&mut response);
+        }
+        response
+    }
+
+    fn uses_key_entry(&self) -> bool {
+        self.member_secret["content"]["auth"]["kind"] == "header"
+    }
+
+    fn package(&self, ids: &Ids) -> McpAccessPackage {
+        let (publication, private_key) = vault_signing();
+        let signer = VaultSigner {
+            publication: &publication,
+            private_key: private_key.expose_secret(),
+        };
+        let key_entry = self.uses_key_entry().then(|| McpKeyEntry {
+            entry_id: ids.key_entry,
+            entry_revision: self.key_revision,
+            encoded_member_secret: encode_member_secret(&self.key_entry_secret).expect("key"),
+        });
+        let encoded = encode_member_secret(&self.member_secret).expect("member secret");
+        let grant = McpAccessGrant {
+            entry: ids.scope,
+            mcp_revision: 3,
+            grant_id: ids.grant,
+            agent_id: ids.agent,
+            agent_access_epoch: EPOCH,
+            recipient_key_version: 2,
+            recipient_public_key: agent_key().recipient_public_key(),
+        };
+        let input = SealMcpAccessInput {
+            grant: &grant,
+            encoded_member_secret: &encoded,
+            key_entry: key_entry.as_ref(),
+            scope: &self.grant_scope,
+        };
+        seal_package(&input, &signer, self.package_revision).expect("package")
+    }
+
+    fn full_material(&self, ids: &Ids) -> (Value, Value) {
+        let mut entries = vec![sealed_entry(
+            ids,
+            ids.scope.entry_id,
+            3,
+            "callOnly",
+            &self.member_secret,
+        )];
+        if self.uses_key_entry() {
+            entries.push(sealed_entry(
+                ids,
+                ids.key_entry,
+                self.key_revision,
+                "standard",
+                &self.key_entry_secret,
+            ));
+        }
+        (wrapped_vault_key(ids), Value::Array(entries))
+    }
+}
+
+fn synchronized(body: &Value) -> Reply {
+    Reply::json(200, body)
+        .with_header("X-Palladin-Vault-Protocol", "2")
+        .with_header("X-Palladin-Sync-Policy", "1")
+        .with_header("Content-Encoding", "identity")
+}
+
+fn fingerprint(key: &EncryptionIdentity) -> String {
+    URL_SAFE_NO_PAD.encode(key.fingerprint(RecipientKeyKind::AgentEncryption))
+}
+
+fn envelope_scope(
+    ids: &Ids,
+    entry: Option<Uuid>,
+    grant: Option<Uuid>,
+    agent: bool,
+) -> EnvelopeScope {
+    EnvelopeScope {
+        organization_id: ids.scope.organization_id.into_bytes(),
+        vault_id: ids.scope.vault_id.into_bytes(),
+        entry_id: entry.map(Uuid::into_bytes),
+        grant_or_request_id: grant.map(Uuid::into_bytes),
+        agent_id: agent.then(|| ids.agent.into_bytes()),
+        member_id: None,
+    }
+}
+
+/// Wraps a key to the Agent; the second value is the HTTP form.
+fn wrap_to_agent(
+    ids: &Ids,
+    purpose: WrapperPurpose,
+    name: &str,
+    grant: Option<Uuid>,
+    revision: u64,
+    key: [u8; 32],
+) -> (Vec<u8>, Value) {
+    let agent = agent_key();
+    let context = WrapperContext {
+        protocol_version: 2,
+        wrapper_suite_id: "palladin-xwing-v1".to_owned(),
+        purpose,
+        scope: envelope_scope(ids, None, grant, true),
+        resource_revision: revision,
+        wrapped_key_version: 1,
+        member_key_generation: None,
+        recipient_key_kind: RecipientKeyKind::AgentEncryption,
+        recipient_key_version: 2,
+        recipient_fingerprint: agent.fingerprint(RecipientKeyKind::AgentEncryption),
+        parent_descriptor_hash: None,
+    };
+    let sealed = context
+        .seal(
+            &SecretBox::new(Box::new(key)),
+            &agent.recipient_public_key(),
+        )
+        .expect("wrapper")
+        .as_bytes()
+        .to_vec();
+    let mut scope = json!({
+        "organizationId": ids.scope.organization_id.to_string(),
+        "vaultId": ids.scope.vault_id.to_string(),
+        "agentId": ids.agent.to_string(),
+    });
+    if let Some(grant) = grant {
+        scope["grantOrRequestId"] = json!(grant.to_string());
+    }
+    let wire = json!({
+        "descriptor": {
+            "protocolVersion": 2,
+            "wrapperSuiteId": "palladin-xwing-v1",
+            "purpose": name,
+            "scope": scope,
+            "resourceRevision": revision.to_string(),
+            "wrappedKeyVersion": 1,
+            "recipientKeyKind": "agentEncryption",
+            "recipientKeyVersion": 2,
+            "recipientFingerprint": fingerprint(&agent),
+        },
+        "encodedSealedKeyPackage": URL_SAFE_NO_PAD.encode(&sealed),
+    });
+    (sealed, wire)
+}
+
+fn manifests(ids: &Ids) -> Value {
+    let (sealed, wrapped) = wrap_to_agent(
+        ids,
+        WrapperPurpose::AgentVdk,
+        "agentVaultDiscoveryKey",
+        None,
+        1,
+        DISCOVERY_KEY,
+    );
+    let digest = Sha256::new()
+        .chain_update(b"PLDNV2DG:AGENT-WRAPPED-VDK:")
+        .chain_update(2_u16.to_be_bytes())
+        .chain_update(&sealed)
+        .finalize();
+    let (publication, private_key) = vault_signing();
+    let signing = agent_signing();
+    let agent = signing.hybrid().expect("hybrid").publication();
+    let message_key = vault_message_key();
+    let mut manifest = VaultManifestV2 {
+        protocol_version: 2,
+        crypto_suite_id: XCHACHA.to_owned(),
+        wrapper_suite_id: "palladin-xwing-v1".to_owned(),
+        signature_suite_id: SIGNATURE_SUITE_ED25519_MLDSA65_V1.to_owned(),
+        organization_id: ids.scope.organization_id.to_string(),
+        vault_id: ids.scope.vault_id.to_string(),
+        agent_id: ids.agent.to_string(),
+        agent_x25519_fingerprint: fingerprint(&agent_key()),
+        agent_ed25519_fingerprint: None,
+        agent_signing_key_suite_id: Some(agent.signature_suite_id.clone()),
+        agent_signing_key_version: Some(agent.key_version),
+        agent_signing_key_fingerprint: Some(pin_signing_key(&agent).expect("pin").fingerprint),
+        vault_signing_public_key: publication.public_key.clone(),
+        vault_signing_key_fingerprint: pin_signing_key(&publication).expect("pin").fingerprint,
+        manifest_signing_key_version: publication.key_version,
+        vault_agent_message_public_key: URL_SAFE_NO_PAD.encode(message_key.public_key()),
+        vault_agent_message_key_fingerprint: URL_SAFE_NO_PAD
+            .encode(message_key.fingerprint(RecipientKeyKind::VaultAgentMessage)),
+        vault_agent_message_key_suite_id: Some("palladin-xwing-v1".to_owned()),
+        agent_message_key_version: 1,
+        vdk_version: 1,
+        agent_wrapped_vdk_digest: URL_SAFE_NO_PAD.encode(digest),
+        manifest_revision: "1".to_owned(),
+        issued_at: "2026-12-16T00:00:00Z".to_owned(),
+        minimum_agent_runtime_protocol: 2,
+        signature: String::new(),
+    };
+    manifest.signature = sign_with_suite(
+        &publication.signature_suite_id,
+        &private_key,
+        MANIFEST_DOMAIN,
+        &vault_manifest_transcript(&manifest).expect("transcript"),
+    )
+    .expect("signature");
+    json!({
+        "agentAccessEpoch": EPOCH,
+        "items": [{
+            "envelope": {
+                "protocolVersion": 2,
+                "organizationId": ids.scope.organization_id.to_string(),
+                "vaultId": ids.scope.vault_id.to_string(),
+                "agentId": ids.agent.to_string(),
+                "vdkVersion": 1,
+                "wrappedVdk": wrapped,
+                "manifestRevision": "1",
+                "manifestSignature": manifest.signature,
+            },
+            "manifest": manifest,
+        }],
+    })
+}
+
+/// Seals `plaintext` and returns the HTTP envelope.
+fn seal_envelope(
+    ids: &Ids,
+    entry: Uuid,
+    key: &[u8],
+    plaintext: &[u8],
+    (purpose, name): (EnvelopePurpose, &str),
+    revision: u64,
+    (binding, wire_binding): (EnvelopeBinding, Value),
+) -> Value {
+    let descriptor = EnvelopeDescriptor {
+        protocol_version: 2,
+        crypto_suite_id: XCHACHA.to_owned(),
+        purpose,
+        scope: envelope_scope(ids, Some(entry), None, false),
+        resource_revision: revision,
+        key_version: 1,
+        member_key_generation: Some(1),
+        binding,
+    };
+    let key = XChaChaVaultSuite::derive_key(key, &descriptor).expect("key");
+    let aad = descriptor.canonical_aad().expect("AAD");
+    let payload = XChaChaVaultSuite::seal(&key, plaintext, &aad).expect("seal");
+    json!({
+        "descriptor": {
+            "protocolVersion": 2,
+            "cryptoSuiteId": XCHACHA,
+            "purpose": name,
+            "scope": {
+                "organizationId": ids.scope.organization_id.to_string(),
+                "vaultId": ids.scope.vault_id.to_string(),
+                "entryId": entry.to_string(),
+            },
+            "resourceRevision": revision.to_string(),
+            "keyVersion": 1,
+            "memberKeyGeneration": 1,
+            "binding": wire_binding,
+        },
+        "encodedSuitePayload": URL_SAFE_NO_PAD.encode(payload.as_bytes()),
+    })
+}
+
+fn discovery_head(ids: &Ids) -> Value {
+    let mut document = fixture()["entry"]["agentDiscovery"]["oauth"].clone();
+    document["agentLabel"] = json!(LABEL);
+    json!({
+        "kind": "head",
+        "entryId": ids.scope.entry_id.to_string(),
+        "agentDiscoveryRevision": "3",
+        "agentDiscovery": seal_envelope(
+            ids,
+            ids.scope.entry_id,
+            &DISCOVERY_KEY,
+            document.to_string().as_bytes(),
+            (EnvelopePurpose::AgentDiscovery, "agentDiscovery"),
+            3,
+            (EnvelopeBinding::None, json!({})),
+        ),
+    })
+}
+
+fn sealed_entry(ids: &Ids, entry: Uuid, revision: u64, policy: &str, secret: &Value) -> Value {
+    json!({
+        "entryId": entry.to_string(),
+        "entryRevision": revision.to_string(),
+        "deliveryPolicy": policy,
+        "entryKey": seal_envelope(
+            ids,
+            entry,
+            &VAULT_KEY,
+            &ENTRY_KEY,
+            (EnvelopePurpose::EntryDekByVaultKey, "entryDekByVaultKey"),
+            1,
+            (
+                EnvelopeBinding::VaultKey { wrapping_vault_key_version: 1 },
+                json!({ "wrappingVaultKeyVersion": 1 }),
+            ),
+        ),
+        "memberSecret": seal_envelope(
+            ids,
+            entry,
+            &ENTRY_KEY,
+            &encode_member_secret(secret).expect("member secret"),
+            (EnvelopePurpose::MemberSecret, "memberSecret"),
+            revision,
+            (EnvelopeBinding::MemberSecret { operation: 2 }, json!({ "operation": "updated" })),
+        ),
+    })
+}
+
+fn wrapped_vault_key(ids: &Ids) -> Value {
+    let (publication, private_key) = vault_signing();
+    let (_, wrapped) = wrap_to_agent(
+        ids,
+        WrapperPurpose::AgentVaultKey,
+        "agentVaultKey",
+        Some(ids.grant),
+        u64::from(EPOCH),
+        VAULT_KEY,
+    );
+    let mut value = json!({
+        "wrappedVaultKey": wrapped,
+        "vaultSigningKeyVersion": publication.key_version,
+        "vaultSigningKeyFingerprint": pin_signing_key(&publication).expect("pin").fingerprint,
+        "signatureSuiteId": publication.signature_suite_id,
+        "producerSignature": "",
+    });
+    let unsigned: AgentWrappedVaultKey =
+        serde_json::from_value(value.clone()).expect("wrapped Vault key");
+    let transcript = [
+        VAULT_KEY_DOMAIN.as_bytes(),
+        &2_u16.to_be_bytes(),
+        &unsigned.producer_canonical().expect("canonical"),
+    ]
+    .concat();
+    let signature = sign_with_suite(
+        &publication.signature_suite_id,
+        &private_key,
+        VAULT_KEY_DOMAIN,
+        &transcript,
+    )
+    .expect("signature");
+    value["producerSignature"] = json!(signature);
+    value
+}

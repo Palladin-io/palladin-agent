@@ -506,6 +506,24 @@ pub enum McpCommand {
         #[arg(long, default_value = "https://api.palladin.io")]
         host: String,
     },
+    /// Call one tool of an MCP server stored in Palladin. The server's credential is never shown.
+    Call(McpCallArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpCallArgs {
+    /// Entry ID or label of the MCP server, as shown by search.
+    pub server: String,
+    pub tool: String,
+    /// Tool arguments as one JSON object.
+    #[arg(long, value_name = "JSON", conflicts_with = "arguments_stdin")]
+    pub arguments: Option<String>,
+    /// Read the tool arguments from redirected standard input.
+    #[arg(long)]
+    pub arguments_stdin: bool,
+    /// Print the complete tool result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 fn parse_browser_session(value: &str) -> Result<String, String> {

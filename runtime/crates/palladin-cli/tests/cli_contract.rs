@@ -9,13 +9,14 @@ use palladin_api::{
 use palladin_cli::args::{Cli, Commands};
 use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_list,
-    render_connect, render_init, render_legacy_cleanup, render_legacy_cutover,
-    render_profile_created, render_report_stale, render_search_human, render_security_upgrade,
-    render_status,
+    render_connect, render_init, render_legacy_cleanup, render_legacy_cutover, render_mcp_failure,
+    render_mcp_result, render_profile_created, render_report_stale, render_search_human,
+    render_security_upgrade, render_status,
 };
 use palladin_cli::{CreatedProfile, LegacyCleanupOutcome, LegacyCutoverOutcome};
 use palladin_core::public_store::{PUBLIC_SCHEMA_VERSION, PublicAgentEntry, PublicRegistry};
 use palladin_credential::access::{access_message, exit_code_for_access};
+use palladin_runtime::McpFailure;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -227,6 +228,77 @@ fn submission_contract_extension_is_additive_and_never_emits_secrets() {
         assert!(
             !case.secret_output,
             "submission commands never emit secrets"
+        );
+    }
+}
+
+#[test]
+fn mcp_contract_extension_is_additive_and_never_emits_secrets() {
+    let extension: CliContractExtension =
+        serde_json::from_str(include_str!("../../../contracts/cli/v1.3/cli.json"))
+            .expect("MCP CLI contract extension");
+    assert_eq!(extension.contract, "native-cli-v2");
+    assert_eq!(extension.version, "1.3.0");
+    assert_eq!(extension.compatibility_base, "../v1.2/cli.json");
+    for case in extension.additional_commands {
+        let argv = std::iter::once("palladin".to_owned()).chain(case.argv);
+        let parsed = Cli::try_parse_from(argv)
+            .unwrap_or_else(|error| panic!("contract case {} did not parse: {error}", case.name));
+        assert_eq!(command_name(&parsed.command), case.name);
+        assert!(!case.secret_output, "MCP commands never emit secrets");
+    }
+    let both = ["--arguments", "{}", "--arguments-stdin"];
+    let argv = ["palladin", "mcp", "call", "analytics", "query"];
+    assert!(Cli::try_parse_from(argv.into_iter().chain(both)).is_err());
+}
+
+#[test]
+fn mcp_results_keep_text_and_lose_terminal_sequences() {
+    let result = serde_json::json!({ "content": [
+        { "type": "text", "text": "a\tb\r\n\u{1b}[2Jc" },
+        { "type": "image", "data": "AA==", "mimeType": "image/png" },
+    ] });
+    let text = render_mcp_result(&result, false);
+    assert_eq!(text.exit_code, 0);
+    assert!(
+        text.stdout.starts_with("a\tb\n\u{fffd}[2Jc\n{"),
+        "{}",
+        text.stdout
+    );
+    assert!(text.stdout.contains("image/png"));
+    let json = render_mcp_result(&result, true).stdout;
+    assert!(!json.contains('\u{1b}'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).expect("JSON"),
+        result
+    );
+
+    let structured = serde_json::json!({ "content": [], "structuredContent": { "rows": 2 } });
+    assert_eq!(
+        render_mcp_result(&structured, false).stdout,
+        "{\"rows\":2}\n"
+    );
+    let failed = serde_json::json!({ "content": [], "isError": true });
+    assert_eq!(render_mcp_result(&failed, true).exit_code, 1);
+}
+
+#[test]
+fn mcp_failures_name_their_code_on_standard_error() {
+    for (code, exit_code) in [
+        ("not-granted", 77),
+        ("outside-scope", 77),
+        ("palladin-unreachable", 75),
+        ("upstream-timeout", 1),
+    ] {
+        let output = render_mcp_failure(&McpFailure {
+            code,
+            message: "server said \u{1b}[31mred".to_owned(),
+        });
+        assert_eq!(output.exit_code, exit_code);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!("Error: server said \u{fffd}[31mred ({code})\n")
         );
     }
 }

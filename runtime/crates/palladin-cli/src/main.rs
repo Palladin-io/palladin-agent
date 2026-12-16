@@ -9,8 +9,8 @@ use palladin_api::{CredentialMethod, ReportCredentialStaleInput, StaleReasonCode
 use palladin_browser_bridge::{InjectionFormDefinition, ProviderId};
 use palladin_cli::args::{
     AgentsCommand, BrowserCommand, CharacterClassArg, Cli, Commands, ConnectArgs, ExecArgs,
-    GetArgs, InjectArgs, McpCommand, PairAgentArgs, ProgressArg, ReportStaleArgs, SearchArgs,
-    SecurityCommand, StaleCodeArg, SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
+    GetArgs, InjectArgs, McpCallArgs, McpCommand, PairAgentArgs, ProgressArg, ReportStaleArgs,
+    SearchArgs, SecurityCommand, StaleCodeArg, SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
 };
 use palladin_cli::browser::{
     BrowserInstallError, HostKeyProtection, install_manifest, manifest_status, remove_manifest,
@@ -19,8 +19,9 @@ use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_action,
     render_agent_list, render_approver_retrust, render_connect, render_encryption_key_migration,
     render_init, render_legacy_cleanup, render_legacy_cutover, render_live_flow,
-    render_profile_created, render_report_stale, render_search_human, render_security_upgrade,
-    render_status, render_submission_result, render_submission_status,
+    render_mcp_failure, render_mcp_result, render_profile_created, render_report_stale,
+    render_search_human, render_security_upgrade, render_status, render_submission_result,
+    render_submission_status,
 };
 use palladin_cli::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome, CredentialExecRequest,
@@ -58,9 +59,10 @@ use palladin_platform::secure_store::{
     SecretStore, StoreError, storage_tier_description,
 };
 use palladin_runtime::{
-    BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, OperationConnection,
-    OperationDescriptor, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
-    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, open_system_browser,
+    BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpCallOutcome,
+    McpCallRequest, OperationConnection, OperationDescriptor, SubmissionHint, SubmissionNotSaved,
+    SubmissionRequest, SubmissionRequestTarget, SubmissionResult, SubmissionSecret,
+    open_system_browser,
 };
 #[cfg(windows)]
 use palladin_windows_broker::BrokerSecretStore;
@@ -837,6 +839,7 @@ async fn mcp(
     command: McpCommand,
 ) -> ExitCode {
     match command {
+        McpCommand::Call(args) => mcp_call(&service, profile.as_deref(), args).await,
         McpCommand::Serve { host } => {
             #[cfg(target_os = "linux")]
             let authenticated_broker = match hardened_linux_worker_root() {
@@ -876,6 +879,51 @@ async fn mcp(
                 Err(error) => fail(&error.to_string()),
             }
         }
+    }
+}
+
+async fn mcp_call(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    args: McpCallArgs,
+) -> ExitCode {
+    let arguments = match read_tool_arguments(args.arguments, args.arguments_stdin) {
+        Ok(arguments) => arguments,
+        Err(error) => return fail(&error),
+    };
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let descriptor = OperationDescriptor::McpCall {
+        surface: InvocationSurface::Cli,
+        server: args.server.clone(),
+        tool: args.tool.clone(),
+        arguments_digest: Sha256::digest(arguments.to_string()).into(),
+    };
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let request = McpCallRequest {
+        server: &args.server,
+        tool: &args.tool,
+        arguments: &arguments,
+    };
+    match session
+        .call_mcp_tool(request, &signal_cancellation_token())
+        .await
+    {
+        Ok(McpCallOutcome::Completed(result)) => emit_output(render_mcp_result(&result, args.json)),
+        Ok(McpCallOutcome::Failed(failure)) => emit_output(render_mcp_failure(&failure)),
+        Err(error) => fail(&error.to_string()),
     }
 }
 
@@ -2357,6 +2405,33 @@ fn read_script_parameters(from_stdin: bool) -> Result<ScriptExecutionParameters,
     }
     ScriptExecutionParameters::from_json_slice(&input)
         .map_err(|_| "Script parameters must be one JSON object".to_owned())
+}
+
+fn read_tool_arguments(
+    argument: Option<String>,
+    from_stdin: bool,
+) -> Result<serde_json::Value, String> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let text = if from_stdin {
+        if io::stdin().is_terminal() {
+            return Err("--arguments-stdin requires redirected standard input".to_owned());
+        }
+        let mut input = String::new();
+        io::stdin()
+            .lock()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut input)
+            .map_err(|_| "could not read tool arguments from standard input".to_owned())?;
+        if input.len() as u64 > MAX_BYTES {
+            return Err("tool arguments exceed the 1 MiB limit".to_owned());
+        }
+        input
+    } else {
+        argument.unwrap_or_else(|| "{}".to_owned())
+    };
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+        .map(serde_json::Value::Object)
+        .map_err(|_| "tool arguments must be one JSON object".to_owned())
 }
 
 fn argv_contains_api_key() -> bool {

@@ -24,6 +24,9 @@ const SIGN_IN_DISCOVERY_FIELD_ID: &str = "signIn";
 // AgentDiscovery ciphertext is capped at 16 KiB by AadProfile in
 // palladin-crypto/vault_v2.rs; subtract the XChaCha20-Poly1305 tag.
 const MAX_SIGN_IN_COLLECTION_BYTES: usize = 16 * 1024 - 16;
+const MCP_ENTRY_TYPE: &str = "mcp";
+const MCP_HOST_FIELD_ID: &str = "mcp.host";
+const MCP_CATALOG_KEY_FIELD_ID: &str = "mcp.catalogKey";
 const SIGN_IN_SCHEMA: &str = "palladin.signin.v1";
 const SIGN_IN_PROVIDERS: [&str; 5] = ["google", "apple", "microsoft", "github", "facebook"];
 
@@ -114,8 +117,9 @@ impl DiscoveryPlaintext {
         if self.schema != "palladin.agent-discovery.v1"
             || self.agent_label.trim().is_empty()
             || self.agent_label.len() > 512
-            || !matches!(self.entry_type.as_str(), "key" | "credential" | "script")
-            || self.capabilities.is_empty()
+            || !is_known_entry_type(&self.entry_type)
+            || (self.capabilities.is_empty() && self.entry_type != MCP_ENTRY_TYPE)
+            || (self.entry_type == MCP_ENTRY_TYPE && !self.is_mcp_server())
             || self.capabilities.len() > 3
             || self.capabilities.iter().any(|capability| {
                 !matches!(capability.as_str(), "get" | "exec" | "inject")
@@ -139,6 +143,29 @@ impl DiscoveryPlaintext {
             return Err(RuntimeError::InvalidDiscoveryPayload);
         }
         Ok(())
+    }
+
+    /// `AgentDiscovery` of an MCP server: no capability and exactly these fields in this order.
+    fn is_mcp_server(&self) -> bool {
+        let fields = self
+            .fields
+            .iter()
+            .map(|field| (field.id.as_str(), field.value.as_str()))
+            .collect::<Vec<_>>();
+        let fields = match fields.as_slice() {
+            [("description", text), fields @ ..] if !text.is_empty() => fields,
+            fields => fields,
+        };
+        self.capabilities.is_empty()
+            && matches!(
+                fields,
+                [
+                    ("mcp.authKind", "oauth" | "header"),
+                    (MCP_CATALOG_KEY_FIELD_ID, key),
+                    (MCP_HOST_FIELD_ID, host),
+                ] if !host.is_empty()
+                    && URL_SAFE_NO_PAD.decode(key).is_ok_and(|key| key.len() == 32)
+            )
     }
 }
 
@@ -361,7 +388,7 @@ impl LocalDiscoveryIndex {
             let url_domain = entry
                 .approved_fields
                 .iter()
-                .find(|field| field.label == "credential.urlDomain")
+                .find(|field| is_url_domain_field(&field.label))
                 .map(|field| field.value.clone());
             let searchable = searchable_text(&entry.label, &entry.approved_fields);
             let indexed = IndexedEntry {
@@ -541,10 +568,21 @@ impl LocalDiscoveryIndex {
         mut plaintext: DiscoveryPlaintext,
     ) -> Result<(), RuntimeError> {
         plaintext.validate()?;
+        // A key: it must not reach search results, the search text or the cache.
+        if plaintext.entry_type == MCP_ENTRY_TYPE {
+            for field in &mut plaintext.fields {
+                if field.id == MCP_CATALOG_KEY_FIELD_ID {
+                    field.value.zeroize();
+                }
+            }
+            plaintext
+                .fields
+                .retain(|field| field.id != MCP_CATALOG_KEY_FIELD_ID);
+        }
         let url_domain = plaintext
             .fields
             .iter()
-            .find(|field| field.id == "credential.urlDomain")
+            .find(|field| is_url_domain_field(&field.id))
             .map(|field| field.value.clone());
         let approved_fields = std::mem::take(&mut plaintext.fields)
             .into_iter()
@@ -748,6 +786,28 @@ impl LocalDiscoveryIndex {
             .map(|entry| entry.entry_type.as_str())
     }
 
+    /// The `(vault, entry)` of the MCP server an Agent names by Entry ID or exact label.
+    pub(crate) fn mcp_server(&self, reference: &str) -> Result<(String, String), RuntimeError> {
+        let servers = |matches: &dyn Fn(&IndexedEntry) -> bool| {
+            self.entries
+                .values()
+                .filter(|entry| entry.entry_type == MCP_ENTRY_TYPE && matches(entry))
+                .map(|entry| (entry.vault_id.clone(), entry.entry_id.clone()))
+                .collect::<Vec<_>>()
+        };
+        let mut found = match Uuid::try_parse(reference) {
+            Ok(id) => servers(&|entry| entry.entry_id == id.to_string()),
+            Err(_) => servers(&|entry| entry.label == reference),
+        };
+        match found.len() {
+            0 => Err(RuntimeError::McpServerNotFound),
+            1 => Ok(found.remove(0)),
+            _ => Err(RuntimeError::AmbiguousMcpServer(
+                found.into_iter().map(|(_, entry_id)| entry_id).collect(),
+            )),
+        }
+    }
+
     fn encode_cursor(
         &self,
         key: &(String, String),
@@ -802,6 +862,14 @@ impl LocalDiscoveryIndex {
     }
 }
 
+fn is_known_entry_type(name: &str) -> bool {
+    matches!(name, "key" | "credential" | "script" | MCP_ENTRY_TYPE)
+}
+
+fn is_url_domain_field(id: &str) -> bool {
+    matches!(id, "credential.urlDomain" | MCP_HOST_FIELD_ID)
+}
+
 fn discovery_field_limit(id: &str) -> usize {
     if id == "signInMethods" {
         MAX_SIGN_IN_COLLECTION_BYTES
@@ -818,7 +886,7 @@ fn valid_cache_entry(entry: &DurableIndexedEntry) -> bool {
     valid_cache_text(&entry.vault_id, 256)
         && valid_cache_text(&entry.entry_id, 256)
         && valid_cache_text(&entry.label, 512)
-        && matches!(entry.entry_type.as_str(), "key" | "credential" | "script")
+        && is_known_entry_type(&entry.entry_type)
         && (entry.entry_type == "script" || entry.script_execution.is_none())
         && entry
             .script_execution
@@ -1017,6 +1085,115 @@ mod tests {
 
     fn envelope_digest(revision: u8) -> [u8; 32] {
         [revision; 32]
+    }
+
+    fn mcp_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../../contracts/mcp-access/v1/fixture.json"
+        ))
+        .expect("MCP fixture")
+    }
+
+    fn mcp_server(label: &str) -> DiscoveryPlaintext {
+        let mut document = mcp_fixture()["entry"]["agentDiscovery"]["described"].clone();
+        document["agentLabel"] = json!(label);
+        serde_json::from_value(document).expect("discovery")
+    }
+
+    #[test]
+    fn mcp_discovery_follows_the_shared_vectors() {
+        let fixture = mcp_fixture();
+        for name in ["oauth", "described"] {
+            let document = fixture["entry"]["agentDiscovery"][name].clone();
+            let plaintext: DiscoveryPlaintext = serde_json::from_value(document).expect(name);
+            assert!(plaintext.validate().is_ok(), "{name}");
+        }
+        for vector in fixture["entry"]["discoveryNegative"]
+            .as_array()
+            .expect("vectors")
+        {
+            let rejected = serde_json::from_value::<DiscoveryPlaintext>(vector["document"].clone())
+                .map_or(true, |plaintext| plaintext.validate().is_err());
+            assert!(rejected, "{}", vector["name"]);
+        }
+    }
+
+    #[test]
+    fn an_mcp_catalog_key_is_dropped_before_search_and_cache() {
+        let document = mcp_fixture()["entry"]["agentDiscovery"]["oauth"].clone();
+        let key = document["fields"][1]["value"]
+            .as_str()
+            .expect("key")
+            .to_owned();
+        let mut index = LocalDiscoveryIndex::new();
+        index.scope_to_identity("profile-a", "agent-a");
+        index.prepare_vault("vault-a", 1);
+        index
+            .upsert(
+                "vault-a",
+                "server",
+                1,
+                envelope_digest(1),
+                mcp_server("analytics"),
+            )
+            .expect("upsert");
+        let found = index.search("analytics", None, None).expect("search").items;
+        assert_eq!(found[0].url_domain.as_deref(), Some("mcp.example.com"));
+        assert!(!serde_json::to_string(&found).expect("JSON").contains(&key));
+        for hidden in [key.as_str(), "mcp.catalogkey"] {
+            assert!(
+                index
+                    .search(hidden, None, None)
+                    .expect("search")
+                    .items
+                    .is_empty()
+            );
+        }
+        let cache = index.encode_durable_cache().expect("cache");
+        assert!(!String::from_utf8_lossy(&cache).contains(&key));
+        let restored = LocalDiscoveryIndex::decode_durable_cache(&cache, "profile-a", "agent-a")
+            .expect("restored");
+        assert!(restored.mcp_server("analytics").is_ok());
+    }
+
+    #[test]
+    fn an_mcp_server_is_named_by_entry_id_or_unambiguous_label() {
+        const FIRST: &str = "11111111-1111-4111-8111-111111111111";
+        const SECOND: &str = "22222222-2222-4222-8222-222222222222";
+        const ACCOUNT: &str = "33333333-3333-4333-8333-333333333333";
+        let mut index = LocalDiscoveryIndex::new();
+        let mut add = |vault: &str, entry: &str, plaintext| {
+            index
+                .upsert(vault, entry, 1, envelope_digest(1), plaintext)
+                .expect("upsert");
+        };
+        add("vault-a", FIRST, mcp_server("analytics"));
+        add("vault-b", ACCOUNT, account("billing", "alice"));
+        assert_eq!(
+            index.mcp_server("analytics").expect("label"),
+            ("vault-a".to_owned(), FIRST.to_owned())
+        );
+        assert!(index.mcp_server(&FIRST.to_uppercase()).is_ok());
+        for other in ["billing", ACCOUNT, "Analytics", "analytic", SECOND] {
+            assert!(matches!(
+                index.mcp_server(other),
+                Err(crate::RuntimeError::McpServerNotFound)
+            ));
+        }
+        index
+            .upsert(
+                "vault-b",
+                SECOND,
+                1,
+                envelope_digest(1),
+                mcp_server("analytics"),
+            )
+            .expect("upsert");
+        let error = index
+            .mcp_server("analytics")
+            .expect_err("ambiguous")
+            .to_string();
+        assert!(error.contains(FIRST) && error.contains(SECOND), "{error}");
     }
 
     #[test]

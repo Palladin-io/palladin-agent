@@ -1,0 +1,218 @@
+//! Agent endpoints of one MCP server Entry (`mcp-access/v1`, contract section 2.5).
+
+use palladin_crypto::mcp_access::McpAccessPackage;
+use palladin_crypto::mcp_objects::McpObjectEnvelope;
+use palladin_crypto::{AgentWrappedVaultKey, MemberSecretEnvelope, VaultEntryKeyEnvelope};
+use reqwest::header::RETRY_AFTER;
+use reqwest::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use super::{ApiClient, ApiError, encode_component, read_bounded_response_with_limit};
+
+const MAX_MCP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+/// The limiter's window is one minute; a longer wait would only park the queue.
+const MAX_RETRY_AFTER_SECONDS: u64 = 300;
+
+/// Why Palladin refused an MCP request.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum McpRejection {
+    #[error("the MCP server Entry does not exist or is not available to this Agent")]
+    NotFound,
+    #[error("this Agent has no active access to the MCP server")]
+    NotGranted,
+    #[error("the active grant does not allow calling MCP tools")]
+    MethodNotAllowed,
+    #[error("the grant for this MCP server has expired")]
+    Expired,
+    #[error("the grant for this MCP server has no remaining uses")]
+    GrantExhausted,
+    #[error("more than one active grant covers this MCP server; ask a member to keep one")]
+    OverlappingGrants,
+    #[error("the access package is out of date; a member must refresh it in Palladin")]
+    InvalidPackage,
+    #[error("Palladin limits how often this Agent may ask; try again in {retry_after_seconds} s")]
+    RateLimited { retry_after_seconds: u64 },
+}
+
+impl McpRejection {
+    /// Only a decision of the endpoint has a code. A 429 without one is the request limiter.
+    fn parse(status: StatusCode, code: Option<&str>, retry_after_seconds: u64) -> Option<Self> {
+        Some(match (status, code) {
+            (StatusCode::NOT_FOUND, None) => Self::NotFound,
+            (StatusCode::TOO_MANY_REQUESTS, None) => Self::RateLimited {
+                retry_after_seconds,
+            },
+            (_, Some("not-granted")) => Self::NotGranted,
+            (_, Some("method-not-allowed")) => Self::MethodNotAllowed,
+            (_, Some("expired")) => Self::Expired,
+            (_, Some("grant-exhausted")) => Self::GrantExhausted,
+            (_, Some("overlapping-grants")) => Self::OverlappingGrants,
+            (_, Some("invalid-package")) => Self::InvalidPackage,
+            _ => return None,
+        })
+    }
+}
+
+/// Which material an access response carries.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum McpAuthorizationSource {
+    McpAccess,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum McpEntryDeliveryPolicy {
+    Standard,
+    CallOnly,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpVaultEntry {
+    pub entry_id: String,
+    pub entry_revision: String,
+    pub delivery_policy: McpEntryDeliveryPolicy,
+    pub entry_key: VaultEntryKeyEnvelope,
+    pub member_secret: MemberSecretEnvelope,
+}
+
+/// Encrypted material and current state of one MCP server. Revisions are the fields next to the
+/// envelopes; whoever opens an envelope compares it with them.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAccessResponse {
+    pub authorization_source: McpAuthorizationSource,
+    pub grant_id: String,
+    pub expires_at: Option<String>,
+    pub query_limit: Option<u32>,
+    pub mcp_revision: String,
+    pub package_revision: Option<String>,
+    pub state_revision: Option<String>,
+    pub token_state: Option<McpObjectEnvelope>,
+    pub policy_revision: String,
+    pub policy: McpObjectEnvelope,
+    pub auto_approve_tool_changes: bool,
+    pub package: Option<McpAccessPackage>,
+    pub agent_wrapped_vault_key: Option<AgentWrappedVaultKey>,
+    pub vault_entries: Option<Vec<McpVaultEntry>>,
+}
+
+impl ApiClient {
+    pub async fn get_mcp_access(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+    ) -> Result<McpAccessResponse, ApiError> {
+        self.mcp_post(vault_id, entry_id, "access", &serde_json::json!({}))
+            .await
+    }
+
+    /// Counts one call against a use-limited grant. Repeating `call_id` counts nothing more.
+    pub async fn count_mcp_use(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        grant_id: &str,
+        call_id: &str,
+    ) -> Result<(), ApiError> {
+        #[derive(Deserialize)]
+        struct Counted {}
+        let body = serde_json::json!({ "grantId": grant_id, "callId": call_id });
+        self.mcp_post::<Counted>(vault_id, entry_id, "uses", &body)
+            .await
+            .map(|_| ())
+    }
+
+    async fn mcp_post<T: serde::de::DeserializeOwned>(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        action: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ApiError> {
+        let path = format!(
+            "/api/agent/vaults/{}/mcp-servers/{}/{action}",
+            encode_component(vault_id),
+            encode_component(entry_id)
+        );
+        let body = serde_json::to_vec(body).map_err(|_| ApiError::InvalidInput)?;
+        let response = self.send(Method::POST, &path, Some(body), &[]).await?;
+        let retry_after_seconds = response
+            .headers()
+            .get(RETRY_AFTER)
+            .and_then(|value| value.to_str().ok()?.parse().ok())
+            .unwrap_or(1)
+            .clamp(1, MAX_RETRY_AFTER_SECONDS);
+        let (status, body) =
+            read_bounded_response_with_limit(response, MAX_MCP_RESPONSE_BYTES).await?;
+        if status.is_success() {
+            return serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse);
+        }
+        #[derive(Deserialize)]
+        struct Rejection {
+            code: String,
+        }
+        let code = serde_json::from_slice::<Rejection>(&body).ok();
+        let code = code.as_ref().map(|rejection| rejection.code.as_str());
+        Err(McpRejection::parse(status, code, retry_after_seconds)
+            .map_or(ApiError::Http(status.as_u16()), ApiError::McpRejected))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    use super::*;
+
+    /// One route of the shared HTTP contract.
+    fn route(id: &str) -> Value {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/mcp-access/v1/http-fixture.json"
+        ))
+        .expect("HTTP fixture");
+        let routes = fixture["routes"].as_array().expect("routes");
+        let route = routes.iter().find(|route| route["id"] == id);
+        route.expect(id).clone()
+    }
+
+    #[test]
+    fn every_access_response_of_the_contract_decodes() {
+        for case in route("agent-access")["cases"].as_array().expect("cases") {
+            let body = case["response"]["body"].clone();
+            let response: McpAccessResponse = serde_json::from_value(body.clone())
+                .unwrap_or_else(|error| panic!("{}: {error}", case["name"]));
+            assert_eq!(
+                response.token_state.is_some(),
+                !body["tokenState"].is_null(),
+                "{}",
+                case["name"]
+            );
+            let full = response.authorization_source == McpAuthorizationSource::Full;
+            assert_eq!(response.vault_entries.is_some(), full);
+            assert_eq!(response.package.is_some(), !full);
+        }
+    }
+
+    #[test]
+    fn every_refusal_of_the_contract_is_known_and_a_bare_429_is_the_limiter() {
+        for id in ["agent-access", "agent-uses"] {
+            for error in route(id)["errors"].as_array().expect("errors") {
+                let status = error["status"].as_u64().expect("status");
+                let status = StatusCode::from_u16(status as u16).expect("status");
+                let code = error["code"].as_str();
+                assert!(McpRejection::parse(status, code, 1).is_some(), "{error}");
+            }
+        }
+        let bare = McpRejection::parse(StatusCode::TOO_MANY_REQUESTS, None, 7);
+        let expected = McpRejection::RateLimited {
+            retry_after_seconds: 7,
+        };
+        assert_eq!(bare, Some(expected));
+        let unknown = McpRejection::parse(StatusCode::CONFLICT, Some("future"), 1);
+        assert_eq!(unknown, None);
+    }
+}

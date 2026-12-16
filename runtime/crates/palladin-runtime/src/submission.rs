@@ -303,7 +303,7 @@ impl RuntimeSession<'_> {
                 url,
                 notes: None,
             },
-            SubmissionEntryType::Key => {
+            SubmissionEntryType::Key | SubmissionEntryType::Mcp => {
                 return Ok(not_saved(SubmissionNotSaved::InvalidInput, None));
             }
         };
@@ -1015,6 +1015,7 @@ fn validate_request(
                 ("password", PASSWORD_MAX_BYTES, "must be 1 to 4096 bytes")
             }
             SubmissionEntryType::Key => ("value", KEY_VALUE_MAX_BYTES, "must be 1 to 16384 bytes"),
+            SubmissionEntryType::Mcp => return problem("type", "must be credential or key"),
         };
         let length = secret.expose_secret().len();
         if length == 0 || length > limit {

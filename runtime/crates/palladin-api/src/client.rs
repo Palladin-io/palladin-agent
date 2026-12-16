@@ -25,8 +25,12 @@ use palladin_crypto::agent_request::{
     REQUEST_SIGNATURE_VERSION, generate_nonce_base64, sign_request, sign_request_v2,
 };
 
+mod mcp;
 mod submissions;
 
+pub use mcp::{
+    McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy, McpRejection, McpVaultEntry,
+};
 pub use submissions::{
     AgentSubmissionList, AgentSubmissionSummary, ApproverManifestsResponse, SubmissionAccepted,
     SubmissionDecision, SubmissionRejection, SubmissionTargetResponse,
@@ -689,10 +693,14 @@ impl ApiClient {
             )
             .await?;
         match response.status() {
-            StatusCode::OK
-            | StatusCode::ACCEPTED
-            | StatusCode::FORBIDDEN
-            | StatusCode::TOO_MANY_REQUESTS => {
+            StatusCode::FORBIDDEN => {
+                let (_, body) = read_bounded_response(response).await?;
+                if is_mcp_call_only(&body) {
+                    return Err(ApiError::McpCallOnly);
+                }
+                serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse)
+            }
+            StatusCode::OK | StatusCode::ACCEPTED | StatusCode::TOO_MANY_REQUESTS => {
                 response.json().await.map_err(|_| ApiError::InvalidResponse)
             }
             StatusCode::BAD_REQUEST if options.encrypted_reason.is_none() => {
@@ -1036,6 +1044,11 @@ fn header(value: &str) -> Result<HeaderValue, ApiError> {
     HeaderValue::from_str(value).map_err(|_| ApiError::InvalidInput)
 }
 
+fn is_mcp_call_only(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|body| body["code"] == "mcp-call-only")
+}
+
 fn script_execution_denial_reason(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let errors = value.pointer("/errors/generalErrors")?.as_array()?;
@@ -1094,6 +1107,12 @@ pub enum ApiError {
     ScriptInvalidPackage,
     #[error("Agent Submission was rejected")]
     SubmissionRejected(SubmissionRejection),
+    #[error("{0}")]
+    McpRejected(McpRejection),
+    #[error(
+        "mcp-call-only: this Entry is an MCP server and its credential is never released; use palladin mcp call"
+    )]
+    McpCallOnly,
 }
 
 #[cfg(test)]
@@ -1369,6 +1388,25 @@ mod tests {
             .expect_err("POST must fail without retry");
         assert_eq!(error, ApiError::Http(503));
         assert_eq!(post_requests.lock().expect("requests").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_mcp_entry_never_releases_a_credential_and_names_the_right_command() {
+        let (host, _) = response_server(vec![
+            (403, r#"{"code":"mcp-call-only"}"#),
+            (403, r#"{"access":"denied"}"#),
+        ])
+        .await;
+        let api = client(&host, vec![8; 32], Duration::from_secs(1));
+        let options = GetCredentialOptions::default();
+        let error = api
+            .get_credential("vault", "entry", &options)
+            .await
+            .expect_err("call only");
+        assert_eq!(error, ApiError::McpCallOnly);
+        assert!(error.to_string().contains("palladin mcp call"));
+        let denied = api.get_credential("vault", "entry", &options).await;
+        assert_eq!(denied, Ok(crate::CredentialAccess::Denied));
     }
 
     #[tokio::test]

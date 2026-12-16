@@ -6,8 +6,9 @@ use palladin_core::terminal::{safe_terminal_text, shorten_identifier};
 use serde::Serialize;
 
 use crate::{CreatedProfile, LegacyCleanupOutcome, LegacyCutoverOutcome};
+use palladin_credential::access::{EX_GENERIC, EX_NOPERM, EX_OK, EX_TEMPFAIL};
 use palladin_runtime::{
-    EncryptionKeyMigration, ReTrustedApproverKey, RewrapOutcome, SubmissionHint,
+    EncryptionKeyMigration, McpFailure, ReTrustedApproverKey, RewrapOutcome, SubmissionHint,
     SubmissionNotSaved, SubmissionResult, SubmissionStatusItem,
 };
 
@@ -624,6 +625,65 @@ pub fn render_submission_status(items: &[SubmissionStatusItem], json: bool) -> R
         output.exit_code = 1;
     }
     output
+}
+
+/// The result of an MCP tool. Its text comes from the MCP server, so outside `--json`, where
+/// JSON escapes control characters, terminal sequences are replaced.
+#[must_use]
+pub fn render_mcp_result(result: &serde_json::Value, json: bool) -> RenderedOutput {
+    let exit_code = if result["isError"] == true {
+        EX_GENERIC
+    } else {
+        EX_OK
+    };
+    let stdout = if json {
+        format!("{result:#}\n")
+    } else {
+        let blocks = result["content"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut lines = blocks
+            .iter()
+            .map(|block| match block["text"].as_str() {
+                Some(text) if block["type"] == "text" => text.to_owned(),
+                _ => block.to_string(),
+            })
+            .collect::<Vec<_>>();
+        if lines.is_empty() && !result["structuredContent"].is_null() {
+            lines.push(result["structuredContent"].to_string());
+        }
+        lines
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(|line| line.split('\t').map(safe_terminal_text).collect::<Vec<_>>())
+            .fold(String::new(), |mut output, cells| {
+                output.push_str(&cells.join("\t"));
+                output.push('\n');
+                output
+            })
+    };
+    RenderedOutput {
+        exit_code,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+#[must_use]
+pub fn render_mcp_failure(failure: &McpFailure) -> RenderedOutput {
+    RenderedOutput {
+        exit_code: match failure.code {
+            "not-granted" | "grant-exhausted" | "outside-scope" | "catalog-approval-pending" => {
+                EX_NOPERM
+            }
+            "palladin-unreachable" | "palladin-rate-limited" => EX_TEMPFAIL,
+            _ => EX_GENERIC,
+        },
+        stdout: String::new(),
+        stderr: format!(
+            "Error: {} ({})\n",
+            safe_terminal_text(&failure.message),
+            failure.code
+        ),
+    }
 }
 
 #[cfg(test)]

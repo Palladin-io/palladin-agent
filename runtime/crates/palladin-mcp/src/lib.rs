@@ -1877,6 +1877,9 @@ fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
         }
         RuntimeError::Api(ApiError::Transport) => "Palladin API is unreachable.",
         RuntimeError::Api(ApiError::Http(429)) => "Palladin API rate limit was reached.",
+        RuntimeError::Api(ApiError::McpCallOnly) => {
+            "mcp-call-only: this Entry is an MCP server. Its credential is never released; call its tools with palladin mcp call."
+        }
         _ => "Palladin could not complete the request.",
     };
     ToolOutcome::error(message)

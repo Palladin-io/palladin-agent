@@ -22,6 +22,7 @@ palladin-core = { path = "../palladin-core" }
 palladin-credential = { path = "../palladin-credential" }
 palladin-crypto.workspace = true
 palladin-exec = { path = "../palladin-exec" }
+palladin-mcp-upstream = { path = "../palladin-mcp-upstream" }
 palladin-platform = { path = "../palladin-platform" }
 reqwest.workspace = true
 secrecy.workspace = true
@@ -44,6 +45,7 @@ chacha20poly1305.workspace = true
 hex.workspace = true
 serde_jcs.workspace = true
 palladin-core = { path = "../palladin-core", features = ["local-development"] }
+palladin-mcp-fake = { path = "../palladin-mcp-fake" }
 
 [build-dependencies]
 base64.workspace = true

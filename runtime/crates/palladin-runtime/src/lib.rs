@@ -10,6 +10,7 @@ mod discovery;
 mod form_map_cache;
 mod integrity;
 mod local_cache;
+mod mcp;
 mod submission;
 pub mod version_policy;
 
@@ -18,6 +19,7 @@ use browser_pairing::{
     MAX_PENDING_BROWSER_PAIRING_STATE_BYTES, PendingBrowserPairingState,
     PendingBrowserPairingStateError,
 };
+pub use mcp::{McpCallOutcome, McpCallRequest, McpFailure};
 pub use submission::{
     ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
     SubmissionRequestTarget, SubmissionResult, SubmissionSaved, SubmissionSecret,
@@ -77,6 +79,7 @@ use palladin_exec::{
     CapturedScriptResult, EnvironmentError, SecretEnvironment, resolve_interpreter, run_command,
     run_script_captured, validate_command, validate_reference_name,
 };
+use palladin_mcp_upstream::Network;
 pub use palladin_platform::secure_store::SecretStore;
 use palladin_platform::secure_store::{
     AuthorizationPrompt, BROWSER_HOST_IDENTITY_OWNER_ID, OperationAuthorization, OperationLease,
@@ -224,6 +227,7 @@ pub enum RuntimeOperation {
     GetCredential,
     InjectCredential,
     ExecWithCredential,
+    McpCall,
     ReportCredentialStale,
     SubmitEntry,
     SubmissionStatus,
@@ -245,6 +249,7 @@ impl RuntimeOperation {
             Self::GetCredential => "get_credential",
             Self::InjectCredential => "inject_credential",
             Self::ExecWithCredential => "exec_with_credential",
+            Self::McpCall => "mcp_call",
             Self::ReportCredentialStale => "report_credential_stale",
             Self::SubmitEntry => "submit_entry",
             Self::SubmissionStatus => "submission_status",
@@ -266,6 +271,7 @@ impl RuntimeOperation {
             Self::GetCredential => AuthorizationPrompt::GetCredential,
             Self::InjectCredential => AuthorizationPrompt::InjectCredential,
             Self::ExecWithCredential => AuthorizationPrompt::ExecWithCredential,
+            Self::McpCall => AuthorizationPrompt::McpCall,
             Self::ReportCredentialStale => AuthorizationPrompt::ReportCredentialStale,
             Self::SubmitEntry => AuthorizationPrompt::SubmitEntry,
             Self::SubmissionStatus => AuthorizationPrompt::Status,
@@ -344,6 +350,12 @@ pub enum OperationDescriptor {
         parameters_digest: [u8; 32],
         output: CredentialOutputPolicy,
     },
+    McpCall {
+        surface: InvocationSurface,
+        server: String,
+        tool: String,
+        arguments_digest: [u8; 32],
+    },
     ReportCredentialStale {
         surface: InvocationSurface,
         vault_id: String,
@@ -399,6 +411,7 @@ impl OperationDescriptor {
             Self::GetCredential { .. } => RuntimeOperation::GetCredential,
             Self::InjectCredential { .. } => RuntimeOperation::InjectCredential,
             Self::ExecWithCredential { .. } => RuntimeOperation::ExecWithCredential,
+            Self::McpCall { .. } => RuntimeOperation::McpCall,
             Self::ReportCredentialStale { .. } => RuntimeOperation::ReportCredentialStale,
             Self::SubmitEntry { .. } => RuntimeOperation::SubmitEntry,
             Self::SubmissionStatus { .. } => RuntimeOperation::SubmissionStatus,
@@ -513,6 +526,17 @@ impl OperationDescriptor {
                 encoder.strings(env_mappings);
                 encoder.field(parameters_digest);
                 encoder.output(*output);
+            }
+            Self::McpCall {
+                surface,
+                server,
+                tool,
+                arguments_digest,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(server.as_bytes());
+                encoder.field(tool.as_bytes());
+                encoder.field(arguments_digest);
             }
             Self::ReportCredentialStale {
                 surface,
@@ -2720,6 +2744,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             manifest_persistence: Some(self),
             profile_signing: Some(profile_signing),
             form_map_root: self.repository.root().to_path_buf(),
+            mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         })
     }
@@ -4359,6 +4384,7 @@ pub struct RuntimeSession<'a> {
     manifest_persistence: Option<&'a dyn ManifestRevisionPersistence>,
     profile_signing: Option<AgentSigningIdentity>,
     form_map_root: std::path::PathBuf,
+    mcp_network: Network,
     /// Approver pin committed by this session, newer than the `config` snapshot.
     approver_anchor: std::sync::Mutex<Option<PublicApproverTrustAnchor>>,
 }
@@ -5048,7 +5074,9 @@ impl RuntimeSession<'_> {
         self.discovery.lock().await.search(query, cursor, page_size)
     }
 
-    async fn sync_local_discovery(&self) -> Result<(), RuntimeError> {
+    /// Returns the verified manifests of the synchronized Vaults. Their anchors are newer than
+    /// this session's `config` snapshot.
+    async fn sync_local_discovery(&self) -> Result<PreparedManifestBatch, RuntimeError> {
         let result = retry_sync_state_changed(|| self.sync_local_discovery_attempt()).await;
         if result.is_err() {
             self.discovery.lock().await.clear_live_heads_and_cursors();
@@ -5056,7 +5084,7 @@ impl RuntimeSession<'_> {
         result
     }
 
-    async fn sync_local_discovery_attempt(&self) -> Result<(), RuntimeError> {
+    async fn sync_local_discovery_attempt(&self) -> Result<PreparedManifestBatch, RuntimeError> {
         self.ensure_discovery_cache_loaded().await?;
         let manifests = self.api.list_vault_manifests().await?;
         let batch = self.prepare_manifest_batch(manifests)?;
@@ -5112,7 +5140,8 @@ impl RuntimeSession<'_> {
                     .as_ref()
                     .ok_or(RuntimeError::IntegrityViolation)?,
             )
-        })
+        })?;
+        Ok(batch)
     }
 
     async fn ensure_discovery_cache_loaded(&self) -> Result<(), RuntimeError> {
@@ -6907,6 +6936,12 @@ pub enum RuntimeError {
     StaleScriptDiscovery,
     #[error("the atomic Script execution package is invalid, stale or substituted")]
     InvalidScriptExecutionPackage,
+    #[error(
+        "no MCP server with this Entry ID or label is visible to this Agent; find it with palladin search"
+    )]
+    McpServerNotFound,
+    #[error("several MCP servers have this label; use one of these Entry IDs: {}", .0.join(", "))]
+    AmbiguousMcpServer(Vec<String>),
     #[error("Agent Submission verification failed: {0}")]
     Submission(#[from] palladin_crypto::SubmissionError),
     #[error(
@@ -9189,7 +9224,7 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct CountingManifestPersistence(AtomicU64);
+    pub(crate) struct CountingManifestPersistence(AtomicU64);
 
     impl ManifestRevisionPersistence for CountingManifestPersistence {
         fn persist_approver_anchor(
@@ -9318,7 +9353,8 @@ mod tests {
         let error = session
             .sync_local_discovery()
             .await
-            .expect_err("epoch mismatch");
+            .err()
+            .expect("epoch mismatch");
 
         assert!(matches!(error, RuntimeError::UntrustedVaultManifest));
         assert_eq!(persistence.0.load(Ordering::SeqCst), 0);
@@ -9745,6 +9781,7 @@ mod tests {
             manifest_persistence: None,
             profile_signing: None,
             form_map_root: std::path::PathBuf::new(),
+            mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         };
 
@@ -10401,6 +10438,7 @@ mod tests {
             manifest_persistence: None,
             profile_signing: None,
             form_map_root: std::path::PathBuf::new(),
+            mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         }
     }

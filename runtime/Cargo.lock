@@ -2018,8 +2018,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-crypto"
-version = "0.19.0-rc.1"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=d3e83e09fdc76309f5e5a9b2174962919631ff42#d3e83e09fdc76309f5e5a9b2174962919631ff42"
+version = "0.20.0-rc.3"
 dependencies = [
  "base64",
  "bip39",
@@ -2054,8 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-crypto-primitives"
-version = "0.19.0-rc.1"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=d3e83e09fdc76309f5e5a9b2174962919631ff42#d3e83e09fdc76309f5e5a9b2174962919631ff42"
+version = "0.20.0-rc.3"
 dependencies = [
  "argon2",
  "bip39",
@@ -2193,9 +2191,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "palladin-mcp-fake"
+version = "0.0.24"
+dependencies = [
+ "palladin-mcp-upstream",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "url",
+]
+
+[[package]]
+name = "palladin-mcp-upstream"
+version = "0.0.24"
+dependencies = [
+ "base64",
+ "palladin-mcp-fake",
+ "reqwest",
+ "rustls",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "url",
+ "webpki-roots",
+]
+
+[[package]]
 name = "palladin-mldsa"
-version = "0.19.0-rc.1"
-source = "git+https://github.com/Palladin-io/palladin-crypto?rev=d3e83e09fdc76309f5e5a9b2174962919631ff42#d3e83e09fdc76309f5e5a9b2174962919631ff42"
+version = "0.20.0-rc.3"
 dependencies = [
  "cc",
  "getrandom 0.4.3",
@@ -2258,6 +2283,8 @@ dependencies = [
  "palladin-credential",
  "palladin-crypto",
  "palladin-exec",
+ "palladin-mcp-fake",
+ "palladin-mcp-upstream",
  "palladin-platform",
  "reqwest",
  "secrecy",

@@ -197,6 +197,36 @@ Script entries resolve an allowlisted interpreter and all credential references 
 
 These controls are defense in depth inside the selected platform tier. The precise residual risks and the separate cross-platform boundary requirements are recorded in [ADR 0002](docs/adr/0002-exec-process-boundary.md).
 
+## MCP server Entries
+
+`palladin mcp call <server> <tool>` calls a tool of a remote MCP server stored in Palladin. The
+model sees the tool result, never the token or API key. `<server>` is the Entry ID or its exact
+Discovery label. The contract is `mcp-access/v1` of palladin-protocol; the vendored vectors are in
+[`contracts/mcp-access`](contracts/mcp-access/README.md).
+
+- `palladin-mcp-upstream` is the only code that sends the credential. It accepts named HTTPS
+  hosts whose every DNS answer is a public address and connects to exactly the checked address.
+  It uses no proxy, cookies or decompression, follows one 307/308 inside the same origin, and
+  bounds sizes and times. It speaks MCP 2026-07-28 and falls back to `initialize`. `rmcp` stays
+  server-only: its HTTP client re-sends requests by itself and CI bans its features.
+- The runtime opens the `McpAccess` package, or for FULL the Vault key, and compares every
+  binding with its own identity, the verified Vault manifest and the fields next to the package.
+- A call is denied before it is sent when the grant scope does not cover the tool, when the
+  arguments contain a secret of this server, or when a member turned automatic approval of tool
+  changes off. Checking an approved catalog is not implemented yet, so that mode denies every
+  call.
+- `tools/call` is sent once. Only after 401, and only if Palladin now has another credential, is
+  it sent a second time.
+- A result or error that contains a secret of this server is withheld. The scan compares exact
+  values; it does not recognise an encoded secret.
+
+The scope is a policy of this runtime, not a cryptographic boundary: an Agent with the package
+holds the credential. Hardened Linux and Windows brokers refuse `mcp call`, as they refuse every
+command they do not know. Token refresh, reconnecting and `mcp add` are not implemented.
+
+Tests use `palladin-mcp-fake`, a local MCP and authorization server. The `test-support` feature of
+`palladin-mcp-upstream` replaces DNS and the dialled address, never the address check.
+
 ## Browser injection
 
 The provider-neutral form and origin-validation contract is implemented. The macOS Rust runtime now
