@@ -516,6 +516,9 @@ pub enum McpCommand {
 pub struct McpRequestArgs {
     /// Entry ID or label of the MCP server, as shown by search.
     pub server: String,
+    /// Vault of a server that search does not show. The server must then be an Entry ID.
+    #[arg(long, value_name = "VAULT_ID")]
+    pub vault: Option<String>,
     #[command(flatten)]
     pub scope: McpScopeArgs,
     /// Explain why this Agent needs access.
@@ -552,6 +555,9 @@ pub struct McpCallArgs {
     /// Entry ID or label of the MCP server, as shown by search.
     pub server: String,
     pub tool: String,
+    /// Vault of a server that search does not show. The server must then be an Entry ID.
+    #[arg(long, value_name = "VAULT_ID")]
+    pub vault: Option<String>,
     /// Tool arguments as one JSON object.
     #[arg(long, value_name = "JSON", conflicts_with = "arguments_stdin")]
     pub arguments: Option<String>,

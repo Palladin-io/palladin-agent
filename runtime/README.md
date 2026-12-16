@@ -201,7 +201,7 @@ These controls are defense in depth inside the selected platform tier. The preci
 
 `palladin mcp call <server> <tool>` calls a tool of a remote MCP server stored in Palladin. The
 model sees the tool result, never the token or API key. `<server>` is the Entry ID or its exact
-Discovery label. The contract is `mcp-access/v1` of palladin-protocol; the vendored vectors are in
+Discovery label; `--vault <vaultId>` with the Entry ID names a server that is not discoverable. The contract is `mcp-access/v1` of palladin-protocol; the vendored vectors are in
 [`contracts/mcp-access`](contracts/mcp-access/README.md).
 
 `palladin mcp request <server> --reason <text>` asks the Vault members for access, with
@@ -225,7 +225,10 @@ inside the encrypted reason, so Palladin does not see them.
   values; it does not recognise an encoded secret.
 
 Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` in the profile
-directory before its result is shown. The file holds IDs, the keyed tool reference, the outcome and
+directory before its result is shown. An intent is written and synced before the call is sent; if
+that fails, nothing is sent. When a process ends without the final event, the next MCP command
+reports the call as `interrupted`, which means that the result is unknown. A running call is
+recognised by the system lock on `mcp-call-<instance>.lock`, not by age or process ID. The file holds IDs, the keyed tool reference, the outcome and
 the time; never a tool name, argument or result. All processes of the profile share it and send it
 to the Palladin audit log after a command. With 10,000 unsent calls new calls are refused. The
 owner of the machine can still delete the file.

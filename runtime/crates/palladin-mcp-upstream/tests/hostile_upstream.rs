@@ -376,6 +376,29 @@ async fn repeated_names_fail_the_list_and_unusable_tools_are_left_out() {
 }
 
 #[tokio::test]
+async fn one_unparsable_tool_does_not_hide_the_others() {
+    let deep = |levels: usize| format!("{}1{}", r#"{"a":"#.repeat(levels), "}".repeat(levels));
+    let fake = fake(Era::Modern).await;
+    let tools = [
+        r#"{"name":"first"}"#.to_owned(),
+        r#"{"name":"surrogate","description":"\ud800"}"#.to_owned(),
+        format!(r#"{{"name":"deep-schema","inputSchema":{}}}"#, deep(200)),
+        format!(r#"{{"name":"deep-hints","annotations":{}}}"#, deep(65)),
+        format!(r#"{{"name":"allowed-hints","annotations":{}}}"#, deep(64)),
+        r#"{"name":"last"}"#.to_owned(),
+    ]
+    .join(",");
+    fake.always("tools/list", move |request| {
+        let id = &request.body["id"];
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{tools}]}}}}"#);
+        Reply::new(200, "application/json", body)
+    });
+    let tools = client(&fake).list_tools().await.expect("tools");
+    let names = tools.iter().map(ListedTool::name).collect::<Vec<_>>();
+    assert_eq!(names, ["first", "allowed-hints", "last"]);
+}
+
+#[tokio::test]
 async fn an_argument_cannot_add_a_header() {
     let fake = fake(Era::Modern).await;
     let mut annotated = tool("alpha", json!({}));

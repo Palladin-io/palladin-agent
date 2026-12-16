@@ -9,6 +9,7 @@
     "absentAndNull": "An optional request field may be absent or null. A response writes null for a missing value, including unused descriptor scope fields and memberKeyGeneration.",
     "keyVersion": "The descriptor keyVersion of a token state, a policy and a member scope equals the stateKeyVersion of the server; in state-key-rotation it equals newStateKeyVersion.",
     "lastRefreshedAt": "The last successful token-state or reconnection. Null after creation, after resetConnection and for header authentication; state-key-rotation keeps it.",
+    "interrupted": "The runtime does not know the result, for example because its process was killed. The MCP server may or may not have run the call. A live runtime may send durationMs after a cancel; a report of an orphaned call leaves it out.",
     "eventTimes": "An event is rejected when it is older than 30 days, more than 5 minutes in the future, before GrantedAt, or later than the end of the grant plus 60 minutes; both grant bounds have a tolerance of 5 minutes. The case outside-the-time-of-the-grant assumes a grant from 2026-12-15T10:00:00Z to 2026-12-16T10:00:00Z.",
     "tokenState": "agent-access returns it in every connection state, also in reconnectRequired; null for header authentication and when no state exists. A lease is only for refreshing or reconnecting.",
     "stateRevision": "The last revision ever written, also when tokenState is null after resetConnection; null only when no state was ever written. Only tokenState tells whether a state exists. The next state is sealed at stateRevision + 1, or 1."
@@ -4010,6 +4011,30 @@
           }
         },
         {
+          "name": "interrupted",
+          "request": {
+            "events": [
+              {
+                "eventId": "0193d0a0-0000-7000-8000-000000000006",
+                "grantId": "5a000000-0000-4000-8000-000000000005",
+                "outcome": "failed",
+                "toolRef": "utxfS55ODo60fSwBE1uFFg",
+                "occurredAt": "2026-12-16T11:58:00Z",
+                "code": "interrupted",
+                "runtime": "cli",
+                "offline": false
+              }
+            ]
+          },
+          "response": {
+            "status": 200,
+            "body": {
+              "accepted": 1,
+              "rejectedEventIds": []
+            }
+          }
+        },
+        {
           "name": "outside-the-time-of-the-grant",
           "request": {
             "events": [
@@ -4086,6 +4111,8 @@
       "tokenStateAndReconnection": 30,
       "otherMcpServersRoutes": 120
     },
+    "sharedPerApiKeyBeforeVerification": 600,
+    "shared": "Before the signature check, all MCP Agent routes of one API key share this limit per minute; without a key it counts per IP address. The response is the same.",
     "response": {
       "status": 429,
       "headers": {

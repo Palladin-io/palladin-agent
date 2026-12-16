@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use reqwest::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderMap, LOCATION};
 use reqwest::{Response, StatusCode};
+use serde::Deserialize;
 use serde_json::Value;
+use serde_json::value::RawValue;
 use url::{Host, Url};
 
 use crate::UpstreamError;
@@ -95,14 +97,32 @@ fn same_origin_target(endpoint: &Url, response: &Response) -> Result<Url, Upstre
     target.ok_or(UpstreamError::RedirectRejected)
 }
 
-/// What a 2xx or a 4xx with a JSON-RPC body said about the request.
+/// What a 2xx or a 4xx with a JSON-RPC body said about the request. The result is not parsed
+/// yet: parsing has a depth limit, and one hostile tool must not hide the others.
 pub(crate) enum Answer {
-    Result(Value),
+    Result(Box<RawValue>),
     Error {
         code: i64,
         message: String,
         data: Value,
     },
+}
+
+#[derive(Deserialize)]
+struct Message {
+    #[serde(default)]
+    id: Value,
+    result: Option<Box<RawValue>>,
+    error: Option<RpcError>,
+}
+
+#[derive(Deserialize)]
+struct RpcError {
+    code: i64,
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    data: Value,
 }
 
 /// The answer to request `id`. `budget` is what this and later responses of the same operation
@@ -123,9 +143,7 @@ pub(crate) async fn read_answer(
     match media_type(&response).as_deref() {
         Some("application/json") => {
             let body = read_body(response, budget).await?;
-            let message =
-                serde_json::from_slice(&body).map_err(|_| UpstreamError::InvalidResponse)?;
-            answer_to(message, id).ok_or(UpstreamError::InvalidResponse)
+            answer_to(&body, id).ok_or(UpstreamError::InvalidResponse)
         }
         Some("text/event-stream") => read_stream(response, id, budget, silence).await,
         _ => Err(UpstreamError::InvalidResponse),
@@ -137,8 +155,8 @@ pub(crate) async fn read_rejection(response: Response) -> Option<Answer> {
     reject_encoded(&response).ok()?;
     let mut budget = MAX_REJECTION_BYTES;
     let body = read_body(response, &mut budget).await.ok()?;
-    let mut message: Value = serde_json::from_slice(&body).ok()?;
-    error_of(&mut message)
+    let message = serde_json::from_slice::<Message>(&body).ok()?;
+    message.error.map(Answer::from)
 }
 
 /// Nothing asked for a compressed body, so one is an attempt to get past the limits.
@@ -187,40 +205,32 @@ async fn read_stream(
             .ok_or(UpstreamError::InvalidResponse)?;
         spend(budget, chunk.len())?;
         for event in events.push(&chunk) {
-            if let Some(answer) = serde_json::from_slice(&event)
-                .ok()
-                .and_then(|message| answer_to(message, id))
-            {
+            if let Some(answer) = answer_to(&event, id) {
                 return Ok(answer);
             }
         }
     }
 }
 
-fn answer_to(mut message: Value, id: u64) -> Option<Answer> {
-    if message.get("id").and_then(Value::as_u64) != Some(id) {
+fn answer_to(message: &[u8], id: u64) -> Option<Answer> {
+    let message = serde_json::from_slice::<Message>(message).ok()?;
+    if message.id.as_u64() != Some(id) {
         return None;
     }
-    if let Some(error) = error_of(&mut message) {
-        return Some(error);
+    match message.error {
+        Some(error) => Some(error.into()),
+        None => message.result.map(Answer::Result),
     }
-    message
-        .get_mut("result")
-        .filter(|result| result.is_object())
-        .map(|result| Answer::Result(result.take()))
 }
 
-fn error_of(message: &mut Value) -> Option<Answer> {
-    let error = message.get_mut("error")?;
-    Some(Answer::Error {
-        code: error.get("code")?.as_i64()?,
-        message: error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        data: error.get_mut("data").map(Value::take).unwrap_or_default(),
-    })
+impl From<RpcError> for Answer {
+    fn from(error: RpcError) -> Self {
+        Self::Error {
+            code: error.code,
+            message: error.message,
+            data: error.data,
+        }
+    }
 }
 
 /// The `data` of Server-Sent Events, whatever way the stream is cut into chunks.

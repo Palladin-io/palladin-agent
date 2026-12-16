@@ -20,6 +20,8 @@ const DISCOVERY_CACHE_FILE: &str = "discovery-cache.bin";
 const BROWSER_PAIRING_STATE_FILE: &str = "browser-pairing-state.json";
 const MCP_AUDIT_QUEUE_FILE: &str = "mcp-audit-queue.jsonl";
 const MCP_AUDIT_SCHEDULE_FILE: &str = "mcp-audit-schedule.json";
+const MCP_CALL_LOCK_PREFIX: &str = "mcp-call-";
+const MCP_CALL_LOCK_SUFFIX: &str = ".lock";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -118,6 +120,19 @@ pub struct TransactionLock {
 impl Drop for TransactionLock {
     fn drop(&mut self) {
         let _ = fs2::FileExt::unlock(&self.file);
+    }
+}
+
+/// Shows other processes that this one still runs an MCP tool call. The operating system
+/// releases the lock even when the process is killed. Dropping it removes the file.
+pub struct McpCallLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl Drop for McpCallLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -368,6 +383,72 @@ impl ProfileRepository {
         Ok(())
     }
 
+    /// The caller holds the transaction lock here and in the two methods below, so no process
+    /// can see the file before it is locked.
+    pub fn lock_mcp_call(
+        &self,
+        identity_id: &str,
+        instance_id: &str,
+    ) -> Result<McpCallLock, ProfileError> {
+        let path = self.mcp_call_lock_path(identity_id, instance_id)?;
+        ensure_private_directory(&self.root)?;
+        ensure_private_directory(&self.root.join("identities"))?;
+        ensure_private_directory(&self.identity_directory(identity_id)?)?;
+        let file = open_private_lock_file(&path, true)?;
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        Ok(McpCallLock { _file: file, path })
+    }
+
+    /// Instances whose process still runs, and those whose process ended without cleaning up.
+    pub fn mcp_call_instances(
+        &self,
+        identity_id: &str,
+    ) -> Result<(BTreeSet<String>, Vec<String>), ProfileError> {
+        let (mut running, mut ended) = (BTreeSet::new(), Vec::new());
+        for entry in fs::read_dir(self.identity_directory(identity_id)?)? {
+            let name = entry?.file_name();
+            let Some(instance_id) = mcp_call_instance(&name) else {
+                continue;
+            };
+            let path = self.mcp_call_lock_path(identity_id, instance_id)?;
+            let file = match open_private_lock_file(&path, false) {
+                Ok(file) => file,
+                // Its process ended properly since the directory was read.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => ended.push(instance_id.to_owned()),
+                Err(error) if is_lock_contention(&error) => {
+                    running.insert(instance_id.to_owned());
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok((running, ended))
+    }
+
+    pub fn remove_mcp_call_lock(
+        &self,
+        identity_id: &str,
+        instance_id: &str,
+    ) -> Result<(), ProfileError> {
+        let path = self.mcp_call_lock_path(identity_id, instance_id)?;
+        Ok(remove_known_file_if_present(&path, "MCP call lock")?)
+    }
+
+    fn mcp_call_lock_path(
+        &self,
+        identity_id: &str,
+        instance_id: &str,
+    ) -> Result<PathBuf, ProfileError> {
+        if !is_opaque_id(instance_id) {
+            return Err(ProfileError::InvalidIdentityId);
+        }
+        let name = format!("{MCP_CALL_LOCK_PREFIX}{instance_id}{MCP_CALL_LOCK_SUFFIX}");
+        Ok(self.identity_directory(identity_id)?.join(name))
+    }
+
     /// When the processes of this profile may next send their queued MCP audit events.
     pub fn load_mcp_audit_schedule(&self, identity_id: &str) -> Result<Vec<u8>, ProfileError> {
         self.load_optional_blob(identity_id, MCP_AUDIT_SCHEDULE_FILE, 1024)
@@ -469,6 +550,12 @@ impl ProfileRepository {
                     &directory.join(BROWSER_PAIRING_STATE_FILE),
                     "browser pairing state",
                 )?;
+                for entry in fs::read_dir(&directory)? {
+                    let name = entry?.file_name();
+                    if mcp_call_instance(&name).is_some() {
+                        remove_known_file_if_present(&directory.join(name), "MCP call lock")?;
+                    }
+                }
                 for file in [MCP_AUDIT_QUEUE_FILE, MCP_AUDIT_SCHEDULE_FILE] {
                     remove_known_file_if_present(&directory.join(file), "MCP audit file")?;
                 }
@@ -626,6 +713,29 @@ impl ProfileRepository {
             .ok_or(ProfileError::InvalidRoot)?;
         Ok(parent.join(format!(".{name}.palladin-runtime.lock")))
     }
+}
+
+/// The instance ID of a `mcp-call-<instance>.lock` file name.
+fn mcp_call_instance(name: &std::ffi::OsStr) -> Option<&str> {
+    name.to_str()?
+        .strip_prefix(MCP_CALL_LOCK_PREFIX)?
+        .strip_suffix(MCP_CALL_LOCK_SUFFIX)
+        .filter(|instance_id| is_opaque_id(instance_id))
+}
+
+fn open_private_lock_file(path: &Path, create: bool) -> Result<File, std::io::Error> {
+    let mut options = OpenOptions::new();
+    options.create_new(create).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    validate_private_file(&file.metadata()?, "MCP call lock")?;
+    Ok(file)
 }
 
 fn is_lock_contention(error: &std::io::Error) -> bool {
@@ -872,6 +982,7 @@ fn validate_identity_directory_contents(directory: &Path) -> Result<(), std::io:
             && entry.file_name() != BROWSER_PAIRING_STATE_FILE
             && entry.file_name() != MCP_AUDIT_QUEUE_FILE
             && entry.file_name() != MCP_AUDIT_SCHEDULE_FILE
+            && mcp_call_instance(&entry.file_name()).is_none()
         {
             return Err(private_path_error(
                 "identity directory contains an unexpected artifact",
@@ -1147,6 +1258,43 @@ mod tests {
             .remove_identity_directory(IDENTITY_ID)
             .expect("remove identity");
         assert!(!queue.exists());
+    }
+
+    #[test]
+    fn a_held_mcp_call_lock_means_running_and_a_left_one_means_ended() {
+        const RUNNING: &str = "22222222222222222222222222222222";
+        const ENDED: &str = "33333333333333333333333333333333";
+        let root = private_tempdir();
+        let state = root.path().join("state");
+        let repository = ProfileRepository::new(state.clone()).expect("repository");
+        let lock = repository
+            .lock_mcp_call(IDENTITY_ID, RUNNING)
+            .expect("lock");
+        // What a killed process leaves behind.
+        let left = identity_directory(&state).join(format!("mcp-call-{ENDED}.lock"));
+        write_private_file(&left, b"");
+        let instances = || {
+            repository
+                .mcp_call_instances(IDENTITY_ID)
+                .expect("instances")
+        };
+        assert_eq!(
+            instances(),
+            (
+                std::collections::BTreeSet::from([RUNNING.to_owned()]),
+                vec![ENDED.to_owned()]
+            )
+        );
+        drop(lock);
+        repository
+            .remove_mcp_call_lock(IDENTITY_ID, ENDED)
+            .expect("remove");
+        assert_eq!(instances(), (std::collections::BTreeSet::new(), Vec::new()));
+        write_private_file(&left, b"");
+        repository
+            .remove_identity_directory(IDENTITY_ID)
+            .expect("remove identity");
+        assert!(repository.lock_mcp_call(IDENTITY_ID, "../escape").is_err());
     }
 
     #[cfg(unix)]

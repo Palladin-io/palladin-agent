@@ -674,7 +674,9 @@ pub fn render_mcp_failure(failure: &McpFailure) -> RenderedOutput {
             "not-granted" | "grant-exhausted" | "outside-scope" | "catalog-approval-pending" => {
                 EX_NOPERM
             }
-            "palladin-unreachable" | "palladin-rate-limited" => EX_TEMPFAIL,
+            "palladin-unreachable" | "palladin-rate-limited" | "audit-queue-unavailable" => {
+                EX_TEMPFAIL
+            }
             _ => EX_GENERIC,
         },
         stdout: String::new(),

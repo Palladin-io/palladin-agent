@@ -18,6 +18,8 @@
         "call",
         "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
         "query-run",
+        "--vault",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e",
         "--arguments",
         "{\"limit\":10}",
         "--json"

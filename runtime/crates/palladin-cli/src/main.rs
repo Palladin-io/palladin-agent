@@ -906,6 +906,7 @@ async fn mcp_request(
     let descriptor = OperationDescriptor::McpRequest {
         surface: InvocationSurface::Cli,
         server: args.server.clone(),
+        vault: args.vault.clone(),
         scope: scope.to_string(),
         reason: args.reason.clone(),
         wait,
@@ -919,6 +920,7 @@ async fn mcp_request(
     };
     let request = McpAccessRequest {
         server: &args.server,
+        vault: args.vault.as_deref(),
         scope: &scope,
         reason: &args.reason,
         wait,
@@ -985,6 +987,7 @@ async fn mcp_call(
     let descriptor = OperationDescriptor::McpCall {
         surface: InvocationSurface::Cli,
         server: args.server.clone(),
+        vault: args.vault.clone(),
         tool: args.tool.clone(),
         arguments_digest: Sha256::digest(arguments.to_string()).into(),
     };
@@ -997,6 +1000,7 @@ async fn mcp_call(
     };
     let request = McpCallRequest {
         server: &args.server,
+        vault: args.vault.as_deref(),
         tool: &args.tool,
         arguments: &arguments,
     };

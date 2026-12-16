@@ -1,18 +1,20 @@
 //! The queue of MCP tool calls that still have to reach the Palladin audit log. Every process
-//! of a profile shares it. A call is written here before its result is shown, and a full queue
-//! stops new calls instead of leaving them unaudited.
+//! of a profile shares it. An intent is written before a call is sent and the final event before
+//! its result is shown, so also a killed process leaves a record. A full or unusable queue stops
+//! new calls instead of leaving them unaudited.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use palladin_api::{ApiError, McpRejection, McpToolCallEvent, McpToolCallOutcome};
-use palladin_core::profiles::ProfileRepository;
+use palladin_core::profiles::{McpCallLock, ProfileRepository};
 use palladin_crypto::mcp_objects::McpEntryScope;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use crate::mcp::time_ordered_uuid;
-use crate::{RuntimeError, RuntimeOperation, RuntimeSession};
+use crate::{RuntimeError, RuntimeOperation, RuntimeSession, generate_opaque_id};
 
 const MAX_QUEUED_CALLS: usize = 10_000;
 const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
@@ -24,12 +26,55 @@ const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// A later time than this can only come from a changed local clock.
 const MAX_POSTPONEMENT: time::Duration = time::Duration::minutes(10);
 
+/// The runtime does not know the result: the server may have run the call or never received it.
+pub(crate) const INTERRUPTED: &str = "interrupted";
+
+/// One call of this process. The same event ID joins its intent and its final event.
 pub(crate) struct McpCallRecord {
-    pub grant_id: String,
-    pub tool_ref: String,
-    pub outcome: McpToolCallOutcome,
-    pub code: Option<&'static str>,
-    pub duration_ms: Option<u32>,
+    vault_id: String,
+    entry_id: String,
+    event: McpToolCallEvent,
+    /// Held from the intent until the final event is on disk.
+    running: OnceLock<(String, McpCallLock)>,
+}
+
+impl McpCallRecord {
+    /// Starts as interrupted, which is what the audit log gets if nothing more is written.
+    pub(crate) fn new(
+        server: &McpEntryScope,
+        grant_id: String,
+        tool_ref: String,
+        occurred_at: OffsetDateTime,
+    ) -> Result<Self, RuntimeError> {
+        Ok(Self {
+            vault_id: server.vault_id.to_string(),
+            entry_id: server.entry_id.to_string(),
+            event: McpToolCallEvent {
+                event_id: time_ordered_uuid()?.to_string(),
+                grant_id,
+                outcome: McpToolCallOutcome::Failed,
+                tool_ref,
+                occurred_at: occurred_at
+                    .replace_millisecond(occurred_at.millisecond())
+                    .map_err(|_| RuntimeError::Clock)?
+                    .format(&Rfc3339)
+                    .map_err(|_| RuntimeError::Clock)?,
+                duration_ms: None,
+                code: Some(INTERRUPTED.to_owned()),
+                runtime: "cli".to_owned(),
+                offline: false,
+            },
+            running: OnceLock::new(),
+        })
+    }
+
+    pub(crate) fn event_id(&self) -> &str {
+        &self.event.event_id
+    }
+
+    pub(crate) fn has_intent(&self) -> bool {
+        self.running.get().is_some()
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -37,6 +82,10 @@ pub(crate) struct McpCallRecord {
 struct QueuedCall {
     vault_id: String,
     entry_id: String,
+    /// Present on an intent: the process that made the call. Without its final event and
+    /// without that process the call is reported as it stands here, interrupted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instance_id: Option<String>,
     event: McpToolCallEvent,
 }
 
@@ -66,78 +115,123 @@ pub(crate) struct McpAuditQueue {
 impl McpAuditQueue {
     pub(crate) fn ensure_capacity(&self) -> Result<(), RuntimeError> {
         let _lock = self.repository.acquire_transaction_lock()?;
-        let queued = self.load()?.iter().filter(|byte| **byte == b'\n').count();
-        if queued < MAX_QUEUED_CALLS {
+        if self.load()?.len() < MAX_QUEUED_CALLS {
             Ok(())
         } else {
             Err(RuntimeError::McpAuditQueueFull)
         }
     }
 
-    pub(crate) fn append(
+    /// Must be on disk before the call is sent.
+    pub(crate) fn write_intent(&self, record: &McpCallRecord) -> Result<(), RuntimeError> {
+        let instance_id = generate_opaque_id()?;
+        let _lock = self.repository.acquire_transaction_lock()?;
+        let running = self
+            .repository
+            .lock_mcp_call(&self.identity_id, &instance_id)
+            .map_err(|_| RuntimeError::McpAuditQueueUnusable)?;
+        self.append(record, Some(instance_id.clone()), record.event.clone())?;
+        record
+            .running
+            .set((instance_id, running))
+            .map_err(|_| RuntimeError::McpAuditQueueUnusable)
+    }
+
+    /// Replaces the intent, if the call had one.
+    pub(crate) fn finish(
         &self,
-        server: &McpEntryScope,
-        occurred_at: OffsetDateTime,
-        record: McpCallRecord,
+        record: &McpCallRecord,
+        outcome: McpToolCallOutcome,
+        code: Option<&str>,
+        duration_ms: Option<u32>,
     ) -> Result<(), RuntimeError> {
-        let occurred_at = occurred_at
-            .replace_millisecond(occurred_at.millisecond())
-            .map_err(|_| RuntimeError::Clock)?
-            .format(&Rfc3339)
-            .map_err(|_| RuntimeError::Clock)?;
+        let _lock = self.repository.acquire_transaction_lock()?;
+        let event = McpToolCallEvent {
+            outcome,
+            code: code.map(str::to_owned),
+            duration_ms,
+            ..record.event.clone()
+        };
+        self.append(record, None, event)
+    }
+
+    fn append(
+        &self,
+        record: &McpCallRecord,
+        instance_id: Option<String>,
+        event: McpToolCallEvent,
+    ) -> Result<(), RuntimeError> {
         let line = serde_json::to_string(&QueuedCall {
-            vault_id: server.vault_id.to_string(),
-            entry_id: server.entry_id.to_string(),
-            event: McpToolCallEvent {
-                event_id: time_ordered_uuid()?.to_string(),
-                grant_id: record.grant_id,
-                outcome: record.outcome,
-                tool_ref: record.tool_ref,
-                occurred_at,
-                duration_ms: record.duration_ms,
-                code: record.code.map(str::to_owned),
-                runtime: "cli".to_owned(),
-                offline: false,
-            },
+            vault_id: record.vault_id.clone(),
+            entry_id: record.entry_id.clone(),
+            instance_id,
+            event,
         })
         .map_err(|_| RuntimeError::McpAuditQueueUnusable)?;
-        let _lock = self.repository.acquire_transaction_lock()?;
         self.repository
             .append_mcp_audit_line(&self.identity_id, &line)
             .map_err(|_| RuntimeError::McpAuditQueueUnusable)
+    }
+
+    /// Turns the intents of ended processes into events and returns the calls that may be sent.
+    /// A process is judged only by the lock it holds: process IDs are reused, and a long call
+    /// is not a lost one.
+    fn settle(&self, calls: &mut [QueuedCall]) -> Result<(), RuntimeError> {
+        let unusable = |_| RuntimeError::McpAuditQueueUnusable;
+        let (running, ended) = self
+            .repository
+            .mcp_call_instances(&self.identity_id)
+            .map_err(unusable)?;
+        let mut changed = false;
+        for call in calls.iter_mut() {
+            if call
+                .instance_id
+                .as_ref()
+                .is_some_and(|instance_id| !running.contains(instance_id))
+            {
+                call.instance_id = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.store(calls)?;
+        }
+        for instance_id in ended {
+            self.repository
+                .remove_mcp_call_lock(&self.identity_id, &instance_id)
+                .map_err(unusable)?;
+        }
+        Ok(())
     }
 
     /// Takes the right to send for [`SEND_INTERVAL`], so that parallel processes combine their
     /// calls instead of spending one request each.
     fn claim(&self, now: OffsetDateTime) -> Result<Claim, RuntimeError> {
         let _lock = self.repository.acquire_transaction_lock()?;
-        let queued = self.load()?;
-        if queued.is_empty() {
+        let mut calls = self.load()?;
+        if calls.is_empty() {
             return Ok(Claim::Nothing);
         }
         if let Some(wait) = self.remaining_wait(now) {
             return Ok(Claim::Wait(wait));
         }
-        // A line that does not parse was cut off or edited and cannot be reported.
-        let calls = queued
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| serde_json::from_slice::<QueuedCall>(line).ok())
-            .collect::<Vec<_>>();
+        self.settle(&mut calls)?;
         let total = calls.len();
-        let current = calls
-            .into_iter()
-            .filter(|call| {
-                OffsetDateTime::parse(&call.event.occurred_at, &Rfc3339)
-                    .is_ok_and(|occurred_at| now - occurred_at <= MAX_AGE)
-            })
-            .collect::<Vec<_>>();
-        let expired = total - current.len();
+        calls.retain(|call| {
+            OffsetDateTime::parse(&call.event.occurred_at, &Rfc3339)
+                .is_ok_and(|occurred_at| now - occurred_at <= MAX_AGE)
+        });
+        let expired = total - calls.len();
         if expired > 0 {
-            self.store(&current)?;
+            self.store(&calls)?;
+        }
+        calls.retain(|call| call.instance_id.is_none());
+        if calls.is_empty() && expired == 0 {
+            return Ok(Claim::Nothing);
         }
         let mut order = BTreeMap::new();
         let mut batches: Vec<(String, String, Vec<McpToolCallEvent>)> = Vec::new();
-        for call in current {
+        for call in calls {
             let server = (call.vault_id, call.entry_id);
             let index = *order.entry(server.clone()).or_insert_with(|| {
                 batches.push((server.0, server.1, Vec::new()));
@@ -186,19 +280,34 @@ impl McpAuditQueue {
             .map(|event| event.event_id.as_str())
             .collect::<BTreeSet<_>>();
         let _lock = self.repository.acquire_transaction_lock()?;
-        let remaining = self
-            .load()?
-            .split(|byte| *byte == b'\n')
-            .filter_map(|line| serde_json::from_slice::<QueuedCall>(line).ok())
-            .filter(|call| !reported.contains(call.event.event_id.as_str()))
-            .collect::<Vec<_>>();
+        let mut remaining = self.load()?;
+        remaining.retain(|call| !reported.contains(call.event.event_id.as_str()));
         self.store(&remaining)
     }
 
-    fn load(&self) -> Result<Vec<u8>, RuntimeError> {
-        self.repository
+    /// The queued calls in order, each once: a final event takes the place of its intent. A
+    /// line that does not parse was cut off or edited and cannot be reported.
+    fn load(&self) -> Result<Vec<QueuedCall>, RuntimeError> {
+        let lines = self
+            .repository
             .load_mcp_audit_queue(&self.identity_id, MAX_QUEUE_BYTES)
-            .map_err(|_| RuntimeError::McpAuditQueueUnusable)
+            .map_err(|_| RuntimeError::McpAuditQueueUnusable)?;
+        let mut calls = Vec::<QueuedCall>::new();
+        let mut positions = BTreeMap::new();
+        for line in lines.split(|byte| *byte == b'\n') {
+            let Ok(call) = serde_json::from_slice::<QueuedCall>(line) else {
+                continue;
+            };
+            match positions.get(&call.event.event_id) {
+                Some(&position) if call.instance_id.is_none() => calls[position] = call,
+                Some(_) => {}
+                None => {
+                    positions.insert(call.event.event_id.clone(), calls.len());
+                    calls.push(call);
+                }
+            }
+        }
+        Ok(calls)
     }
 
     fn store(&self, calls: &[QueuedCall]) -> Result<(), RuntimeError> {

@@ -24,6 +24,7 @@ palladin-crypto.workspace = true
 palladin-exec = { path = "../palladin-exec" }
 palladin-mcp-upstream = { path = "../palladin-mcp-upstream" }
 palladin-platform = { path = "../palladin-platform" }
+percent-encoding.workspace = true
 reqwest.workspace = true
 secrecy.workspace = true
 serde.workspace = true

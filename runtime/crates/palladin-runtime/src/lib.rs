@@ -357,12 +357,14 @@ pub enum OperationDescriptor {
     McpCall {
         surface: InvocationSurface,
         server: String,
+        vault: Option<String>,
         tool: String,
         arguments_digest: [u8; 32],
     },
     McpRequest {
         surface: InvocationSurface,
         server: String,
+        vault: Option<String>,
         /// The requested scope as JSON.
         scope: String,
         reason: String,
@@ -543,23 +545,27 @@ impl OperationDescriptor {
             Self::McpCall {
                 surface,
                 server,
+                vault,
                 tool,
                 arguments_digest,
             } => {
                 encoder.surface(*surface);
                 encoder.field(server.as_bytes());
+                encoder.optional(vault.as_deref());
                 encoder.field(tool.as_bytes());
                 encoder.field(arguments_digest);
             }
             Self::McpRequest {
                 surface,
                 server,
+                vault,
                 scope,
                 reason,
                 wait,
             } => {
                 encoder.surface(*surface);
                 encoder.field(server.as_bytes());
+                encoder.optional(vault.as_deref());
                 encoder.field(scope.as_bytes());
                 encoder.field(reason.as_bytes());
                 encoder.wait(*wait);
@@ -6974,11 +6980,13 @@ pub enum RuntimeError {
     #[error("the atomic Script execution package is invalid, stale or substituted")]
     InvalidScriptExecutionPackage,
     #[error(
-        "no MCP server with this Entry ID or label is visible to this Agent; find it with palladin search"
+        "no MCP server with this Entry ID or label is visible to this Agent; find it with palladin search, or add --vault <vaultId> to the Entry ID of a server that is not discoverable"
     )]
     McpServerNotFound,
     #[error("several MCP servers have this label; use one of these Entry IDs: {}", .0.join(", "))]
     AmbiguousMcpServer(Vec<String>),
+    #[error("--vault needs the Vault ID, and the server must then be an Entry ID")]
+    McpVaultNeedsEntryId,
     #[error(
         "mcp-scope-too-large: the reason and the tool list do not fit one request; name fewer tools or ask with --read-only"
     )]

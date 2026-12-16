@@ -119,6 +119,7 @@ async fn call_with(
         .call_mcp_tool(
             McpCallRequest {
                 server: LABEL,
+                vault: None,
                 tool,
                 arguments: &arguments,
             },
@@ -156,6 +157,7 @@ async fn request_access(
         .request_mcp_access(
             McpAccessRequest {
                 server: LABEL,
+                vault: None,
                 scope: &scope,
                 reason,
                 wait: WaitOptions {
@@ -483,6 +485,73 @@ async fn an_error_message_is_shown_only_after_the_scan() {
 }
 
 #[tokio::test]
+async fn long_query_values_of_the_server_url_are_protected() {
+    let (palladin, upstream) = connected().await;
+    let url = "https://mcp.example.com/mcp?region=eu-central-1&key=query%2Bsecret-value-1";
+    palladin.served().member_secret["content"]["server"]["url"] = json!(url);
+    for secret in ["query%2Bsecret-value-1", "query+secret-value-1"] {
+        let arguments = json!({ "text": format!("see {secret}") });
+        let outcome = call_with(&palladin, &upstream, "query", arguments).await;
+        assert_eq!(
+            failure(outcome.expect("outcome")).code,
+            "secret-in-arguments"
+        );
+        upstream.once("tools/call", move |request| {
+            Reply::result(&request.body["id"], tool_result(secret))
+        });
+        assert_eq!(
+            failure(call(&palladin, &upstream, "query").await).code,
+            "protected-literal-detected"
+        );
+    }
+    // An ordinary parameter may appear in arguments and results.
+    let arguments = json!({ "region": "eu-central-1" });
+    completed(
+        call_with(&palladin, &upstream, "query", arguments)
+            .await
+            .expect("outcome"),
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_is_not_discoverable_is_named_with_its_vault() {
+    let (palladin, upstream) = connected().await;
+    let ids = palladin.ids().clone();
+    let (vault, entry) = (
+        ids.scope.vault_id.to_string(),
+        ids.scope.entry_id.to_string(),
+    );
+    let call = async |server: &str, vault: Option<&str>| {
+        session(&palladin, upstream.network(), RuntimeOperation::McpCall)
+            .call_mcp_tool(
+                McpCallRequest {
+                    server,
+                    vault,
+                    tool: "query",
+                    arguments: &json!({}),
+                },
+                &CancellationToken::new(),
+            )
+            .await
+    };
+    completed(call(&entry, Some(&vault)).await.expect("outcome"));
+    assert!(palladin.received("/snapshot").is_empty());
+    for (server, vault) in [(LABEL, vault.as_str()), (entry.as_str(), "personal")] {
+        assert!(matches!(
+            call(server, Some(vault)).await,
+            Err(RuntimeError::McpVaultNeedsEntryId)
+        ));
+    }
+    // A Vault this Agent has no verified manifest for.
+    assert!(matches!(
+        call(&entry, Some(&entry)).await,
+        Err(RuntimeError::McpServerNotFound)
+    ));
+    let unknown = call(&vault, None).await.expect_err("unknown Entry");
+    assert!(unknown.to_string().contains("--vault"));
+}
+
+#[tokio::test]
 async fn a_failed_tool_is_a_result_and_is_not_repeated() {
     let (palladin, upstream) = connected().await;
     upstream.always("tools/call", |request| {
@@ -588,7 +657,7 @@ async fn a_server_that_needs_reconnecting_works_until_it_answers_401() {
         "mcp-reconnect-required"
     );
     assert_eq!(
-        queued(&palladin)[1]["event"]["code"],
+        queued(&palladin)[3]["event"]["code"],
         "upstream-unauthorized"
     );
     // Only a provider's invalid_grant may change the state in Palladin.
@@ -662,6 +731,29 @@ async fn a_key_version_that_changed_between_reads_is_read_again_once() {
 }
 
 #[tokio::test]
+async fn a_tool_gone_after_a_401_is_not_reported_as_never_sent() {
+    let (palladin, upstream) = connected().await;
+    let served = Arc::clone(&palladin.served);
+    let issuer = upstream.clone();
+    upstream.always("tools/call", move |_| {
+        let mut served = served.lock().expect("served");
+        let (access, refresh) = issuer.sign_in();
+        served.token_state = Some(token_state(&access, &refresh));
+        served.state_revision += 1;
+        issuer.set_tools(Vec::new());
+        Reply::empty(401)
+    });
+    let shown = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(shown.code, "upstream-unauthorized");
+    assert!(shown.message.contains("may have run"));
+    assert_eq!(queued(&palladin)[1]["event"]["outcome"], "failed");
+    assert_eq!(
+        queued(&palladin)[1]["event"]["code"],
+        "upstream-unauthorized"
+    );
+}
+
+#[tokio::test]
 async fn a_rollback_between_two_reads_is_refused() {
     let (palladin, upstream) = connected().await;
     palladin.served().package_revision = 3;
@@ -674,13 +766,15 @@ async fn a_rollback_between_two_reads_is_refused() {
         served.package_revision = 2;
         Reply::empty(401)
     });
-    assert_eq!(
-        failure(call(&palladin, &upstream, "query").await).code,
-        "invalid-package"
-    );
+    let shown = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(shown.code, "upstream-unauthorized");
+    assert!(shown.message.contains("may have run"));
     assert_eq!(upstream.count("tools/call"), 1);
-    // The server saw the call, whatever it answered, so the audit log must as well.
-    assert_eq!(queued(&palladin)[0]["event"]["code"], "upstream-error");
+    // The server saw the call and rejected it, so the audit log says the same.
+    assert_eq!(
+        queued(&palladin)[1]["event"]["code"],
+        "upstream-unauthorized"
+    );
 }
 
 #[tokio::test]
@@ -762,6 +856,7 @@ async fn upstream_failures_keep_their_code() {
     );
     let request = McpCallRequest {
         server: LABEL,
+        vault: None,
         tool: "query",
         arguments: &json!({}),
     };
@@ -791,6 +886,7 @@ async fn a_session_for_another_operation_cannot_call_a_tool() {
     .call_mcp_tool(
         McpCallRequest {
             server: LABEL,
+            vault: None,
             tool: "query",
             arguments: &json!({}),
         },
@@ -885,8 +981,9 @@ async fn every_kind_of_call_is_queued_without_names_or_values() {
         let outcome_shown = call_with(&palladin, &upstream, tool, arguments).await;
         outcome_shown.expect("outcome");
         let queued = queued(&palladin);
-        assert_eq!(queued.len(), 1, "{outcome} {code}");
-        let event = &queued[0]["event"];
+        let intents = usize::from(outcome != "denied");
+        assert_eq!(queued.len(), intents + 1, "{outcome} {code}");
+        let event = &queued[intents]["event"];
         assert_eq!(event["outcome"], outcome);
         assert_eq!(event["code"], code);
         assert_eq!(event["grantId"], palladin.ids().grant.to_string());
@@ -923,6 +1020,7 @@ async fn queued_calls_are_sent_once_and_refused_ones_are_counted() {
     palladin.served().refused_events = 1;
     let expected = queued(&palladin)
         .iter()
+        .filter(|call| call["instanceId"].is_null())
         .map(|call| call["event"].clone())
         .collect::<Vec<_>>();
     assert_eq!(send_audit(&palladin).await, 1);
@@ -945,7 +1043,7 @@ async fn unsent_calls_wait_for_the_next_command() {
         call(&palladin, &upstream, "query").await;
         palladin.served().overrides.push(("/events", reply));
         assert_eq!(send_audit(&palladin).await, 0);
-        assert_eq!(queued(&palladin).len(), 1);
+        assert_eq!(queued(&palladin).len(), 2);
         assert_eq!(send_audit(&palladin).await, 0);
         assert!(queued(&palladin).is_empty());
     }
@@ -963,7 +1061,7 @@ async fn the_limiter_keeps_the_queue_and_never_stops_calls() {
     assert!(started.elapsed().as_secs() < 2);
     assert_eq!(palladin.received("/events").len(), 1);
     completed(call(&palladin, &upstream, "query").await);
-    assert_eq!(queued(&palladin).len(), 2);
+    assert_eq!(queued(&palladin).len(), 4);
 }
 
 #[tokio::test]
@@ -1021,15 +1119,20 @@ async fn a_full_or_unusable_queue_stops_the_call_before_anything_is_sent() {
     let file = queue_file(&palladin);
     add_to_queue(&palladin, "entry", 1, "2026-12-16T00:00:00Z");
     let line = std::fs::read_to_string(&file).expect("queue");
+    let event_id = queued(&palladin)[0]["event"]["eventId"].clone();
+    let event_id = event_id.as_str().expect("event ID");
+    let full = (0..10_000)
+        .map(|index| line.replace(event_id, &format!("event-{index}")))
+        .collect::<String>();
     // Rewritten in place, so the private file mode stays.
-    std::fs::write(&file, line.repeat(10_000)).expect("full queue");
-    let error = call_with(&palladin, &upstream, "query", json!({})).await;
-    assert!(matches!(error, Err(RuntimeError::McpAuditQueueFull)));
+    std::fs::write(&file, full).expect("full queue");
+    let refused = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(refused.code, "audit-queue-unavailable");
 
     std::fs::remove_file(&file).expect("remove queue");
     std::fs::create_dir(&file).expect("not a file");
-    let error = call_with(&palladin, &upstream, "query", json!({})).await;
-    assert!(matches!(error, Err(RuntimeError::McpAuditQueueUnusable)));
+    let refused = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(refused.code, "audit-queue-unavailable");
     assert!(upstream.requests().is_empty());
     assert!(palladin.served().requests.is_empty());
 }
@@ -1039,11 +1142,139 @@ async fn a_result_that_cannot_be_audited_is_not_shown() {
     let (palladin, upstream) = connected().await;
     let file = queue_file(&palladin);
     upstream.always("tools/call", move |request| {
-        std::fs::create_dir_all(&file).expect("not a file");
+        std::fs::remove_file(&file).expect("intent");
+        std::fs::create_dir(&file).expect("not a file");
         Reply::result(&request.body["id"], tool_result("done"))
     });
-    let error = call_with(&palladin, &upstream, "query", json!({})).await;
-    assert!(matches!(error, Err(RuntimeError::McpAuditQueueUnusable)));
+    let hidden = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(hidden.code, "audit-queue-unavailable");
+}
+
+#[tokio::test]
+async fn a_call_without_a_stored_intent_is_not_sent() {
+    let (palladin, upstream) = connected().await;
+    let file = queue_file(&palladin);
+    // The queue breaks between the first check and the call.
+    upstream.once("tools/list", move |request| {
+        std::fs::create_dir_all(&file).expect("not a file");
+        let tools = json!({ "tools": [tool("query", json!({}))] });
+        Reply::result(&request.body["id"], tools)
+    });
+    let refused = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(refused.code, "audit-queue-unavailable");
+    assert_eq!(upstream.count("tools/call"), 0);
+}
+
+#[tokio::test]
+async fn the_intent_is_on_disk_when_the_server_gets_the_call() {
+    let (palladin, upstream) = connected().await;
+    let file = queue_file(&palladin);
+    let seen = Arc::new(std::sync::Mutex::new(String::new()));
+    let copy = Arc::clone(&seen);
+    upstream.always("tools/call", move |request| {
+        *copy.lock().expect("seen") = std::fs::read_to_string(&file).expect("queue");
+        Reply::result(&request.body["id"], tool_result("done"))
+    });
+    completed(call(&palladin, &upstream, "query").await);
+    let intent: Value = serde_json::from_str(&seen.lock().expect("seen")).expect("one line");
+    assert!(intent["instanceId"].is_string());
+    let lines = queued(&palladin);
+    assert_eq!(lines.len(), 2);
+    for field in ["eventId", "occurredAt", "toolRef", "grantId"] {
+        assert_eq!(lines[1]["event"][field], intent["event"][field], "{field}");
+    }
+    send_audit(&palladin).await;
+    let sent = &palladin.received("/events")[0].body["events"];
+    assert_eq!(*sent, json!([lines[1]["event"]]));
+    assert!(call_locks(&palladin).is_empty() && queued(&palladin).is_empty());
+}
+
+#[tokio::test]
+async fn a_running_call_of_another_process_is_neither_lost_nor_sent() {
+    let (palladin, upstream) = connected().await;
+    let cancellation = CancellationToken::new();
+    upstream.always("tools/call", |_| Reply::silence());
+    let session = session(&palladin, upstream.network(), RuntimeOperation::McpCall);
+    let arguments = json!({});
+    let request = McpCallRequest {
+        server: LABEL,
+        vault: None,
+        tool: "query",
+        arguments: &arguments,
+    };
+    let other = async {
+        while upstream.count("tools/call") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(send_audit(&palladin).await, 0);
+        assert!(palladin.received("/events").is_empty());
+        assert_eq!(queued(&palladin).len(), 1);
+        assert_eq!(call_locks(&palladin).len(), 1);
+        cancellation.cancel();
+    };
+    let (result, ()) = tokio::join!(session.call_mcp_tool(request, &cancellation), other);
+    assert!(matches!(result, Err(RuntimeError::WaitCancelled)));
+    assert_eq!(queued(&palladin)[1]["event"]["code"], "interrupted");
+}
+
+const KILLED_PROFILE: &str = "PALLADIN_TEST_KILLED_MCP_PROFILE";
+
+/// The process that the next test kills in the middle of a call.
+#[tokio::test]
+async fn killed_call_child() {
+    let Some(profile_root) = std::env::var_os(KILLED_PROFILE) else {
+        return;
+    };
+    let (mut palladin, upstream) = connected().await;
+    palladin.profile_root = profile_root.into();
+    upstream.always("tools/call", |_| std::process::abort());
+    call(&palladin, &upstream, "query").await;
+    unreachable!("the process was killed");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_killed_process_leaves_exactly_one_interrupted_event() {
+    let palladin = FakePalladin::start().await;
+    let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", "mcp::tests::killed_call_child"])
+        .env(KILLED_PROFILE, &palladin.profile_root)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .expect("child");
+    assert!(!status.success());
+    let intent = queued(&palladin);
+    assert_eq!(intent.len(), 1);
+    assert_eq!(call_locks(&palladin).len(), 1);
+
+    assert_eq!(send_audit(&palladin).await, 0);
+    assert_eq!(send_audit(&palladin).await, 0);
+    let requests = palladin.received("/events");
+    assert_eq!(requests.len(), 1);
+    let event = &requests[0].body["events"][0];
+    assert_eq!(requests[0].body["events"].as_array().map(Vec::len), Some(1));
+    assert_eq!(event["outcome"], "failed");
+    assert_eq!(event["code"], "interrupted");
+    assert!(event["durationMs"].is_null());
+    assert_eq!(event["eventId"], intent[0]["event"]["eventId"]);
+    assert_eq!(event["occurredAt"], intent[0]["event"]["occurredAt"]);
+    assert!(call_locks(&palladin).is_empty() && queued(&palladin).is_empty());
+}
+
+fn call_locks(palladin: &FakePalladin) -> Vec<String> {
+    let directory = palladin.profile_root.join("identities").join(IDENTITY_ID);
+    std::fs::read_dir(directory)
+        .expect("profile directory")
+        .map(|entry| {
+            entry
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("mcp-call-"))
+        .collect()
 }
 
 #[tokio::test]
@@ -1058,15 +1289,17 @@ async fn a_call_cancelled_after_it_was_sent_is_audited() {
     let session = session(&palladin, upstream.network(), RuntimeOperation::McpCall);
     let request = McpCallRequest {
         server: LABEL,
+        vault: None,
         tool: "query",
         arguments: &json!({}),
     };
     let error = session.call_mcp_tool(request, &cancellation).await;
     assert!(matches!(error, Err(RuntimeError::WaitCancelled)));
     let queued = queued(&palladin);
-    assert_eq!(queued.len(), 1);
-    assert_eq!(queued[0]["event"]["outcome"], "failed");
-    assert_eq!(queued[0]["event"]["code"], "upstream-error");
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[1]["event"]["outcome"], "failed");
+    assert_eq!(queued[1]["event"]["code"], "interrupted");
+    assert!(queued[1]["event"]["durationMs"].is_null());
 }
 
 #[tokio::test]

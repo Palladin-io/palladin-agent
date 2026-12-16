@@ -28,8 +28,9 @@ use serde_json::Value;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
-use crate::mcp_audit::McpCallRecord;
+use crate::mcp_audit::{INTERRUPTED, McpAuditQueue, McpCallRecord};
 use crate::{
     RuntimeError, RuntimeOperation, RuntimeSession, script_grant_status_as_access,
     vault_signing_key,
@@ -37,13 +38,16 @@ use crate::{
 
 /// Shorter values would match ordinary text.
 const MIN_PROTECTED_LITERAL_BYTES: usize = 8;
+/// Higher for the server URL, whose ordinary parameters also appear in good results.
+const MIN_PROTECTED_QUERY_BYTES: usize = 16;
 const MAX_RATE_LIMIT_WAIT_SECONDS: u64 = 5;
 /// `GrantMethods.Call`.
 const CALL_METHOD: u16 = 8;
 
 pub struct McpAccessRequest<'a> {
-    /// Entry ID or exact Discovery label.
+    /// As in [`McpCallRequest`].
     pub server: &'a str,
+    pub vault: Option<&'a str>,
     /// `{ kind, tools? }` of `palladin.mcp-grant-scope.v1`. Members may grant another scope.
     pub scope: &'a Value,
     pub reason: &'a str,
@@ -59,6 +63,8 @@ pub enum McpAccessDecision {
 pub struct McpCallRequest<'a> {
     /// Entry ID or exact Discovery label.
     pub server: &'a str,
+    /// Names the Vault of a server that Discovery does not show. `server` is then its Entry ID.
+    pub vault: Option<&'a str>,
     pub tool: &'a str,
     /// A JSON object.
     pub arguments: &'a Value,
@@ -102,6 +108,14 @@ impl McpFailure {
     }
 }
 
+/// What one attempt needs to leave a trace before it sends anything.
+struct AuditedCall<'a> {
+    audit: &'a McpAuditQueue,
+    record: &'a McpCallRecord,
+    /// Set while the server has the call and has not answered it.
+    in_flight: &'a AtomicBool,
+}
+
 /// Stops a call: a failure for the model, or an error of this runtime.
 enum Stop {
     Failed(McpFailure),
@@ -118,7 +132,12 @@ impl From<McpFailure> for Stop {
 
 impl From<RuntimeError> for Stop {
     fn from(error: RuntimeError) -> Self {
-        Self::Runtime(error)
+        match error {
+            RuntimeError::McpAuditQueueFull | RuntimeError::McpAuditQueueUnusable => {
+                McpFailure::new("audit-queue-unavailable", error.to_string()).into()
+            }
+            error => Self::Runtime(error),
+        }
     }
 }
 
@@ -295,7 +314,9 @@ impl RuntimeSession<'_> {
             .as_ref()
             .filter(|signing| signing.hybrid().is_some())
             .ok_or(RuntimeError::SigningKeyUpgradeRequired)?;
-        let target = self.resolve_mcp_target(request.server).await?;
+        let target = self
+            .resolve_mcp_target(request.server, request.vault)
+            .await?;
         let entry_id = target.scope.entry_id.to_string();
         let context = self.access_reason_context(&target.manifest, &entry_id, CALL_METHOD)?;
         let reason = seal_mcp_access_reason(request.reason, request.scope, context, signing)
@@ -346,52 +367,64 @@ impl RuntimeSession<'_> {
             biased;
             () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled.into()),
             opened = async {
-                let target = self.resolve_mcp_target(request.server).await?;
+                let target = self.resolve_mcp_target(request.server, request.vault).await?;
                 let access = self.open_mcp_access(&target, None).await?;
                 Ok::<_, Stop>((target, access))
             } => opened?,
         };
-        let sent = AtomicBool::new(false);
+        let record = McpCallRecord::new(
+            &target.scope,
+            access.grant_id.clone(),
+            access.references.tool_ref(request.tool)?,
+            self.api.now(),
+        )?;
+        let in_flight = AtomicBool::new(false);
+        let call = AuditedCall {
+            audit: &audit,
+            record: &record,
+            in_flight: &in_flight,
+        };
         let started = Instant::now();
         let result = tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(RuntimeError::WaitCancelled.into()),
-            result = self.perform_mcp_call(&target, &access, request, &sent) => result,
+            result = self.perform_mcp_call(&target, &access, request, &call) => result,
         };
-        if let Some((outcome, code)) = audited_outcome(&result, sent.into_inner()) {
+        let unanswered = in_flight.into_inner();
+        if let Some((outcome, code)) = audited_outcome(&result, record.has_intent(), unanswered) {
             let duration = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
-            audit.append(
-                &target.scope,
-                self.api.now(),
-                McpCallRecord {
-                    grant_id: access.grant_id,
-                    tool_ref: access.references.tool_ref(request.tool)?,
-                    outcome,
-                    code,
-                    duration_ms: (outcome != McpToolCallOutcome::Denied).then_some(duration),
-                },
-            )?;
+            let known = outcome != McpToolCallOutcome::Denied && code != Some(INTERRUPTED);
+            audit.finish(&record, outcome, code, known.then_some(duration))?;
         }
         match result {
             Err(Stop::Unauthorized) if access.reconnect_required => {
                 Err(McpFailure::reconnect_required().into())
             }
+            // The repetition after a 401 stopped early. Its reason says that nothing was sent,
+            // which is not true for the first attempt.
+            Err(Stop::Failed(failure))
+                if record.has_intent()
+                    && !failure.code.starts_with("upstream-")
+                    && failure.code != "protected-literal-detected" =>
+            {
+                Err(McpFailure::new(
+                    UpstreamError::Unauthorized.code(),
+                    "the MCP server rejected the credential and the call was not repeated; it may have run",
+                )
+                .into())
+            }
             result => result,
         }
     }
 
-    /// `sent` is set just before the tool call leaves, because from then on it may have run.
     async fn perform_mcp_call(
         &self,
         target: &McpTarget,
         access: &McpAccess,
         request: &McpCallRequest<'_>,
-        sent: &AtomicBool,
+        call: &AuditedCall<'_>,
     ) -> Result<Value, Stop> {
-        let call_id = time_ordered_uuid()?.to_string();
-        let first = self
-            .call_upstream(target, access, request, &call_id, sent)
-            .await;
+        let first = self.call_upstream(target, access, request, call).await;
         if !matches!(first, Err(CallError::Unauthorized)) {
             return Ok(first?);
         }
@@ -402,19 +435,37 @@ impl RuntimeSession<'_> {
         if renewed.grant_id != access.grant_id || renewed.same_credential(access) {
             return Ok(first?);
         }
-        Ok(self
-            .call_upstream(target, &renewed, request, &call_id, sent)
-            .await?)
+        Ok(self.call_upstream(target, &renewed, request, call).await?)
     }
 
-    async fn resolve_mcp_target(&self, server: &str) -> Result<McpTarget, RuntimeError> {
-        let batch = self.sync_local_discovery().await?;
-        let (vault_id, entry_id) = self.discovery.lock().await.mcp_server(server)?;
+    async fn resolve_mcp_target(
+        &self,
+        server: &str,
+        vault: Option<&str>,
+    ) -> Result<McpTarget, RuntimeError> {
+        let (batch, vault_id, entry_id) = match vault {
+            None => {
+                let batch = self.sync_local_discovery().await?;
+                let (vault_id, entry_id) = self.discovery.lock().await.mcp_server(server)?;
+                (batch, vault_id, entry_id)
+            }
+            Some(vault) => {
+                let id = |text: &str| {
+                    Uuid::try_parse(text)
+                        .map(|id| id.to_string())
+                        .map_err(|_| RuntimeError::McpVaultNeedsEntryId)
+                };
+                let (vault_id, entry_id) = (id(vault)?, id(server)?);
+                let batch = self.prepare_manifest_batch(self.api.list_vault_manifests().await?)?;
+                self.persist_prepared_manifest_batch(&batch)?;
+                (batch, vault_id, entry_id)
+            }
+        };
         let anchor = batch
             .next_anchors
             .into_iter()
             .find(|anchor| anchor.vault_id == vault_id)
-            .ok_or(RuntimeError::UntrustedVaultManifest)?;
+            .ok_or(RuntimeError::McpServerNotFound)?;
         let manifest = batch
             .items
             .into_iter()
@@ -648,8 +699,7 @@ impl RuntimeSession<'_> {
         target: &McpTarget,
         access: &McpAccess,
         request: &McpCallRequest<'_>,
-        call_id: &str,
-        sent: &AtomicBool,
+        call: &AuditedCall<'_>,
     ) -> Result<Value, CallError> {
         if access.requires_approval {
             return Err(McpFailure::new(
@@ -684,45 +734,49 @@ impl RuntimeSession<'_> {
                     &target.scope.vault_id.to_string(),
                     &target.scope.entry_id.to_string(),
                     &access.grant_id,
-                    call_id,
+                    call.record.event_id(),
                 )
                 .await
                 .map_err(Stop::from)?;
         }
-        sent.store(true, Ordering::Relaxed);
+        // The repetition after a 401 belongs to the same intent.
+        if !call.record.has_intent() {
+            call.audit.write_intent(call.record).map_err(Stop::from)?;
+        }
+        call.in_flight.store(true, Ordering::Relaxed);
         let result = upstream.call_tool(tool, request.arguments).await;
+        call.in_flight.store(false, Ordering::Relaxed);
         access.release(result)
     }
 }
 
 /// What the audit log says about a call, or `None` for one that stopped inside Palladin. A call
-/// that was sent always has an event: after a cancellation or a later error of this runtime the
-/// server may still have run the tool.
+/// with an intent always has an event, also when a later step of this runtime failed.
 fn audited_outcome(
     result: &Result<Value, Stop>,
-    sent: bool,
+    has_intent: bool,
+    unanswered: bool,
 ) -> Option<(McpToolCallOutcome, Option<&'static str>)> {
-    let possibly_run = sent.then_some((McpToolCallOutcome::Failed, Some("upstream-error")));
-    match result {
-        Ok(result) if result["isError"] == true => {
-            Some((McpToolCallOutcome::Failed, Some("tool-error")))
+    let rejected = UpstreamError::Unauthorized.code();
+    let (outcome, code) = match result {
+        Ok(result) if result["isError"] == true => (McpToolCallOutcome::Failed, Some("tool-error")),
+        Ok(_) => (McpToolCallOutcome::Called, None),
+        Err(Stop::Unauthorized) => (McpToolCallOutcome::Failed, Some(rejected)),
+        Err(Stop::Failed(McpFailure {
+            code: code @ ("outside-scope" | "catalog-approval-pending" | "secret-in-arguments"),
+            ..
+        })) if !has_intent => (McpToolCallOutcome::Denied, Some(*code)),
+        Err(Stop::Failed(McpFailure { code, .. }))
+            if code.starts_with("upstream-") || *code == "protected-literal-detected" =>
+        {
+            (McpToolCallOutcome::Failed, Some(*code))
         }
-        Ok(_) => Some((McpToolCallOutcome::Called, None)),
-        Err(Stop::Failed(failure)) => match failure.code {
-            "outside-scope" | "catalog-approval-pending" | "secret-in-arguments" => {
-                Some((McpToolCallOutcome::Denied, Some(failure.code)))
-            }
-            code if code.starts_with("upstream-") || code == "protected-literal-detected" => {
-                Some((McpToolCallOutcome::Failed, Some(code)))
-            }
-            _ => possibly_run,
-        },
-        Err(Stop::Unauthorized) => Some((
-            McpToolCallOutcome::Failed,
-            Some(UpstreamError::Unauthorized.code()),
-        )),
-        Err(Stop::Runtime(_)) => possibly_run,
-    }
+        _ if unanswered => (McpToolCallOutcome::Failed, Some(INTERRUPTED)),
+        // Only a 401 lets the runtime go on after an answer.
+        _ if has_intent => (McpToolCallOutcome::Failed, Some(rejected)),
+        _ => return None,
+    };
+    Some((outcome, code))
 }
 
 /// Keeps "the credential was rejected" apart, because only that may lead to a second attempt.
@@ -837,6 +891,10 @@ impl McpAccess {
             .collect::<Vec<_>>();
         let keys = ["stateKey", "catalogKey", "policyKey"]
             .map(|key| connection.content[key]["value"].as_str());
+        let url = connection.content["server"]["url"]
+            .as_str()
+            .unwrap_or_default();
+        let query_values = protected_query_values(url);
         let protected = ProtectedLiterals::new(
             [
                 token("accessToken"),
@@ -848,7 +906,8 @@ impl McpAccess {
             .into_iter()
             .chain(keys)
             .flatten()
-            .chain(extra_headers.iter().map(|(_, value)| value.expose_secret())),
+            .chain(extra_headers.iter().map(|(_, value)| value.expose_secret()))
+            .chain(query_values.iter().map(|value| value.as_str())),
         );
         Ok(Some(Self {
             grant_id: response.grant_id.clone(),
@@ -864,11 +923,7 @@ impl McpAccess {
                 || policy.as_value()["autoApproveToolChanges"] != true,
             policy,
             reconnect_required: response.connection_state == McpConnectionState::ReconnectRequired,
-            url: secret(
-                connection.content["server"]["url"]
-                    .as_str()
-                    .unwrap_or_default(),
-            ),
+            url: secret(url),
             credential,
             extra_headers,
             protected,
@@ -946,6 +1001,22 @@ impl McpAccess {
     }
 }
 
+/// Long query values of the server URL, as written and decoded: some servers take their key there.
+fn protected_query_values(url: &str) -> Vec<Zeroizing<String>> {
+    let url = url.split('#').next().unwrap_or_default();
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    query
+        .split('&')
+        .map(|pair| pair.split_once('=').map_or(pair, |(_, value)| value))
+        .flat_map(|value| {
+            let decoded = percent_encoding::percent_decode_str(value).decode_utf8_lossy();
+            [value.to_owned(), decoded.into_owned()]
+        })
+        .filter(|value| value.len() >= MIN_PROTECTED_QUERY_BYTES)
+        .map(Zeroizing::new)
+        .collect()
+}
+
 fn revision(text: Option<&str>) -> Result<u64, Stop> {
     text.and_then(|text| text.parse().ok())
         .filter(|revision| *revision > 0)
@@ -961,7 +1032,7 @@ pub(crate) fn time_ordered_uuid() -> Result<Uuid, RuntimeError> {
     Ok(uuid::Builder::from_unix_timestamp_millis(milliseconds, &random).into_uuid())
 }
 
-fn mcp_key(key: &Value) -> Result<zeroize::Zeroizing<Vec<u8>>, CryptoError> {
+fn mcp_key(key: &Value) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
     mcp_objects::decode_key(key["value"].as_str().unwrap_or_default())
 }
 

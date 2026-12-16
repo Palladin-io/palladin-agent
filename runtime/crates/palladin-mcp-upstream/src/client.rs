@@ -3,6 +3,9 @@ use std::time::Duration;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Response, StatusCode};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value, json};
 use url::Url;
 
@@ -23,6 +26,7 @@ const MAX_CATALOG_PAGES: usize = 100;
 const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SESSION_ID_BYTES: usize = 1024;
 const MAX_ANNOTATION_BYTES: usize = 4096;
+const MAX_ANNOTATION_DEPTH: usize = 64;
 const HINTS: [&str; 4] = [
     "readOnlyHint",
     "destructiveHint",
@@ -54,6 +58,14 @@ impl ListedTool {
     pub fn annotations(&self) -> &Value {
         &self.annotations
     }
+}
+
+/// One page of `tools/list`. Each tool is parsed on its own.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ToolPage {
+    tools: Vec<Box<RawValue>>,
+    next_cursor: Option<Value>,
 }
 
 enum Era {
@@ -125,21 +137,17 @@ impl UpstreamClient {
         let mut names = BTreeSet::new();
         let mut page = self.first_page(&mut budget).await?;
         for _ in 0..MAX_CATALOG_PAGES {
-            let definitions = page
-                .get("tools")
-                .and_then(Value::as_array)
-                .ok_or(UpstreamError::InvalidResponse)?;
-            for tool in definitions.iter().filter_map(listed_tool) {
+            for tool in page.tools.iter().filter_map(|tool| listed_tool(tool)) {
                 // Two definitions of one name: a member's classification would fit either.
                 if !names.insert(tool.name().to_owned()) {
                     return Err(UpstreamError::InvalidResponse);
                 }
                 tools.push(tool);
             }
-            let Some(cursor) = page.get("nextCursor").filter(|cursor| !cursor.is_null()) else {
+            let Some(cursor) = page.next_cursor else {
                 return Ok(tools);
             };
-            let params = Map::from_iter([("cursor".to_owned(), cursor.clone())]);
+            let params = Map::from_iter([("cursor".to_owned(), cursor)]);
             page = self
                 .request("tools/list", params, Vec::new(), &mut budget)
                 .await?;
@@ -149,7 +157,7 @@ impl UpstreamClient {
 
     /// Tries the stateless protocol and falls back to `initialize` when the server does not know
     /// it. Listing has no side effect, so asking twice is safe.
-    async fn first_page(&mut self, budget: &mut usize) -> Result<Value, UpstreamError> {
+    async fn first_page(&mut self, budget: &mut usize) -> Result<ToolPage, UpstreamError> {
         self.era = Era::Modern;
         let (id, response) = self.send("tools/list", Map::new(), Vec::new()).await?;
         if !matches!(
@@ -192,7 +200,7 @@ impl UpstreamClient {
         ]);
         let (id, response) = self.send("initialize", params, Vec::new()).await?;
         let session = response.headers().get(&SESSION_ID).cloned();
-        let result =
+        let result: Value =
             completed(transport::read_answer(response, id, budget, self.stream_silence).await?)?;
         let version = LEGACY_VERSIONS
             .into_iter()
@@ -245,13 +253,13 @@ impl UpstreamClient {
         .await
     }
 
-    async fn request(
+    async fn request<T: DeserializeOwned>(
         &mut self,
         method: &'static str,
         params: Map<String, Value>,
         headers: Vec<(HeaderName, HeaderValue)>,
         budget: &mut usize,
-    ) -> Result<Value, UpstreamError> {
+    ) -> Result<T, UpstreamError> {
         let (id, response) = self.send(method, params, headers).await?;
         completed(transport::read_answer(response, id, budget, self.stream_silence).await?)
     }
@@ -317,20 +325,34 @@ async fn within<T>(
         .map_err(|_| UpstreamError::Timeout)?
 }
 
-fn completed(answer: Answer) -> Result<Value, UpstreamError> {
+fn completed<T: DeserializeOwned>(answer: Answer) -> Result<T, UpstreamError> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Kind {
+        result_type: Option<String>,
+    }
     let result = match answer {
         Answer::Result(result) => result,
         Answer::Error { code, message, .. } => return Err(UpstreamError::Rpc { code, message }),
     };
-    match result.get("resultType") {
-        None => Ok(result),
-        Some(kind) if kind == "complete" => Ok(result),
-        Some(kind) if kind == "input_required" => Err(UpstreamError::InputRequired),
+    // Also makes sure that the result is an object.
+    let kind = result
+        .get()
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Kind>(result.get()).ok())
+        .flatten()
+        .ok_or(UpstreamError::InvalidResponse)?;
+    match kind.result_type.as_deref() {
+        None | Some("complete") => {
+            serde_json::from_str(result.get()).map_err(|_| UpstreamError::InvalidResponse)
+        }
+        Some("input_required") => Err(UpstreamError::InputRequired),
         Some(_) => Err(UpstreamError::InvalidResponse),
     }
 }
 
-fn listed_tool(tool: &Value) -> Option<ListedTool> {
+fn listed_tool(tool: &RawValue) -> Option<ListedTool> {
+    let tool = serde_json::from_str::<Value>(tool.get()).ok()?;
     let name = tool.get("name")?.as_str()?;
     let nameable = (1..=128).contains(&name.len())
         && name
@@ -357,8 +379,18 @@ fn readable_annotations(annotations: &Value) -> bool {
                 .iter()
                 .all(|hint| members.get(*hint).is_none_or(Value::is_boolean))
                 && annotations.to_string().len() <= MAX_ANNOTATION_BYTES
+                && depth(annotations) <= MAX_ANNOTATION_DEPTH
         }
         _ => false,
+    }
+}
+
+/// Nesting levels; an object or array is one.
+fn depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(members) => 1 + members.values().map(depth).max().unwrap_or(0),
+        _ => 0,
     }
 }
 
