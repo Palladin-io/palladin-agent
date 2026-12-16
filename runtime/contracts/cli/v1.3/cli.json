@@ -29,6 +29,27 @@
       "argv": ["mcp", "call", "analytics", "query-run", "--arguments-stdin"],
       "name": "mcp",
       "secretOutput": false
+    },
+    {
+      "argv": [
+        "--id",
+        "codex",
+        "mcp",
+        "request",
+        "analytics",
+        "--tools",
+        "query-run,insight-list",
+        "--reason",
+        "Build the weekly report",
+        "--no-wait"
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["mcp", "request", "analytics", "--read-only", "--reason", "Weekly report", "--wait"],
+      "name": "mcp",
+      "secretOutput": false
     }
   ]
 }

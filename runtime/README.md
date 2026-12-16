@@ -204,6 +204,10 @@ model sees the tool result, never the token or API key. `<server>` is the Entry 
 Discovery label. The contract is `mcp-access/v1` of palladin-protocol; the vendored vectors are in
 [`contracts/mcp-access`](contracts/mcp-access/README.md).
 
+`palladin mcp request <server> --reason <text>` asks the Vault members for access, with
+`--read-only` (default), `--read-write`, `--all` or `--tools a,b`. The wanted tools are sealed
+inside the encrypted reason, so Palladin does not see them.
+
 - `palladin-mcp-upstream` is the only code that sends the credential. It accepts named HTTPS
   hosts whose every DNS answer is a public address and connects to exactly the checked address.
   It uses no proxy, cookies or decompression, follows one 307/308 inside the same origin, and

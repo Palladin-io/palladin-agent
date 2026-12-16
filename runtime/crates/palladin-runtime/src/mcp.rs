@@ -1,18 +1,23 @@
-//! `palladin mcp call`: opens the access material of one MCP server, applies the grant scope and
+//! `palladin mcp request` asks for access to one MCP server. `palladin mcp call` opens the access material of one MCP server, applies the grant scope and
 //! the secret scan, and sends one tool call through the safe upstream client.
 
 use palladin_api::{
-    ApiError, McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy, McpRejection,
+    ApiError, CredentialAccess, McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy,
+    McpRejection,
 };
 use palladin_core::public_store::PublicVaultTrustAnchor;
+use palladin_credential::wait::{
+    HeartbeatInfo, WaitError, WaitHints, WaitOptions, await_grant_exponential, resolve_wait_policy,
+};
 use palladin_crypto::mcp_access::{self, ExpectedMcpAccessContext};
 use palladin_crypto::mcp_objects::{
     self, McpDocument, McpEntryScope, McpObjectContext, McpToolAccess,
 };
 use palladin_crypto::vault_plaintext::parse_member_secret;
 use palladin_crypto::{
-    CryptoError, FullScriptMemberSecretContext, RecipientKeyKind,
-    decrypt_full_script_member_secret, verify_agent_wrapped_vault_key_producer,
+    CryptoError, FullScriptMemberSecretContext, RecipientKeyKind, VaultManifestV2,
+    decrypt_full_script_member_secret, seal_mcp_access_reason,
+    verify_agent_wrapped_vault_key_producer,
 };
 use palladin_mcp_upstream::{ListedTool, UpstreamClient, UpstreamError};
 use secrecy::{ExposeSecret, SecretString};
@@ -20,11 +25,31 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{RuntimeError, RuntimeOperation, RuntimeSession, vault_signing_key};
+use crate::{
+    RuntimeError, RuntimeOperation, RuntimeSession, script_grant_status_as_access,
+    vault_signing_key,
+};
 
 /// Shorter values would match ordinary text.
 const MIN_PROTECTED_LITERAL_BYTES: usize = 8;
 const MAX_RATE_LIMIT_WAIT_SECONDS: u64 = 5;
+/// `GrantMethods.Call`.
+const CALL_METHOD: u16 = 8;
+
+pub struct McpAccessRequest<'a> {
+    /// Entry ID or exact Discovery label.
+    pub server: &'a str,
+    /// `{ kind, tools? }` of `palladin.mcp-grant-scope.v1`. Members may grant another scope.
+    pub scope: &'a Value,
+    pub reason: &'a str,
+    pub wait: WaitOptions,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub enum McpAccessDecision {
+    Granted,
+    NotGranted(CredentialAccess),
+}
 
 pub struct McpCallRequest<'a> {
     /// Entry ID or exact Discovery label.
@@ -113,6 +138,7 @@ impl From<ApiError> for Stop {
 struct McpTarget {
     scope: McpEntryScope,
     anchor: PublicVaultTrustAnchor,
+    manifest: VaultManifestV2,
 }
 
 /// Revisions only grow. A lower one in the same process is a rollback by the server.
@@ -193,6 +219,83 @@ impl ProtectedLiterals {
 }
 
 impl RuntimeSession<'_> {
+    /// Asks the members for access and waits for their decision. Palladin sees that this Agent
+    /// asks for this Entry, not which tools it wants.
+    pub async fn request_mcp_access<H>(
+        &self,
+        request: McpAccessRequest<'_>,
+        cancellation: &CancellationToken,
+        heartbeat: H,
+    ) -> Result<McpAccessDecision, RuntimeError>
+    where
+        H: FnMut(HeartbeatInfo),
+    {
+        self.begin_operation(RuntimeOperation::McpRequest)?;
+        let operation = self.operation_cancellation(cancellation)?;
+        let cancellation = operation.token();
+        let (vault_id, requested) = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                self.ensure_authorized()?;
+                return Err(RuntimeError::WaitCancelled);
+            }
+            requested = self.send_mcp_access_request(&request) => requested?,
+        };
+        let grant_id = requested.grant_id.clone();
+        let hints = WaitHints {
+            poll_interval_ms: requested.poll_interval_ms,
+            max_wait_ms: requested.max_wait_ms,
+        };
+        let access = await_grant_exponential(
+            script_grant_status_as_access(requested),
+            resolve_wait_policy(request.wait, hints)?,
+            cancellation,
+            || async {
+                let status = self.api.get_grant_status(&vault_id, &grant_id).await?;
+                Ok(script_grant_status_as_access(status))
+            },
+            tokio::time::sleep,
+            heartbeat,
+        )
+        .await
+        .map_err(|error| match error {
+            WaitError::Cancelled => RuntimeError::WaitCancelled,
+            WaitError::Poll(error) => RuntimeError::Api(error),
+        })?;
+        self.ensure_authorized()?;
+        Ok(match access {
+            // How the shared wait reports an active grant.
+            CredentialAccess::Unavailable => McpAccessDecision::Granted,
+            access => McpAccessDecision::NotGranted(access),
+        })
+    }
+
+    async fn send_mcp_access_request(
+        &self,
+        request: &McpAccessRequest<'_>,
+    ) -> Result<(String, palladin_api::GrantStatusResponse), RuntimeError> {
+        let signing = self
+            .profile_signing
+            .as_ref()
+            .filter(|signing| signing.hybrid().is_some())
+            .ok_or(RuntimeError::SigningKeyUpgradeRequired)?;
+        let target = self.resolve_mcp_target(request.server).await?;
+        let entry_id = target.scope.entry_id.to_string();
+        let context = self.access_reason_context(&target.manifest, &entry_id, CALL_METHOD)?;
+        let reason = seal_mcp_access_reason(request.reason, request.scope, context, signing)
+            .map_err(|error| match error {
+                CryptoError::InvalidLength => RuntimeError::McpScopeTooLarge,
+                CryptoError::InvalidProfile => RuntimeError::InvalidMcpAccessRequest,
+                error => RuntimeError::Crypto(error),
+            })?;
+        let vault_id = target.manifest.vault_id;
+        let requested = self
+            .api
+            .request_mcp_access(&vault_id, &entry_id, &reason)
+            .await?;
+        Ok((vault_id, requested))
+    }
+
     /// Calls one tool. The credential goes only to the server's configured origin; a call that
     /// the grant does not cover, or that carries a protected value, is never sent.
     pub async fn call_mcp_tool(
@@ -249,6 +352,12 @@ impl RuntimeSession<'_> {
             .into_iter()
             .find(|anchor| anchor.vault_id == vault_id)
             .ok_or(RuntimeError::UntrustedVaultManifest)?;
+        let manifest = batch
+            .items
+            .into_iter()
+            .map(|item| item.manifest)
+            .find(|manifest| manifest.vault_id == vault_id)
+            .ok_or(RuntimeError::UntrustedVaultManifest)?;
         let uuid =
             |text: &str| Uuid::parse_str(text).map_err(|_| RuntimeError::InvalidPublicConfig);
         Ok(McpTarget {
@@ -258,6 +367,7 @@ impl RuntimeSession<'_> {
                 entry_id: uuid(&entry_id)?,
             },
             anchor,
+            manifest,
         })
     }
 

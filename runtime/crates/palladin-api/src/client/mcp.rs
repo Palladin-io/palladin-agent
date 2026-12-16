@@ -2,7 +2,9 @@
 
 use palladin_crypto::mcp_access::McpAccessPackage;
 use palladin_crypto::mcp_objects::McpObjectEnvelope;
-use palladin_crypto::{AgentWrappedVaultKey, MemberSecretEnvelope, VaultEntryKeyEnvelope};
+use palladin_crypto::{
+    AgentWrappedVaultKey, EncryptedReasonEnvelope, MemberSecretEnvelope, VaultEntryKeyEnvelope,
+};
 use reqwest::header::RETRY_AFTER;
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -110,6 +112,19 @@ impl ApiClient {
             .await
     }
 
+    /// Asks for access. The wanted tools are part of the encrypted reason. An active or pending
+    /// grant, or a member's refusal, is answered instead of a new request.
+    pub async fn request_mcp_access(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        encrypted_reason: &EncryptedReasonEnvelope,
+    ) -> Result<crate::GrantStatusResponse, ApiError> {
+        let body = serde_json::json!({ "encryptedReason": encrypted_reason });
+        self.mcp_post(vault_id, entry_id, "request-access", &body)
+            .await
+    }
+
     /// Counts one call against a use-limited grant. Repeating `call_id` counts nothing more.
     pub async fn count_mcp_use(
         &self,
@@ -194,6 +209,17 @@ mod tests {
             let full = response.authorization_source == McpAuthorizationSource::Full;
             assert_eq!(response.vault_entries.is_some(), full);
             assert_eq!(response.package.is_some(), !full);
+        }
+    }
+
+    #[test]
+    fn the_access_request_answer_of_the_contract_decodes() {
+        let route = route("agent-request-access");
+        for case in route["cases"].as_array().expect("cases") {
+            let body = case["response"]["body"].clone();
+            let response: crate::GrantStatusResponse =
+                serde_json::from_value(body).expect("grant status");
+            assert_eq!(response.status, crate::GrantStatus::Pending);
         }
     }
 

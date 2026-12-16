@@ -19,7 +19,7 @@ use browser_pairing::{
     MAX_PENDING_BROWSER_PAIRING_STATE_BYTES, PendingBrowserPairingState,
     PendingBrowserPairingStateError,
 };
-pub use mcp::{McpCallOutcome, McpCallRequest, McpFailure};
+pub use mcp::{McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure};
 pub use submission::{
     ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
     SubmissionRequestTarget, SubmissionResult, SubmissionSaved, SubmissionSecret,
@@ -228,6 +228,7 @@ pub enum RuntimeOperation {
     InjectCredential,
     ExecWithCredential,
     McpCall,
+    McpRequest,
     ReportCredentialStale,
     SubmitEntry,
     SubmissionStatus,
@@ -250,6 +251,7 @@ impl RuntimeOperation {
             Self::InjectCredential => "inject_credential",
             Self::ExecWithCredential => "exec_with_credential",
             Self::McpCall => "mcp_call",
+            Self::McpRequest => "mcp_request",
             Self::ReportCredentialStale => "report_credential_stale",
             Self::SubmitEntry => "submit_entry",
             Self::SubmissionStatus => "submission_status",
@@ -272,6 +274,7 @@ impl RuntimeOperation {
             Self::InjectCredential => AuthorizationPrompt::InjectCredential,
             Self::ExecWithCredential => AuthorizationPrompt::ExecWithCredential,
             Self::McpCall => AuthorizationPrompt::McpCall,
+            Self::McpRequest => AuthorizationPrompt::McpRequest,
             Self::ReportCredentialStale => AuthorizationPrompt::ReportCredentialStale,
             Self::SubmitEntry => AuthorizationPrompt::SubmitEntry,
             Self::SubmissionStatus => AuthorizationPrompt::Status,
@@ -356,6 +359,14 @@ pub enum OperationDescriptor {
         tool: String,
         arguments_digest: [u8; 32],
     },
+    McpRequest {
+        surface: InvocationSurface,
+        server: String,
+        /// The requested scope as JSON.
+        scope: String,
+        reason: String,
+        wait: WaitOptions,
+    },
     ReportCredentialStale {
         surface: InvocationSurface,
         vault_id: String,
@@ -412,6 +423,7 @@ impl OperationDescriptor {
             Self::InjectCredential { .. } => RuntimeOperation::InjectCredential,
             Self::ExecWithCredential { .. } => RuntimeOperation::ExecWithCredential,
             Self::McpCall { .. } => RuntimeOperation::McpCall,
+            Self::McpRequest { .. } => RuntimeOperation::McpRequest,
             Self::ReportCredentialStale { .. } => RuntimeOperation::ReportCredentialStale,
             Self::SubmitEntry { .. } => RuntimeOperation::SubmitEntry,
             Self::SubmissionStatus { .. } => RuntimeOperation::SubmissionStatus,
@@ -537,6 +549,19 @@ impl OperationDescriptor {
                 encoder.field(server.as_bytes());
                 encoder.field(tool.as_bytes());
                 encoder.field(arguments_digest);
+            }
+            Self::McpRequest {
+                surface,
+                server,
+                scope,
+                reason,
+                wait,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(server.as_bytes());
+                encoder.field(scope.as_bytes());
+                encoder.field(reason.as_bytes());
+                encoder.wait(*wait);
             }
             Self::ReportCredentialStale {
                 surface,
@@ -4788,7 +4813,6 @@ impl RuntimeSession<'_> {
             .ok_or(RuntimeError::UntrustedVaultManifest)?
             .manifest
             .clone();
-        let identity = self.agent_identity_binding_for_organization(&manifest.organization_id)?;
         let trusted_agent_access_epoch = batch
             .next_anchors
             .iter()
@@ -4803,7 +4827,32 @@ impl RuntimeSession<'_> {
         self.persist_prepared_manifest_batch(&batch)?;
 
         let reason = reason.ok_or(RuntimeError::UntrustedVaultManifest)?;
+        let context = self.access_reason_context(
+            &manifest,
+            request.entry_id,
+            credential_method_mask(method),
+        )?;
+        let organization_id = context.organization_id.to_string();
+        let encrypted_reason = self.api.encrypt_access_reason(reason, context)?;
+        Ok(PreparedCredentialOptions {
+            options: GetCredentialOptions {
+                encrypted_reason: Some(encrypted_reason),
+                method: Some(method),
+                requested_methods,
+            },
+            organization_id: Some(organization_id),
+            trusted_agent_access_epoch: Some(trusted_agent_access_epoch),
+        })
+    }
 
+    /// A new access request to the members of the Vault whose verified manifest this is.
+    fn access_reason_context(
+        &self,
+        manifest: &VaultManifestV2,
+        entry_id: &str,
+        requested_methods: u16,
+    ) -> Result<EncryptedReasonContext, RuntimeError> {
+        let identity = self.agent_identity_binding_for_organization(&manifest.organization_id)?;
         let mut request_id = [0_u8; 16];
         getrandom::fill(&mut request_id).map_err(|_| RuntimeError::RandomGenerationFailed)?;
         request_id[6] = (request_id[6] & 0x0f) | 0x40;
@@ -4817,33 +4866,20 @@ impl RuntimeSession<'_> {
             return Err(RuntimeError::KeyMigrationPending);
         }
         let recipient_fingerprint = decode_32_url(&manifest.vault_agent_message_key_fingerprint)?;
-        let encrypted_reason = self.api.encrypt_access_reason(
-            reason,
-            EncryptedReasonContext {
-                organization_id: identity.organization_id,
-                vault_id: Uuid::parse_str(request.vault_id)
-                    .map_err(|_| RuntimeError::InvalidPublicConfig)?,
-                entry_id: Uuid::parse_str(request.entry_id)
-                    .map_err(|_| RuntimeError::InvalidPublicConfig)?,
-                grant_request_id: Uuid::from_bytes(request_id),
-                agent_id: identity.agent_id,
-                request_revision: 1,
-                reason_key_version: 1,
-                agent_message_key_version: manifest.agent_message_key_version,
-                member_key_generation: manifest.agent_message_key_version,
-                requested_methods: credential_method_mask(method),
-                recipient_agent_message_public_key: recipient_key,
-                recipient_agent_message_key_fingerprint: recipient_fingerprint,
-            },
-        )?;
-        Ok(PreparedCredentialOptions {
-            options: GetCredentialOptions {
-                encrypted_reason: Some(encrypted_reason),
-                method: Some(method),
-                requested_methods,
-            },
-            organization_id: Some(identity.organization_id.to_string()),
-            trusted_agent_access_epoch: Some(trusted_agent_access_epoch),
+        Ok(EncryptedReasonContext {
+            organization_id: identity.organization_id,
+            vault_id: Uuid::parse_str(&manifest.vault_id)
+                .map_err(|_| RuntimeError::InvalidPublicConfig)?,
+            entry_id: Uuid::parse_str(entry_id).map_err(|_| RuntimeError::InvalidPublicConfig)?,
+            grant_request_id: Uuid::from_bytes(request_id),
+            agent_id: identity.agent_id,
+            request_revision: 1,
+            reason_key_version: 1,
+            agent_message_key_version: manifest.agent_message_key_version,
+            member_key_generation: manifest.agent_message_key_version,
+            requested_methods,
+            recipient_agent_message_public_key: recipient_key,
+            recipient_agent_message_key_fingerprint: recipient_fingerprint,
         })
     }
 
@@ -6942,6 +6978,16 @@ pub enum RuntimeError {
     McpServerNotFound,
     #[error("several MCP servers have this label; use one of these Entry IDs: {}", .0.join(", "))]
     AmbiguousMcpServer(Vec<String>),
+    #[error(
+        "mcp-scope-too-large: the reason and the tool list do not fit one request; name fewer tools or ask with --read-only"
+    )]
+    McpScopeTooLarge,
+    #[error(
+        "the access request is invalid; the reason must have 1 to 4096 characters and tool names only letters, digits, '_', '-' and '.'"
+    )]
+    InvalidMcpAccessRequest,
+    #[error("this Agent must finish its signing key upgrade first; run palladin status")]
+    SigningKeyUpgradeRequired,
     #[error("Agent Submission verification failed: {0}")]
     Submission(#[from] palladin_crypto::SubmissionError),
     #[error(

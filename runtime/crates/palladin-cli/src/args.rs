@@ -508,6 +508,43 @@ pub enum McpCommand {
     },
     /// Call one tool of an MCP server stored in Palladin. The server's credential is never shown.
     Call(McpCallArgs),
+    /// Ask the Vault members for access to an MCP server.
+    Request(McpRequestArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct McpRequestArgs {
+    /// Entry ID or label of the MCP server, as shown by search.
+    pub server: String,
+    #[command(flatten)]
+    pub scope: McpScopeArgs,
+    /// Explain why this Agent needs access.
+    #[arg(long)]
+    pub reason: String,
+    /// Wait for the decision. This is the default.
+    #[arg(long, overrides_with = "no_wait")]
+    pub wait: bool,
+    /// Return immediately when approval is pending.
+    #[arg(long, overrides_with = "wait")]
+    pub no_wait: bool,
+}
+
+/// At most one; without any the request is for read-only tools.
+#[derive(Debug, Args)]
+#[group(multiple = false)]
+pub struct McpScopeArgs {
+    /// Tools that only read. This is the default.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Every tool except destructive ones.
+    #[arg(long)]
+    pub read_write: bool,
+    /// Every tool, destructive ones included.
+    #[arg(long)]
+    pub all: bool,
+    /// Exactly these tools.
+    #[arg(long, value_name = "NAME,NAME", value_delimiter = ',', num_args = 1)]
+    pub tools: Vec<String>,
 }
 
 #[derive(Debug, Args)]

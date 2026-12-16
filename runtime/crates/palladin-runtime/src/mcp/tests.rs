@@ -8,17 +8,21 @@ use std::sync::atomic::AtomicBool;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use palladin_api::CredentialAccess;
 use palladin_core::public_store::{
     HYBRID_PROFILE_SCHEMA_VERSION, PublicAgentEntry, PublicProfileConfig, PublicSigningKey,
 };
+use palladin_credential::wait::WaitOptions;
 use palladin_mcp_fake::{Era, FakeUpstream, Reply, tool, tool_result};
 use palladin_mcp_upstream::Network;
 use palladin_platform::secure_store::{OperationAuthorization, OperationScope};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use self::fake_palladin::{FakePalladin, LABEL, agent_signing, policy, token_state};
-use super::{McpCallOutcome, McpCallRequest, McpFailure};
+use self::fake_palladin::{
+    FakePalladin, LABEL, agent_signing, open_access_reason, policy, token_state,
+};
+use super::{McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure};
 use crate::discovery::LocalDiscoveryIndex;
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession};
 
@@ -141,6 +145,94 @@ fn completed(outcome: McpCallOutcome) -> Value {
         McpCallOutcome::Completed(result) => result,
         McpCallOutcome::Failed(failure) => panic!("unexpected failure {failure:?}"),
     }
+}
+
+async fn request_access(
+    palladin: &FakePalladin,
+    scope: Value,
+    reason: &str,
+) -> Result<McpAccessDecision, RuntimeError> {
+    session(palladin, Network::public(), RuntimeOperation::McpRequest)
+        .request_mcp_access(
+            McpAccessRequest {
+                server: LABEL,
+                scope: &scope,
+                reason,
+                wait: WaitOptions {
+                    wait_ms: Some(0),
+                    ..WaitOptions::default()
+                },
+            },
+            &CancellationToken::new(),
+            |_| {},
+        )
+        .await
+}
+
+#[tokio::test]
+async fn an_access_request_shows_the_tools_to_members_only() {
+    let palladin = FakePalladin::start().await;
+    let scope = json!({ "kind": "selected", "tools": ["insight-list", "query-run"] });
+    let decision = request_access(&palladin, scope.clone(), " Weekly report ").await;
+    assert!(matches!(
+        decision.expect("decision"),
+        McpAccessDecision::NotGranted(CredentialAccess::Pending { .. })
+    ));
+    let requests = palladin.received("/request-access");
+    assert_eq!(requests.len(), 1);
+    for hidden in ["query-run", "insight-list", "selected", "Weekly"] {
+        assert!(!requests[0].contains(hidden), "{hidden}");
+    }
+    let envelope = &requests[0].body["encryptedReason"];
+    assert_eq!(envelope["descriptor"]["binding"]["requestedMethods"], 8);
+    assert_eq!(
+        open_access_reason(palladin.ids(), envelope),
+        json!({ "reason": "Weekly report", "mcpScope": scope })
+    );
+}
+
+#[tokio::test]
+async fn an_access_request_reports_the_members_decision() {
+    for (status, expected) in [
+        ("active", McpAccessDecision::Granted),
+        (
+            "denied",
+            McpAccessDecision::NotGranted(CredentialAccess::Denied),
+        ),
+        (
+            "revoked",
+            McpAccessDecision::NotGranted(CredentialAccess::Revoked),
+        ),
+    ] {
+        let palladin = FakePalladin::start().await;
+        let answer = json!({ "grantId": palladin.ids().grant.to_string(), "status": status });
+        palladin
+            .served()
+            .overrides
+            .push(("/request-access", Reply::json(200, &answer)));
+        let decision = request_access(&palladin, json!({ "kind": "readOnly" }), "why").await;
+        assert_eq!(decision.expect("decision"), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_access_request_that_cannot_be_sealed_is_not_sent() {
+    let palladin = FakePalladin::start().await;
+    let many = (0..1000)
+        .map(|index| format!("tool-{index:04}"))
+        .collect::<Vec<_>>();
+    let large = json!({ "kind": "selected", "tools": many });
+    let error = request_access(&palladin, large, "why").await;
+    assert!(matches!(error, Err(RuntimeError::McpScopeTooLarge)));
+    for (scope, reason) in [
+        (json!({ "kind": "selected", "tools": ["bad name"] }), "why"),
+        (json!({ "kind": "selected", "tools": [] }), "why"),
+        (json!({ "kind": "readOnly" }), "  "),
+    ] {
+        let error = request_access(&palladin, scope, reason).await;
+        assert!(matches!(error, Err(RuntimeError::InvalidMcpAccessRequest)));
+    }
+    assert!(palladin.received("/request-access").is_empty());
 }
 
 #[tokio::test]

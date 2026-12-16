@@ -9,8 +9,9 @@ use palladin_api::{CredentialMethod, ReportCredentialStaleInput, StaleReasonCode
 use palladin_browser_bridge::{InjectionFormDefinition, ProviderId};
 use palladin_cli::args::{
     AgentsCommand, BrowserCommand, CharacterClassArg, Cli, Commands, ConnectArgs, ExecArgs,
-    GetArgs, InjectArgs, McpCallArgs, McpCommand, PairAgentArgs, ProgressArg, ReportStaleArgs,
-    SearchArgs, SecurityCommand, StaleCodeArg, SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
+    GetArgs, InjectArgs, McpCallArgs, McpCommand, McpRequestArgs, McpScopeArgs, PairAgentArgs,
+    ProgressArg, ReportStaleArgs, SearchArgs, SecurityCommand, StaleCodeArg, SubmitCommand,
+    SubmitEntryTypeArg, SubmitSecretArgs,
 };
 use palladin_cli::browser::{
     BrowserInstallError, HostKeyProtection, install_manifest, manifest_status, remove_manifest,
@@ -59,10 +60,10 @@ use palladin_platform::secure_store::{
     SecretStore, StoreError, storage_tier_description,
 };
 use palladin_runtime::{
-    BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpCallOutcome,
-    McpCallRequest, OperationConnection, OperationDescriptor, SubmissionHint, SubmissionNotSaved,
-    SubmissionRequest, SubmissionRequestTarget, SubmissionResult, SubmissionSecret,
-    open_system_browser,
+    BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpAccessDecision,
+    McpAccessRequest, McpCallOutcome, McpCallRequest, OperationConnection, OperationDescriptor,
+    SubmissionHint, SubmissionNotSaved, SubmissionRequest, SubmissionRequestTarget,
+    SubmissionResult, SubmissionSecret, open_system_browser,
 };
 #[cfg(windows)]
 use palladin_windows_broker::BrokerSecretStore;
@@ -840,6 +841,7 @@ async fn mcp(
 ) -> ExitCode {
     match command {
         McpCommand::Call(args) => mcp_call(&service, profile.as_deref(), args).await,
+        McpCommand::Request(args) => mcp_request(&service, profile.as_deref(), args).await,
         McpCommand::Serve { host } => {
             #[cfg(target_os = "linux")]
             let authenticated_broker = match hardened_linux_worker_root() {
@@ -880,6 +882,85 @@ async fn mcp(
             }
         }
     }
+}
+
+async fn mcp_request(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    args: McpRequestArgs,
+) -> ExitCode {
+    let scope = requested_mcp_scope(args.scope);
+    let wait = WaitOptions {
+        wait_ms: args.no_wait.then_some(0),
+        poll_ms: None,
+        progress: None,
+    };
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let descriptor = OperationDescriptor::McpRequest {
+        surface: InvocationSurface::Cli,
+        server: args.server.clone(),
+        scope: scope.to_string(),
+        reason: args.reason.clone(),
+        wait,
+    };
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let request = McpAccessRequest {
+        server: &args.server,
+        scope: &scope,
+        reason: &args.reason,
+        wait,
+    };
+    let decision = session
+        .request_mcp_access(request, &signal_cancellation_token(), |heartbeat| {
+            if let Some(line) = heartbeat_line(ProgressMode::default(), &heartbeat) {
+                eprint!("{line}");
+            }
+        })
+        .await;
+    match decision {
+        Ok(McpAccessDecision::Granted) => {
+            println!("Access is active. Call a tool with palladin mcp call.");
+            ExitCode::SUCCESS
+        }
+        Ok(McpAccessDecision::NotGranted(access)) => {
+            if let Some(message) = access_message(&access, CredentialMethod::Exec) {
+                eprintln!("Error: {}", safe_terminal_text(&message));
+            }
+            ExitCode::from(exit_code_for_access(&access))
+        }
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+/// The narrowest scope unless the caller names another one. Members see what was asked for.
+fn requested_mcp_scope(args: McpScopeArgs) -> serde_json::Value {
+    let kind = if args.all {
+        "all"
+    } else if args.read_write {
+        "readWrite"
+    } else if !args.tools.is_empty() {
+        let tools = args
+            .tools
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        return serde_json::json!({ "kind": "selected", "tools": tools });
+    } else {
+        "readOnly"
+    };
+    serde_json::json!({ "kind": kind })
 }
 
 async fn mcp_call(
@@ -2763,6 +2844,44 @@ mod operation_descriptor_tests {
             "auth_failed"
         );
         assert_eq!(stale_reason_code_name(StaleReasonCode::Manual), "manual");
+    }
+}
+
+#[cfg(test)]
+mod mcp_scope_tests {
+    use clap::Parser;
+    use serde_json::json;
+
+    use super::{Cli, Commands, McpCommand, requested_mcp_scope};
+
+    fn scope(flags: &[&str]) -> Option<serde_json::Value> {
+        let argv = ["palladin", "mcp", "request", "analytics", "--reason", "why"];
+        let cli = Cli::try_parse_from(argv.iter().chain(flags)).ok()?;
+        let Commands::Mcp {
+            command: McpCommand::Request(args),
+        } = cli.command
+        else {
+            return None;
+        };
+        Some(requested_mcp_scope(args.scope))
+    }
+
+    #[test]
+    fn one_flag_names_the_scope_and_read_only_is_the_default() {
+        for (flags, expected) in [
+            (&[][..], json!({ "kind": "readOnly" })),
+            (&["--read-only"], json!({ "kind": "readOnly" })),
+            (&["--read-write"], json!({ "kind": "readWrite" })),
+            (&["--all"], json!({ "kind": "all" })),
+            (
+                &["--tools", "b,a,b"],
+                json!({ "kind": "selected", "tools": ["a", "b"] }),
+            ),
+        ] {
+            assert_eq!(scope(flags), Some(expected), "{flags:?}");
+        }
+        assert_eq!(scope(&["--all", "--read-only"]), None);
+        assert_eq!(scope(&["--all", "--tools", "a"]), None);
     }
 }
 

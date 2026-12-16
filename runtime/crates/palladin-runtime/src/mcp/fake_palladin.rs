@@ -16,8 +16,8 @@ use palladin_crypto::mcp_objects::{self, McpEntryScope, McpObjectContext};
 use palladin_crypto::vault_plaintext::encode_member_secret;
 use palladin_crypto::{
     AgentEncryptionKeys, AgentSigningIdentity, AgentWrappedVaultKey, Ed25519Identity,
-    EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope,
-    HybridSigningIdentity, RecipientKeyKind, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
+    EncodedSuitePayload, EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose,
+    EnvelopeScope, HybridSigningIdentity, RecipientKeyKind, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
     SigningKeyPublication, VaultManifestV2, WrapperContext, WrapperPurpose, XChaChaVaultSuite,
     pin_signing_key, sign_with_suite, vault_manifest_transcript,
 };
@@ -120,6 +120,62 @@ pub(super) fn agent_signing() -> AgentSigningIdentity {
         Ed25519Identity::from_seed(vec![9; 32]).expect("Ed25519"),
         Some(HybridSigningIdentity::from_secure_storage([7; 64].to_vec()).expect("hybrid")),
     )
+}
+
+/// What a Vault member reads in an access request.
+pub(super) fn open_access_reason(ids: &Ids, envelope: &Value) -> Value {
+    let descriptor = &envelope["descriptor"];
+    let request = descriptor["scope"]["grantOrRequestId"]
+        .as_str()
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .expect("request ID");
+    let key = vault_message_key();
+    let fingerprint = key.fingerprint(RecipientKeyKind::VaultAgentMessage);
+    let scope = envelope_scope(ids, Some(ids.scope.entry_id), Some(request), true);
+    let expected = EnvelopeDescriptor {
+        protocol_version: 2,
+        crypto_suite_id: XCHACHA.to_owned(),
+        purpose: EnvelopePurpose::EncryptedReason,
+        scope: scope.clone(),
+        resource_revision: 1,
+        key_version: 1,
+        member_key_generation: Some(1),
+        binding: EnvelopeBinding::Reason {
+            wrapper_suite_id: "palladin-xwing-v1".to_owned(),
+            agent_message_key_version: 1,
+            recipient_vault_message_key_fingerprint: fingerprint,
+            requested_methods: 8,
+        },
+    };
+    let aad = expected.canonical_aad().expect("AAD");
+    let decode = |value: &Value| {
+        URL_SAFE_NO_PAD
+            .decode(value.as_str().expect("text"))
+            .expect("base64url")
+    };
+    let dek = WrapperContext {
+        protocol_version: 2,
+        wrapper_suite_id: "palladin-xwing-v1".to_owned(),
+        purpose: WrapperPurpose::ReasonDek,
+        scope,
+        resource_revision: 1,
+        wrapped_key_version: 1,
+        member_key_generation: Some(1),
+        recipient_key_kind: RecipientKeyKind::VaultAgentMessage,
+        recipient_key_version: 1,
+        recipient_fingerprint: fingerprint,
+        parent_descriptor_hash: Some(Sha256::digest(&aad).into()),
+    }
+    .open(
+        &decode(&envelope["wrappedReasonDek"]["encodedSealedKeyPackage"]),
+        &key,
+    )
+    .expect("reason key");
+    let payload =
+        EncodedSuitePayload::from_bytes(decode(&envelope["encodedSuitePayload"])).expect("payload");
+    let key = XChaChaVaultSuite::derive_key(dek.expose_secret(), &expected).expect("key");
+    let plaintext = XChaChaVaultSuite::open(&key, &payload, &aad).expect("reason");
+    serde_json::from_slice(plaintext.expose_secret()).expect("reason JSON")
 }
 
 fn vault_signing() -> (SigningKeyPublication, SecretSlice<u8>) {
@@ -282,6 +338,10 @@ impl Served {
             })),
             _ => match path.strip_prefix(&server) {
                 Some("access") => Reply::json(200, &self.access(ids)),
+                Some("request-access") => Reply::json(
+                    200,
+                    &json!({ "grantId": ids.grant.to_string(), "status": "pending" }),
+                ),
                 Some("uses") => Reply::json(200, &json!({ "queryCount": 1, "remainingUses": 1 })),
                 _ => Reply::json(404, &Value::Null),
             },
