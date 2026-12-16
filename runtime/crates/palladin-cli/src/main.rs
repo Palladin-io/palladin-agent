@@ -16,6 +16,7 @@ use palladin_cli::args::{
 use palladin_cli::browser::{
     BrowserInstallError, HostKeyProtection, install_manifest, manifest_status, remove_manifest,
 };
+use palladin_cli::mcp_clients::{self, Client, Machine};
 use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_action,
     render_agent_list, render_approver_retrust, render_connect, render_encryption_key_migration,
@@ -857,6 +858,10 @@ async fn mcp(
     match command {
         McpCommand::Call(args) => mcp_call(&service, profile.as_deref(), args).await,
         McpCommand::Request(args) => mcp_request(&service, profile.as_deref(), args).await,
+        McpCommand::Install { client, yes } => {
+            mcp_install(&service, profile.as_deref(), client, yes).await
+        }
+        McpCommand::Uninstall { client } => mcp_uninstall(&service, profile.as_deref(), client),
         McpCommand::Serve {
             entry: Some(entry),
             vault: Some(vault),
@@ -887,6 +892,8 @@ async fn mcp(
                 Ok(connection) => connection,
                 Err(error) => return fail(&error.to_string()),
             };
+            let synchronized = Arc::clone(&service);
+            tokio::spawn(async move { synchronize_clients(&synchronized, None).await });
             let server =
                 match palladin_mcp::native_server(service, hostname, connection, pairing_host) {
                     Ok(server) => server,
@@ -925,6 +932,9 @@ async fn mcp_serve_entry(
         Ok(connection) => connection,
         Err(error) => return fail(&error.to_string()),
     };
+    let synchronized = Arc::clone(&service);
+    let name = profile.clone();
+    tokio::spawn(async move { synchronize_clients(&synchronized, Some(&name)).await });
     let server = ServedMcpServer::new(
         service,
         profile,
@@ -939,6 +949,92 @@ async fn mcp_serve_entry(
         Ok(()) if stop.is_cancelled() => std::process::exit(0),
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
+    }
+}
+
+async fn mcp_install(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    client: Client,
+    yes: bool,
+) -> ExitCode {
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let machine = match client_machine() {
+        Ok(machine) => machine,
+        Err(error) => return fail(&error),
+    };
+    if !yes && !io::stdin().is_terminal() {
+        return fail("mcp install asks before it changes a file; add --yes without a terminal");
+    }
+    let mut agree = |question: &str| {
+        if yes {
+            return true;
+        }
+        eprint!("{} [y/N] ", safe_terminal_text(question));
+        let mut answer = String::new();
+        io::stdin().lock().take(16).read_line(&mut answer).is_ok()
+            && matches!(answer.trim(), "y" | "Y" | "yes")
+    };
+    report_client_changes(
+        mcp_clients::install(service, profile, &hostname, &machine, client, &mut agree).await,
+    )
+}
+
+fn mcp_uninstall(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    client: Client,
+) -> ExitCode {
+    let machine = match client_machine() {
+        Ok(machine) => machine,
+        Err(error) => return fail(&error),
+    };
+    report_client_changes(mcp_clients::uninstall(
+        service.repository(),
+        profile,
+        &machine,
+        client,
+    ))
+}
+
+fn report_client_changes(changed: Result<Vec<String>, String>) -> ExitCode {
+    match changed {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", safe_terminal_text(&line));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(&error),
+    }
+}
+
+/// The hardened Linux worker is another system user, who has no MCP clients.
+fn client_machine() -> Result<Machine, String> {
+    #[cfg(target_os = "linux")]
+    if hardened_linux_worker_root()?.is_some() {
+        return Err(
+            "mcp install is unavailable on Linux Hardened: the protected worker cannot change your files. Add the server to your MCP client yourself: palladin --id <name> mcp serve --entry <id> --vault <id>"
+                .to_owned(),
+        );
+    }
+    Machine::current().ok_or_else(|| {
+        "MCP clients can only be configured when HOME is the home directory of this account"
+            .to_owned()
+    })
+}
+
+/// Keeps the MCP clients that the user agreed to up to date, for one profile or for all. It never
+/// fails the command it belongs to.
+async fn synchronize_clients(service: &RuntimeService<RuntimeSecretStore>, profile: Option<&str>) {
+    let (Ok(machine), Ok(hostname)) = (client_machine(), operating_system_hostname()) else {
+        return;
+    };
+    for note in mcp_clients::synchronize_all(service, profile, &hostname, &machine).await {
+        eprintln!("palladin: {}", safe_terminal_text(&note));
     }
 }
 
@@ -1005,6 +1101,7 @@ async fn mcp_request(
     let exit_code = match decision {
         Ok(McpAccessDecision::Granted) => {
             println!("Access is active. Call a tool with palladin mcp call.");
+            synchronize_clients(service, Some(session.profile_name())).await;
             ExitCode::SUCCESS
         }
         Ok(McpAccessDecision::NotGranted(access)) => {
@@ -1019,7 +1116,6 @@ async fn mcp_request(
     exit_code
 }
 
-/// The narrowest scope unless the caller names another one. Members see what was asked for.
 /// A hint only: the server may offer more than its catalog says, and the members decide.
 fn unknown_tools_note(unknown: Option<&[String]>) -> Option<String> {
     match unknown {
@@ -1035,6 +1131,7 @@ fn unknown_tools_note(unknown: Option<&[String]>) -> Option<String> {
     }
 }
 
+/// The narrowest scope unless the caller names another one. Members see what was asked for.
 fn requested_mcp_scope(args: McpScopeArgs) -> serde_json::Value {
     let kind = if args.all {
         "all"
@@ -1089,7 +1186,13 @@ async fn mcp_call(
         .await
     {
         Ok(McpCallOutcome::Completed(result)) => emit_output(render_mcp_result(&result, args.json)),
-        Ok(McpCallOutcome::Failed(failure)) => emit_output(render_mcp_failure(&failure)),
+        Ok(McpCallOutcome::Failed(failure)) => {
+            let exit_code = emit_output(render_mcp_failure(&failure));
+            if failure.means_no_access() {
+                synchronize_clients(service, Some(session.profile_name())).await;
+            }
+            exit_code
+        }
         Err(error) => fail(&error.to_string()),
     };
     report_mcp_activity(&session, &servers).await;

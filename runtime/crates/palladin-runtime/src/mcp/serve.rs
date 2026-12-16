@@ -1,6 +1,6 @@
 //! One MCP server for a long-running `palladin mcp serve --entry`, and the lists a model may see.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use palladin_crypto::mcp_objects::McpDocument;
@@ -8,6 +8,7 @@ use palladin_mcp_upstream::{UpstreamClient, UpstreamError, has_valid_param_heade
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use super::access::{McpAccess, ProtectedLiterals, upstream_failure};
 use super::catalog::{OfferedTool, ToolList};
@@ -24,6 +25,17 @@ use crate::{
     InvocationSurface, McpAuditReport, OperationConnection, OperationDescriptor, RuntimeError,
     RuntimeOperation, RuntimeService, RuntimeSession, SecretStore,
 };
+
+/// One server as the configuration of MCP clients needs it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpServerAccess {
+    pub vault_id: Uuid,
+    pub entry_id: Uuid,
+    /// `None` for a server that Discovery does not show.
+    pub label: Option<String>,
+    /// `None` when Palladin did not say.
+    pub granted: Option<bool>,
+}
 
 /// What a client may be told about the tools of one server.
 #[derive(Debug)]
@@ -42,6 +54,55 @@ impl RuntimeSession<'_> {
             .await?;
         self.ensure_authorized()?;
         Ok(servers)
+    }
+
+    /// The servers of Discovery and those of `known`, and whether this Agent may use them. It
+    /// asks once for each server.
+    pub async fn mcp_server_access(
+        &self,
+        known: &[(Uuid, Uuid)],
+    ) -> Result<Vec<McpServerAccess>, RuntimeError> {
+        self.begin_operation(RuntimeOperation::McpTools)?;
+        let (_, discovered) = self
+            .read_synced_discovery(|index| index.mcp_servers())
+            .await?;
+        let mut servers = BTreeMap::new();
+        for server in discovered {
+            if let (Ok(vault), Ok(entry)) = (
+                Uuid::parse_str(&server.vault_id),
+                Uuid::parse_str(&server.entry_id),
+            ) {
+                servers.insert((vault, entry), Some(server.label));
+            }
+        }
+        for id in known {
+            servers.entry(*id).or_default();
+        }
+        let mut access = Vec::new();
+        for ((vault_id, entry_id), label) in servers {
+            let answer = self
+                .api
+                .get_mcp_access(&vault_id.to_string(), &entry_id.to_string())
+                .await;
+            let granted = match answer.map_err(Stop::from) {
+                Ok(_) => Some(true),
+                Err(Stop::Failed(failure)) if failure.means_no_access() => Some(false),
+                Err(_) => None,
+            };
+            access.push(McpServerAccess {
+                vault_id,
+                entry_id,
+                label,
+                granted,
+            });
+        }
+        self.ensure_authorized()?;
+        Ok(access)
+    }
+
+    #[must_use]
+    pub fn profile_name(&self) -> &str {
+        &self.profile.name
     }
 
     /// The tools of one server that the grant covers, as the server describes them now.

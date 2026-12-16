@@ -521,6 +521,19 @@ pub enum McpCommand {
     Call(McpCallArgs),
     /// Ask the Vault members for access to an MCP server.
     Request(McpRequestArgs),
+    /// Add the MCP servers this Agent may use to an MCP client and keep them up to date.
+    Install {
+        #[arg(long)]
+        client: crate::mcp_clients::Client,
+        /// Do not ask before the configuration of the client is changed.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove the servers that install added to an MCP client.
+    Uninstall {
+        #[arg(long)]
+        client: crate::mcp_clients::Client,
+    },
 }
 
 #[derive(Debug, Args)]

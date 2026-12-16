@@ -464,3 +464,45 @@ async fn an_agent_without_a_grant_checks_tool_names_against_the_catalog() {
     assert_eq!(check(&["query"]).await, None);
     assert!(palladin.received("/access").is_empty());
 }
+
+#[tokio::test]
+async fn the_configuration_of_clients_learns_granted_lost_and_unknown_access() {
+    let (palladin, _upstream) = connected().await;
+    let scope = palladin.ids().scope;
+    let hidden = uuid::Uuid::max();
+    let asked = [(scope.vault_id, hidden)];
+    for (answer, expected) in [
+        (None, Some(true)),
+        (
+            Some(Reply::json(403, &json!({ "code": "not-granted" }))),
+            Some(false),
+        ),
+        (Some(Reply::json(503, &json!({}))), None),
+        (
+            Some(Reply::json(429, &json!({})).with_header("Retry-After", "60")),
+            None,
+        ),
+    ] {
+        if let Some(answer) = answer {
+            palladin.served().overrides.push(("/access", answer));
+        }
+        let servers = session(&palladin, Network::public(), RuntimeOperation::McpTools)
+            .mcp_server_access(&asked)
+            .await
+            .expect("servers");
+        assert_eq!(servers.len(), 2, "the visible server and the known one");
+        let visible = servers
+            .iter()
+            .find(|server| server.entry_id == scope.entry_id)
+            .expect("visible");
+        assert!(visible.label.is_some());
+        // Asked first, so it gets the prepared answer.
+        let first = &servers[0];
+        assert_eq!(first.granted, expected, "{servers:?}");
+    }
+    palladin.served().down = true;
+    let nothing = session(&palladin, Network::public(), RuntimeOperation::McpTools)
+        .mcp_server_access(&asked)
+        .await;
+    assert!(nothing.is_err(), "an outage is no lost access");
+}

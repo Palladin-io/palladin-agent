@@ -23,7 +23,7 @@ use browser_pairing::{
 pub use discovery::McpServerSummary;
 pub use mcp::{
     MAX_FOREIGN_BYTES, McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest,
-    McpFailure, McpServers, McpToolsOutcome, PALLADIN_MARK, ServedMcpServer,
+    McpFailure, McpServerAccess, McpServers, McpToolsOutcome, PALLADIN_MARK, ServedMcpServer,
 };
 pub use mcp_audit::McpAuditReport;
 pub use submission::{

@@ -251,6 +251,17 @@ foreign tools have no `profile` argument. Without access the process keeps runni
 list and sends `tools/list_changed` when that changes. Plain `palladin mcp serve` offers the same
 servers through `mcp_servers`, `mcp_tools` and `mcp_call`.
 
+`palladin --id <profile> mcp install --client claude|cursor|vscode|codex` adds one server to the
+client for each server the Agent has access to, and `uninstall` removes them. It asks first, or
+takes `--yes`. After that agreement, which counts for one client and one profile, the entries follow
+the access: at the start of `mcp serve`, after `mcp request` was granted, and when `mcp call` is
+refused. Claude Code and Codex change their configuration through their own commands; for Cursor
+(`~/.cursor/mcp.json`) and VS Code (`$COPILOT_HOME/mcp-config.json` or `~/.copilot/mcp-config.json`)
+the runtime replaces the file in one step and keeps every other value, link and permission. Only
+entries that Palladin wrote and that are still as it wrote them are ever changed or removed. The
+configuration holds the profile name and the two IDs, no secret. The agreement belongs to the
+configuration it was given for; with another `HOME` than that of the account nothing is changed.
+
 A serving process keeps the opened access material, also the credential, in memory only. It asks
 Palladin again after `recheckAfter` and, while Palladin cannot be reached, works until
 `offlineUntil`, at most 60 minutes. A refusal clears the material at once. Grants with a use

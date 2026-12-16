@@ -66,6 +66,21 @@
       ],
       "name": "mcp",
       "secretOutput": false
+    },
+    {
+      "argv": ["--id", "codex", "mcp", "install", "--client", "claude", "--yes"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["mcp", "install", "--client", "cursor"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["--id", "codex", "mcp", "uninstall", "--client", "vscode"],
+      "name": "mcp",
+      "secretOutput": false
     }
   ]
 }

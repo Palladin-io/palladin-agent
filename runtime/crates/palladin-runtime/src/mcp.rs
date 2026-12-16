@@ -29,7 +29,7 @@ use self::access::release;
 use self::catalog::OfferedTool;
 pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
 use self::renewal::Why;
-pub use self::serve::{McpToolsOutcome, ServedMcpServer};
+pub use self::serve::{McpServerAccess, McpToolsOutcome, ServedMcpServer};
 pub use self::servers::McpServers;
 use self::servers::{Connection, Opened, ServerName};
 use crate::mcp_audit::{INTERRUPTED, McpAuditQueue, McpCallRecord};

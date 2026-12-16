@@ -21,6 +21,10 @@ const BROWSER_PAIRING_STATE_FILE: &str = "browser-pairing-state.json";
 const MCP_AUDIT_QUEUE_FILE: &str = "mcp-audit-queue.jsonl";
 const MCP_AUDIT_SCHEDULE_FILE: &str = "mcp-audit-schedule.json";
 const MCP_AUDIT_LOCK_FILE: &str = "mcp-audit-queue.lock";
+/// The MCP clients this profile keeps configured, and which of their entries are its own.
+const MCP_CLIENTS_FILE: &str = "mcp-clients.json";
+const MCP_CLIENTS_LOCK_FILE: &str = "mcp-clients.lock";
+const MAX_MCP_CLIENTS_BYTES: usize = 1024 * 1024;
 const MCP_CALL_LOCK_PREFIX: &str = "mcp-call-";
 const MCP_CALL_LOCK_SUFFIX: &str = ".lock";
 
@@ -134,6 +138,11 @@ pub struct McpCallLock {
 /// Protects the MCP audit queue only, so that other work on the profile and the queue do not
 /// wait for each other.
 pub struct McpAuditLock {
+    _file: File,
+}
+
+/// Lets one process at a time change the configuration of MCP clients for a profile.
+pub struct McpClientsLock {
     _file: File,
 }
 
@@ -339,17 +348,44 @@ impl ProfileRepository {
         &self,
         identity_id: &str,
     ) -> Result<Option<McpAuditLock>, ProfileError> {
+        let file = self.try_lock_mcp_file(identity_id, MCP_AUDIT_LOCK_FILE)?;
+        Ok(file.map(|file| McpAuditLock { _file: file }))
+    }
+
+    /// Held while the configuration of MCP clients changes. `None` while another process does it.
+    pub fn try_lock_mcp_clients(
+        &self,
+        identity_id: &str,
+    ) -> Result<Option<McpClientsLock>, ProfileError> {
+        let file = self.try_lock_mcp_file(identity_id, MCP_CLIENTS_LOCK_FILE)?;
+        Ok(file.map(|file| McpClientsLock { _file: file }))
+    }
+
+    /// Empty when no client was configured yet.
+    pub fn load_mcp_clients(&self, identity_id: &str) -> Result<Vec<u8>, ProfileError> {
+        self.load_optional_blob(identity_id, MCP_CLIENTS_FILE, MAX_MCP_CLIENTS_BYTES)
+    }
+
+    /// The caller holds the lock of [`Self::try_lock_mcp_clients`].
+    pub fn save_mcp_clients(&self, identity_id: &str, clients: &[u8]) -> Result<(), ProfileError> {
+        let path = self.identity_directory(identity_id)?.join(MCP_CLIENTS_FILE);
+        Ok(save_private_blob_atomic(&path, clients)?)
+    }
+
+    fn try_lock_mcp_file(
+        &self,
+        identity_id: &str,
+        name: &str,
+    ) -> Result<Option<File>, ProfileError> {
         let directory = self.identity_directory(identity_id)?;
         ensure_private_directory(&self.root)?;
         ensure_private_directory(&self.root.join("identities"))?;
         ensure_private_directory(&directory)?;
         let mut options = OpenOptions::new();
-        let file = open_private_lock_file(
-            &directory.join(MCP_AUDIT_LOCK_FILE),
-            options.create(true).truncate(false),
-        )?;
+        let file =
+            open_private_lock_file(&directory.join(name), options.create(true).truncate(false))?;
         match fs2::FileExt::try_lock_exclusive(&file) {
-            Ok(()) => Ok(Some(McpAuditLock { _file: file })),
+            Ok(()) => Ok(Some(file)),
             Err(error) if is_lock_contention(&error) => Ok(None),
             Err(error) => Err(error.into()),
         }
@@ -628,8 +664,10 @@ impl ProfileRepository {
                     MCP_AUDIT_QUEUE_FILE,
                     MCP_AUDIT_SCHEDULE_FILE,
                     MCP_AUDIT_LOCK_FILE,
+                    MCP_CLIENTS_FILE,
+                    MCP_CLIENTS_LOCK_FILE,
                 ] {
-                    remove_known_file_if_present(&directory.join(file), "MCP audit file")?;
+                    remove_known_file_if_present(&directory.join(file), "MCP file")?;
                 }
                 remove_known_file_if_present(&directory.join("config.json"), "profile config")?;
                 fs::remove_dir(directory)?;
@@ -1058,6 +1096,8 @@ fn validate_identity_directory_contents(directory: &Path) -> Result<(), std::io:
             && entry.file_name() != MCP_AUDIT_QUEUE_FILE
             && entry.file_name() != MCP_AUDIT_SCHEDULE_FILE
             && entry.file_name() != MCP_AUDIT_LOCK_FILE
+            && entry.file_name() != MCP_CLIENTS_FILE
+            && entry.file_name() != MCP_CLIENTS_LOCK_FILE
             && mcp_call_instance(&entry.file_name()).is_none()
         {
             return Err(private_path_error(
