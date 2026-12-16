@@ -7,8 +7,8 @@ mod types;
 pub use client::{
     AgentSubmissionList, AgentSubmissionSummary, ApiClient, ApiError, ApproverManifestsResponse,
     BrowserPairingClient, McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy,
-    McpRejection, McpVaultEntry, SigningContext, SubmissionAccepted, SubmissionDecision,
-    SubmissionRejection, SubmissionTargetResponse,
+    McpRejection, McpToolCallEvent, McpToolCallOutcome, McpVaultEntry, SigningContext,
+    SubmissionAccepted, SubmissionDecision, SubmissionRejection, SubmissionTargetResponse,
 };
 pub use palladin_browser_bridge::FormDiscoveryMap;
 pub use types::{

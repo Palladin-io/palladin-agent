@@ -224,6 +224,12 @@ inside the encrypted reason, so Palladin does not see them.
 - A result or error that contains a secret of this server is withheld. The scan compares exact
   values; it does not recognise an encoded secret.
 
+Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` in the profile
+directory before its result is shown. The file holds IDs, the keyed tool reference, the outcome and
+the time; never a tool name, argument or result. All processes of the profile share it and send it
+to the Palladin audit log after a command. With 10,000 unsent calls new calls are refused. The
+owner of the machine can still delete the file.
+
 The scope is a policy of this runtime, not a cryptographic boundary: an Agent with the package
 holds the credential. Hardened Linux and Windows brokers refuse `mcp call`, as they refuse every
 command they do not know. Token refresh, reconnecting and `mcp add` are not implemented.

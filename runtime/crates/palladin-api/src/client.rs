@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,8 +13,10 @@ use palladin_crypto::{
     encrypt_reason,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use reqwest::{Method, StatusCode, header::HeaderValue};
+use reqwest::header::{DATE, HeaderValue};
+use reqwest::{Method, StatusCode};
 use thiserror::Error;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::types::{
     AgentDiscoveryDeltaBody, AgentDiscoverySnapshotBody, AgentEncryptionKeyStatus,
@@ -29,7 +32,8 @@ mod mcp;
 mod submissions;
 
 pub use mcp::{
-    McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy, McpRejection, McpVaultEntry,
+    McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy, McpRejection,
+    McpToolCallEvent, McpToolCallOutcome, McpVaultEntry,
 };
 pub use submissions::{
     AgentSubmissionList, AgentSubmissionSummary, ApproverManifestsResponse, SubmissionAccepted,
@@ -299,9 +303,18 @@ pub struct ApiClient {
     agent_key_identifier: String,
     hostname: HeaderValue,
     signing: Option<SigningContext>,
+    /// Palladin's clock minus the local one, from the `Date` of the latest response.
+    clock_offset_seconds: AtomicI64,
 }
 
 impl ApiClient {
+    /// The current time by Palladin's clock, as far as a response told it.
+    #[must_use]
+    pub fn now(&self) -> OffsetDateTime {
+        let offset = self.clock_offset_seconds.load(Ordering::Relaxed);
+        OffsetDateTime::now_utc().saturating_add(time::Duration::seconds(offset))
+    }
+
     pub fn encrypt_access_reason(
         &self,
         reason: &str,
@@ -353,6 +366,7 @@ impl ApiClient {
             agent_key_identifier: agent_key_identifier.to_owned(),
             hostname,
             signing,
+            clock_offset_seconds: AtomicI64::new(0),
         })
     }
 
@@ -911,7 +925,14 @@ impl ApiClient {
                                 | StatusCode::SERVICE_UNAVAILABLE
                                 | StatusCode::GATEWAY_TIMEOUT
                         ) => {}
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if let Some(date) = response.headers().get(DATE).and_then(http_date) {
+                        let offset =
+                            date.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp();
+                        self.clock_offset_seconds.store(offset, Ordering::Relaxed);
+                    }
+                    return Ok(response);
+                }
                 Err(_) if attempt + 1 < attempts => {}
                 Err(_) => return Err(ApiError::Transport),
             }
@@ -919,6 +940,16 @@ impl ApiClient {
         }
         Err(ApiError::Transport)
     }
+}
+
+/// `Tue, 15 Nov 1994 08:12:31 GMT`, the only form a server may generate (RFC 9110).
+fn http_date(value: &HeaderValue) -> Option<OffsetDateTime> {
+    const FORMAT: &str =
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT";
+    let format = time::format_description::parse_borrowed::<2>(FORMAT).ok()?;
+    PrimitiveDateTime::parse(value.to_str().ok()?, &format)
+        .ok()
+        .map(PrimitiveDateTime::assume_utc)
 }
 
 async fn decode_bounded_success<T: serde::de::DeserializeOwned>(
@@ -1180,6 +1211,21 @@ mod tests {
             super::pairing_public_key_hint(&legacy),
             Err(ApiError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn only_the_http_date_form_sets_the_clock() {
+        let parse =
+            |text: &'static str| super::http_date(&reqwest::header::HeaderValue::from_static(text));
+        let date = parse("Tue, 15 Nov 1994 08:12:31 GMT").expect("HTTP date");
+        assert_eq!(date.unix_timestamp(), 784_887_151);
+        for other in [
+            "",
+            "1994-11-15T08:12:31Z",
+            "Tue, 15 Nov 1994 08:12:31 +0200",
+        ] {
+            assert!(parse(other).is_none(), "{other}");
+        }
     }
 
     #[test]

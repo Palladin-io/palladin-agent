@@ -57,11 +57,17 @@ pub(super) struct Served {
     /// Answers the next requests to a path ending instead of the normal handler.
     pub overrides: Vec<(&'static str, Reply)>,
     pub requests: Vec<Request>,
+    /// Sent as the `Date` header of every response.
+    pub date: Option<&'static str>,
+    pub refused_events: usize,
 }
 
 pub(super) struct FakePalladin {
     pub host: String,
     pub served: Arc<Mutex<Served>>,
+    /// The Agent's local state, shared by its processes.
+    pub profile_root: std::path::PathBuf,
+    _directory: tempfile::TempDir,
     ids: Ids,
 }
 
@@ -239,17 +245,26 @@ impl FakePalladin {
             tamper: None,
             overrides: Vec::new(),
             requests: Vec::new(),
+            date: None,
+            refused_events: 0,
         }));
         let (state, route_ids) = (Arc::clone(&served), ids.clone());
         let address = serve_plain(move |request| {
             let mut served = state.lock().expect("served");
             served.requests.push(request.clone());
-            served.answer(&route_ids, &request)
+            let reply = served.answer(&route_ids, &request);
+            match served.date {
+                Some(date) => reply.with_header("Date", date),
+                None => reply,
+            }
         })
         .await;
+        let directory = tempfile::tempdir().expect("profile parent");
         Self {
             host: format!("http://{address}"),
             served,
+            profile_root: directory.path().join("palladin"),
+            _directory: directory,
             ids,
         }
     }
@@ -338,6 +353,21 @@ impl Served {
             })),
             _ => match path.strip_prefix(&server) {
                 Some("access") => Reply::json(200, &self.access(ids)),
+                Some("events") => {
+                    let events = request.body["events"].as_array().expect("events");
+                    let refused = events
+                        .iter()
+                        .take(self.refused_events)
+                        .map(|event| event["eventId"].clone())
+                        .collect::<Vec<_>>();
+                    Reply::json(
+                        200,
+                        &json!({
+                            "accepted": events.len() - refused.len(),
+                            "rejectedEventIds": refused,
+                        }),
+                    )
+                }
                 Some("request-access") => Reply::json(
                     200,
                     &json!({ "grantId": ids.grant.to_string(), "status": "pending" }),

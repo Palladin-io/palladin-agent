@@ -365,7 +365,7 @@ fn test_session<'a>(
         discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
         manifest_persistence: Some(persistence),
         profile_signing: Some(AgentSigningIdentity::new(agent_signing(), None)),
-        form_map_root: std::path::PathBuf::new(),
+        profile_root: std::path::PathBuf::new(),
         mcp_network: palladin_mcp_upstream::Network::public(),
         approver_anchor: Mutex::new(None),
     }

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,8 @@ use crate::public_store::{
 const CLEANUP_SCHEMA_VERSION: u32 = 1;
 const DISCOVERY_CACHE_FILE: &str = "discovery-cache.bin";
 const BROWSER_PAIRING_STATE_FILE: &str = "browser-pairing-state.json";
+const MCP_AUDIT_QUEUE_FILE: &str = "mcp-audit-queue.jsonl";
+const MCP_AUDIT_SCHEDULE_FILE: &str = "mcp-audit-schedule.json";
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -308,6 +311,94 @@ impl ProfileRepository {
         Ok(())
     }
 
+    /// Adds one line to the queue of unsent MCP audit events and syncs it to disk. The caller
+    /// holds the transaction lock. A line cut off by a crash is closed first, so it can only
+    /// damage itself.
+    pub fn append_mcp_audit_line(&self, identity_id: &str, line: &str) -> Result<(), ProfileError> {
+        let directory = self.identity_directory(identity_id)?;
+        ensure_private_directory(&self.root)?;
+        ensure_private_directory(&self.root.join("identities"))?;
+        ensure_private_directory(&directory)?;
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(directory.join(MCP_AUDIT_QUEUE_FILE))?;
+        validate_private_file(&file.metadata()?, "MCP audit queue")?;
+        let mut record = format!("{line}\n");
+        if file.metadata()?.len() > 0 {
+            let mut last = [0_u8];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                record.insert(0, '\n');
+            }
+        }
+        file.write_all(record.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    }
+
+    pub fn load_mcp_audit_queue(
+        &self,
+        identity_id: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ProfileError> {
+        self.load_optional_blob(identity_id, MCP_AUDIT_QUEUE_FILE, max_bytes)
+    }
+
+    pub fn replace_mcp_audit_queue(
+        &self,
+        identity_id: &str,
+        lines: &[u8],
+    ) -> Result<(), ProfileError> {
+        let path = self
+            .identity_directory(identity_id)?
+            .join(MCP_AUDIT_QUEUE_FILE);
+        if lines.is_empty() {
+            remove_known_file_if_present(&path, "MCP audit queue")?;
+        } else {
+            save_private_blob_atomic(&path, lines)?;
+        }
+        Ok(())
+    }
+
+    /// When the processes of this profile may next send their queued MCP audit events.
+    pub fn load_mcp_audit_schedule(&self, identity_id: &str) -> Result<Vec<u8>, ProfileError> {
+        self.load_optional_blob(identity_id, MCP_AUDIT_SCHEDULE_FILE, 1024)
+    }
+
+    pub fn save_mcp_audit_schedule(
+        &self,
+        identity_id: &str,
+        schedule: &[u8],
+    ) -> Result<(), ProfileError> {
+        let path = self
+            .identity_directory(identity_id)?
+            .join(MCP_AUDIT_SCHEDULE_FILE);
+        Ok(save_private_blob_atomic(&path, schedule)?)
+    }
+
+    /// Empty when the file does not exist.
+    fn load_optional_blob(
+        &self,
+        identity_id: &str,
+        file: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, ProfileError> {
+        let path = self.identity_directory(identity_id)?.join(file);
+        match fs::symlink_metadata(&path) {
+            Ok(_) => Ok(load_private_blob(&path, max_bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn load_legacy_config_v2(
         &self,
         identity_id: &str,
@@ -378,6 +469,9 @@ impl ProfileRepository {
                     &directory.join(BROWSER_PAIRING_STATE_FILE),
                     "browser pairing state",
                 )?;
+                for file in [MCP_AUDIT_QUEUE_FILE, MCP_AUDIT_SCHEDULE_FILE] {
+                    remove_known_file_if_present(&directory.join(file), "MCP audit file")?;
+                }
                 remove_known_file_if_present(&directory.join("config.json"), "profile config")?;
                 fs::remove_dir(directory)?;
             }
@@ -776,6 +870,8 @@ fn validate_identity_directory_contents(directory: &Path) -> Result<(), std::io:
         if entry.file_name() != "config.json"
             && entry.file_name() != DISCOVERY_CACHE_FILE
             && entry.file_name() != BROWSER_PAIRING_STATE_FILE
+            && entry.file_name() != MCP_AUDIT_QUEUE_FILE
+            && entry.file_name() != MCP_AUDIT_SCHEDULE_FILE
         {
             return Err(private_path_error(
                 "identity directory contains an unexpected artifact",
@@ -926,6 +1022,7 @@ fn private_path_error(message: &str) -> std::io::Error {
 mod tests {
     #[cfg(unix)]
     use super::BROWSER_PAIRING_STATE_FILE;
+    use super::MCP_AUDIT_QUEUE_FILE;
     use super::{ProfileName, ProfileRepository, add_profile, is_lock_contention, rename_profile};
     use crate::public_store::PublicRegistry;
 
@@ -1014,6 +1111,74 @@ mod tests {
         );
         assert!(repository.remove_identity_directory(IDENTITY_ID).is_err());
         assert_eq!(std::fs::read(&target).expect("target"), b"outside");
+    }
+
+    #[test]
+    fn mcp_audit_lines_survive_a_torn_write_and_go_with_the_identity() {
+        let root = private_tempdir();
+        let state = root.path().join("state");
+        let repository = ProfileRepository::new(state.clone()).expect("repository");
+        let load = || {
+            let bytes = repository.load_mcp_audit_queue(IDENTITY_ID, 1024);
+            String::from_utf8(bytes.expect("queue")).expect("text")
+        };
+        assert_eq!(load(), "");
+        let append = |line: &str| {
+            repository
+                .append_mcp_audit_line(IDENTITY_ID, line)
+                .expect("append");
+        };
+        append("first");
+        append("second");
+        assert_eq!(load(), "first\nsecond\n");
+        let queue = identity_directory(&state).join(MCP_AUDIT_QUEUE_FILE);
+        write_private_file(&queue, b"first\n{\"torn");
+        append("third");
+        assert_eq!(load(), "first\n{\"torn\nthird\n");
+
+        repository
+            .save_mcp_audit_schedule(IDENTITY_ID, b"{}")
+            .expect("schedule");
+        repository
+            .replace_mcp_audit_queue(IDENTITY_ID, b"third\n")
+            .expect("replace");
+        assert_eq!(load(), "third\n");
+        repository
+            .remove_identity_directory(IDENTITY_ID)
+            .expect("remove identity");
+        assert!(!queue.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_mcp_audit_queue_rejects_symlinks_and_foreign_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = private_tempdir();
+        let state = root.path().join("state");
+        make_private_directory(&state);
+        let repository = ProfileRepository::new(state.clone()).expect("repository");
+        let queue = identity_directory(&state).join(MCP_AUDIT_QUEUE_FILE);
+        let target = root.path().join("target");
+        write_private_file(&target, b"outside");
+        symlink(&target, &queue).expect("symlink");
+        assert!(
+            repository
+                .append_mcp_audit_line(IDENTITY_ID, "line")
+                .is_err()
+        );
+        assert!(repository.load_mcp_audit_queue(IDENTITY_ID, 1024).is_err());
+        assert_eq!(std::fs::read(&target).expect("target"), b"outside");
+
+        std::fs::remove_file(&queue).expect("remove symlink");
+        write_private_file(&queue, b"line\n");
+        std::fs::set_permissions(&queue, std::fs::Permissions::from_mode(0o644))
+            .expect("permissions");
+        assert!(
+            repository
+                .append_mcp_audit_line(IDENTITY_ID, "line")
+                .is_err()
+        );
     }
 
     #[test]

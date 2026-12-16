@@ -102,7 +102,50 @@ pub struct McpAccessResponse {
     pub vault_entries: Option<Vec<McpVaultEntry>>,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum McpToolCallOutcome {
+    Called,
+    Failed,
+    Denied,
+}
+
+/// One audited tool call. It names the tool only by its keyed reference and has no place for
+/// arguments, results or error texts.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct McpToolCallEvent {
+    pub event_id: String,
+    pub grant_id: String,
+    pub outcome: McpToolCallOutcome,
+    pub tool_ref: String,
+    pub occurred_at: String,
+    pub duration_ms: Option<u32>,
+    pub code: Option<String>,
+    pub runtime: String,
+    /// The call ran while Palladin could not be asked.
+    pub offline: bool,
+}
+
 impl ApiClient {
+    /// Reports 1 to 200 calls of one server. Returns the event IDs Palladin will never accept.
+    pub async fn report_mcp_tool_calls(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        events: &[McpToolCallEvent],
+    ) -> Result<Vec<String>, ApiError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reported {
+            rejected_event_ids: Vec<String>,
+        }
+        let body = serde_json::json!({ "events": events });
+        self.mcp_post::<Reported>(vault_id, entry_id, "events", &body)
+            .await
+            .map(|reported| reported.rejected_event_ids)
+    }
+
     pub async fn get_mcp_access(
         &self,
         vault_id: &str,
@@ -224,8 +267,17 @@ mod tests {
     }
 
     #[test]
+    fn events_have_exactly_the_fields_of_the_contract() {
+        let route = route("agent-events");
+        let events = &route["cases"][0]["request"]["events"];
+        let decoded: Vec<McpToolCallEvent> =
+            serde_json::from_value(events.clone()).expect("events");
+        assert_eq!(serde_json::to_value(decoded).expect("JSON"), *events);
+    }
+
+    #[test]
     fn every_refusal_of_the_contract_is_known_and_a_bare_429_is_the_limiter() {
-        for id in ["agent-access", "agent-uses"] {
+        for id in ["agent-access", "agent-uses", "agent-events"] {
             for error in route(id)["errors"].as_array().expect("errors") {
                 let status = error["status"].as_u64().expect("status");
                 let status = StatusCode::from_u16(status as u16).expect("status");

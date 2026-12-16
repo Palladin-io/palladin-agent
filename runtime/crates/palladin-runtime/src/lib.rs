@@ -11,6 +11,7 @@ mod form_map_cache;
 mod integrity;
 mod local_cache;
 mod mcp;
+mod mcp_audit;
 mod submission;
 pub mod version_policy;
 
@@ -2768,7 +2769,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             discovery: Arc::clone(&self.discovery),
             manifest_persistence: Some(self),
             profile_signing: Some(profile_signing),
-            form_map_root: self.repository.root().to_path_buf(),
+            profile_root: self.repository.root().to_path_buf(),
             mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         })
@@ -4408,7 +4409,7 @@ pub struct RuntimeSession<'a> {
     discovery: Arc<tokio::sync::Mutex<LocalDiscoveryIndex>>,
     manifest_persistence: Option<&'a dyn ManifestRevisionPersistence>,
     profile_signing: Option<AgentSigningIdentity>,
-    form_map_root: std::path::PathBuf,
+    profile_root: std::path::PathBuf,
     mcp_network: Network,
     /// Approver pin committed by this session, newer than the `config` snapshot.
     approver_anchor: std::sync::Mutex<Option<PublicApproverTrustAnchor>>,
@@ -4713,14 +4714,14 @@ impl RuntimeSession<'_> {
                 .validate(domain, provider)
                 .map_err(|_| RuntimeError::FormMapCache)?;
             FormMapCache::invalidate_matching_serialized(
-                &self.form_map_root,
+                &self.profile_root,
                 api_origin,
                 domain,
                 provider,
                 rejected,
             )?;
         } else if let Some(map) =
-            FormMapCache::get_serialized(&self.form_map_root, api_origin, domain, provider)?
+            FormMapCache::get_serialized(&self.profile_root, api_origin, domain, provider)?
         {
             self.ensure_authorized()?;
             return Ok(Some(map));
@@ -4736,7 +4737,7 @@ impl RuntimeSession<'_> {
             // flight. Remove only that exact revision and never delete a concurrently published
             // replacement.
             FormMapCache::invalidate_matching_serialized(
-                &self.form_map_root,
+                &self.profile_root,
                 api_origin,
                 domain,
                 provider,
@@ -4745,7 +4746,7 @@ impl RuntimeSession<'_> {
             return Ok(None);
         }
         let map = if let Some(map) = map {
-            FormMapCache::put_serialized(&self.form_map_root, api_origin, map)?
+            FormMapCache::put_serialized(&self.profile_root, api_origin, map)?
         } else {
             None
         };
@@ -6988,6 +6989,14 @@ pub enum RuntimeError {
     InvalidMcpAccessRequest,
     #[error("this Agent must finish its signing key upgrade first; run palladin status")]
     SigningKeyUpgradeRequired,
+    #[error(
+        "too many MCP tool calls wait for the Palladin audit log, so no new call is made; restore the connection to Palladin and try again"
+    )]
+    McpAuditQueueFull,
+    #[error(
+        "the MCP audit queue (mcp-audit-queue.jsonl in this Agent's profile directory) cannot be used, so no tool result is shown"
+    )]
+    McpAuditQueueUnusable,
     #[error("Agent Submission verification failed: {0}")]
     Submission(#[from] palladin_crypto::SubmissionError),
     #[error(
@@ -7873,7 +7882,7 @@ mod tests {
             .expect("accepted initial revision");
         let mut session = runtime_session(host.clone(), api, encryption);
         session.operation = RuntimeOperation::InjectCredential;
-        session.form_map_root = root.path().to_path_buf();
+        session.profile_root = root.path().to_path_buf();
 
         assert!(
             session
@@ -9826,7 +9835,7 @@ mod tests {
             discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
             manifest_persistence: None,
             profile_signing: None,
-            form_map_root: std::path::PathBuf::new(),
+            profile_root: std::path::PathBuf::new(),
             mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         };
@@ -10483,7 +10492,7 @@ mod tests {
             discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
             manifest_persistence: None,
             profile_signing: None,
-            form_map_root: std::path::PathBuf::new(),
+            profile_root: std::path::PathBuf::new(),
             mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         }

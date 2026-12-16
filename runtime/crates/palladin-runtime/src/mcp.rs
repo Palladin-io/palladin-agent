@@ -1,9 +1,12 @@
 //! `palladin mcp request` asks for access to one MCP server. `palladin mcp call` opens the access material of one MCP server, applies the grant scope and
 //! the secret scan, and sends one tool call through the safe upstream client.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
 use palladin_api::{
     ApiError, CredentialAccess, McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy,
-    McpRejection,
+    McpRejection, McpToolCallOutcome,
 };
 use palladin_core::public_store::PublicVaultTrustAnchor;
 use palladin_credential::wait::{
@@ -11,7 +14,7 @@ use palladin_credential::wait::{
 };
 use palladin_crypto::mcp_access::{self, ExpectedMcpAccessContext};
 use palladin_crypto::mcp_objects::{
-    self, McpDocument, McpEntryScope, McpObjectContext, McpToolAccess,
+    self, McpDocument, McpEntryScope, McpObjectContext, McpReferences, McpToolAccess,
 };
 use palladin_crypto::vault_plaintext::parse_member_secret;
 use palladin_crypto::{
@@ -25,6 +28,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::mcp_audit::McpCallRecord;
 use crate::{
     RuntimeError, RuntimeOperation, RuntimeSession, script_grant_status_as_access,
     vault_signing_key,
@@ -169,6 +173,7 @@ struct McpAccess {
     credential: Option<(String, SecretString)>,
     extra_headers: Vec<(String, SecretString)>,
     protected: ProtectedLiterals,
+    references: McpReferences,
 }
 
 /// The common shape of a package payload and a MemberSecret.
@@ -305,14 +310,7 @@ impl RuntimeSession<'_> {
     ) -> Result<McpCallOutcome, RuntimeError> {
         self.begin_operation(RuntimeOperation::McpCall)?;
         let operation = self.operation_cancellation(cancellation)?;
-        let result = tokio::select! {
-            biased;
-            () = operation.token().cancelled() => {
-                self.ensure_authorized()?;
-                return Err(RuntimeError::WaitCancelled);
-            }
-            result = self.perform_mcp_call(&request) => result,
-        };
+        let result = self.audited_mcp_call(&request, operation.token()).await;
         self.ensure_authorized()?;
         match result {
             Ok(result) => Ok(McpCallOutcome::Completed(result)),
@@ -321,26 +319,71 @@ impl RuntimeSession<'_> {
         }
     }
 
-    async fn perform_mcp_call(&self, request: &McpCallRequest<'_>) -> Result<Value, Stop> {
-        let target = self.resolve_mcp_target(request.server).await?;
-        let access = self.open_mcp_access(&target, None).await?;
+    /// Writes the audit event before the result leaves this function.
+    async fn audited_mcp_call(
+        &self,
+        request: &McpCallRequest<'_>,
+        cancellation: &CancellationToken,
+    ) -> Result<Value, Stop> {
+        let audit = self.mcp_audit_queue()?;
+        audit.ensure_capacity()?;
+        let (target, access) = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled.into()),
+            opened = async {
+                let target = self.resolve_mcp_target(request.server).await?;
+                let access = self.open_mcp_access(&target, None).await?;
+                Ok::<_, Stop>((target, access))
+            } => opened?,
+        };
+        let sent = AtomicBool::new(false);
+        let started = Instant::now();
+        let result = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => Err(RuntimeError::WaitCancelled.into()),
+            result = self.perform_mcp_call(&target, &access, request, &sent) => result,
+        };
+        if let Some((outcome, code)) = audited_outcome(&result, sent.into_inner()) {
+            let duration = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            audit.append(
+                &target.scope,
+                self.api.now(),
+                McpCallRecord {
+                    grant_id: access.grant_id,
+                    tool_ref: access.references.tool_ref(request.tool)?,
+                    outcome,
+                    code,
+                    duration_ms: (outcome != McpToolCallOutcome::Denied).then_some(duration),
+                },
+            )?;
+        }
+        result
+    }
+
+    /// `sent` is set just before the tool call leaves, because from then on it may have run.
+    async fn perform_mcp_call(
+        &self,
+        target: &McpTarget,
+        access: &McpAccess,
+        request: &McpCallRequest<'_>,
+        sent: &AtomicBool,
+    ) -> Result<Value, Stop> {
         let call_id = time_ordered_uuid()?.to_string();
         let first = self
-            .call_upstream(&target, &access, request, &call_id)
+            .call_upstream(target, access, request, &call_id, sent)
             .await;
         if !matches!(first, Err(CallError::Unauthorized)) {
             return Ok(first?);
         }
         // Another runtime may have refreshed the token since this one was read. Only a different
         // credential is worth the single repetition the contract allows.
-        let renewed = self
-            .open_mcp_access(&target, Some(access.revisions))
-            .await?;
-        if renewed.same_credential(&access) {
+        let renewed = self.open_mcp_access(target, Some(access.revisions)).await?;
+        // Another grant would need its own use and audit event.
+        if renewed.grant_id != access.grant_id || renewed.same_credential(access) {
             return Ok(first?);
         }
         Ok(self
-            .call_upstream(&target, &renewed, request, &call_id)
+            .call_upstream(target, &renewed, request, &call_id, sent)
             .await?)
     }
 
@@ -584,6 +627,7 @@ impl RuntimeSession<'_> {
         access: &McpAccess,
         request: &McpCallRequest<'_>,
         call_id: &str,
+        sent: &AtomicBool,
     ) -> Result<Value, CallError> {
         if access.requires_approval {
             return Err(McpFailure::new(
@@ -623,8 +667,35 @@ impl RuntimeSession<'_> {
                 .await
                 .map_err(Stop::from)?;
         }
+        sent.store(true, Ordering::Relaxed);
         let result = upstream.call_tool(tool, request.arguments).await;
         access.release(result)
+    }
+}
+
+/// What the audit log says about a call, or `None` for one that stopped inside Palladin. A call
+/// that was sent always has an event: after a cancellation or a later error of this runtime the
+/// server may still have run the tool.
+fn audited_outcome(
+    result: &Result<Value, Stop>,
+    sent: bool,
+) -> Option<(McpToolCallOutcome, Option<&'static str>)> {
+    let possibly_run = sent.then_some((McpToolCallOutcome::Failed, Some("upstream-error")));
+    match result {
+        Ok(result) if result["isError"] == true => {
+            Some((McpToolCallOutcome::Failed, Some("tool-error")))
+        }
+        Ok(_) => Some((McpToolCallOutcome::Called, None)),
+        Err(Stop::Failed(failure)) => match failure.code {
+            "outside-scope" | "catalog-approval-pending" | "secret-in-arguments" => {
+                Some((McpToolCallOutcome::Denied, Some(failure.code)))
+            }
+            code if code.starts_with("upstream-") || code == "protected-literal-detected" => {
+                Some((McpToolCallOutcome::Failed, Some(code)))
+            }
+            _ => possibly_run,
+        },
+        Err(Stop::Runtime(_)) => possibly_run,
     }
 }
 
@@ -773,6 +844,10 @@ impl McpAccess {
             credential,
             extra_headers,
             protected,
+            references: McpReferences::new(
+                &mcp_key(&connection.content["catalogKey"])?,
+                &target.scope,
+            )?,
         }))
     }
 
@@ -852,7 +927,7 @@ fn revision(text: Option<&str>) -> Result<u64, Stop> {
 }
 
 /// UUIDv7.
-fn time_ordered_uuid() -> Result<Uuid, RuntimeError> {
+pub(crate) fn time_ordered_uuid() -> Result<Uuid, RuntimeError> {
     let milliseconds = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     let mut random = [0_u8; 10];
     getrandom::fill(&mut random).map_err(|_| RuntimeError::RandomGenerationFailed)?;

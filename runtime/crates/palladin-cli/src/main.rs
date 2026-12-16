@@ -930,7 +930,7 @@ async fn mcp_request(
             }
         })
         .await;
-    match decision {
+    let exit_code = match decision {
         Ok(McpAccessDecision::Granted) => {
             println!("Access is active. Call a tool with palladin mcp call.");
             ExitCode::SUCCESS
@@ -942,7 +942,9 @@ async fn mcp_request(
             ExitCode::from(exit_code_for_access(&access))
         }
         Err(error) => fail(&error.to_string()),
-    }
+    };
+    send_mcp_audit(&session).await;
+    exit_code
 }
 
 /// The narrowest scope unless the caller names another one. Members see what was asked for.
@@ -998,13 +1000,23 @@ async fn mcp_call(
         tool: &args.tool,
         arguments: &arguments,
     };
-    match session
+    let exit_code = match session
         .call_mcp_tool(request, &signal_cancellation_token())
         .await
     {
         Ok(McpCallOutcome::Completed(result)) => emit_output(render_mcp_result(&result, args.json)),
         Ok(McpCallOutcome::Failed(failure)) => emit_output(render_mcp_failure(&failure)),
         Err(error) => fail(&error.to_string()),
+    };
+    send_mcp_audit(&session).await;
+    exit_code
+}
+
+/// Runs after the result was printed and never changes the exit code: whatever is not sent now
+/// goes with the next command.
+async fn send_mcp_audit(session: &palladin_cli::RuntimeSession<'_>) {
+    if let Ok(rejected @ 1..) = session.send_mcp_audit().await {
+        eprintln!("Note: Palladin did not accept {rejected} audit record(s) of MCP tool calls.");
     }
 }
 
