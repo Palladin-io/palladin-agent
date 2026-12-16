@@ -47,6 +47,16 @@ async fn add(
     handlers: Vec<Handler>,
     proposal: McpServerProposal<'_>,
 ) -> (McpAddOutcome, Vec<String>) {
+    add_if(true, upstream, handlers, proposal).await
+}
+
+/// `go_on` is the answer of the user who saw which server gets the sign-in.
+async fn add_if(
+    go_on: bool,
+    upstream: &FakeUpstream,
+    handlers: Vec<Handler>,
+    proposal: McpServerProposal<'_>,
+) -> (McpAddOutcome, Vec<String>) {
     let (host, requests) = server(handlers).await;
     let persistence = RecordingPersistence::default();
     let mut session = test_session(&host, RuntimeOperation::McpAdd, &persistence, None, None);
@@ -58,8 +68,13 @@ async fn add(
             proposal,
             &CancellationToken::new(),
             |sign_in| {
+                assert_eq!(sign_in.receiver, "mcp.example.com");
+                if !go_on {
+                    return false;
+                }
                 let next = upstream.authorize(&Url::parse(&sign_in.url).expect("address"));
                 tokio::spawn(async move { open(&next).await });
+                true
             },
         )
         .await
@@ -317,4 +332,20 @@ async fn a_rotated_approver_key_gets_the_same_server() {
     assert!(submitted(outcome).outcome.is_ok());
     let payload = opened(&request_body(&requests[3]), "approverV2X25519Seed", 2);
     assert_eq!(payload["content"]["apiKey"]["value"], API_KEY);
+}
+
+#[tokio::test]
+async fn a_user_who_declines_gives_the_server_nothing() {
+    let upstream = upstream().await;
+    let handlers = vec![trusted(), no_client_document()];
+    let (outcome, requests) = add_if(false, &upstream, handlers, with_sign_in(None)).await;
+    assert_eq!(failed(outcome).code, "sign-in-failed");
+    assert_eq!(requests.len(), 2);
+    let reached = upstream.requests();
+    assert!(reached.iter().all(|request| request.path != "/token"));
+    assert!(
+        reached
+            .iter()
+            .all(|request| request.header("authorization").is_none())
+    );
 }

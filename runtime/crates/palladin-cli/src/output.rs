@@ -8,8 +8,8 @@ use serde::Serialize;
 use crate::{CreatedProfile, LegacyCleanupOutcome, LegacyCutoverOutcome};
 use palladin_credential::access::{EX_GENERIC, EX_NOPERM, EX_OK, EX_TEMPFAIL};
 use palladin_runtime::{
-    EncryptionKeyMigration, McpFailure, ReTrustedApproverKey, RewrapOutcome, SubmissionHint,
-    SubmissionNotSaved, SubmissionResult, SubmissionStatusItem,
+    EncryptionKeyMigration, McpFailure, McpSignIn, ReTrustedApproverKey, RewrapOutcome,
+    SubmissionHint, SubmissionNotSaved, SubmissionResult, SubmissionStatusItem,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -666,6 +666,38 @@ pub fn render_mcp_result(result: &serde_json::Value, json: bool) -> RenderedOutp
         stdout,
         stderr: String::new(),
     }
+}
+
+/// What a person, or an Agent with its own browser, has to know before signing in. The page of the
+/// provider does not name the MCP server that gets the sign-in.
+#[must_use]
+pub fn sign_in_lines(sign_in: &McpSignIn) -> Vec<String> {
+    let McpSignIn { host, receiver, .. } = sign_in;
+    let mut lines = vec![format!(
+        "This sign-in gives the MCP server at {receiver} access to your account at {host}."
+    )];
+    let belongs = |inner: &str, outer: &str| {
+        inner == outer
+            || inner
+                .strip_suffix(outer)
+                .is_some_and(|rest| rest.ends_with('.'))
+    };
+    if !belongs(receiver, host) && !belongs(host, receiver) {
+        lines.push(format!(
+            "Warning: {receiver} and {host} are different hosts. Continue only if you know that {receiver} belongs to this service."
+        ));
+    }
+    lines.push(format!(
+        "Open this address in a browser on this computer and sign in within {} minutes:",
+        sign_in.time_limit.as_secs() / 60
+    ));
+    lines.push(sign_in.url.clone());
+    if let Some((vault_id, entry_id)) = &sign_in.credential {
+        lines.push(format!(
+            "For the sign-in form use palladin inject with Entry {entry_id} in Vault {vault_id}."
+        ));
+    }
+    lines
 }
 
 /// The result of `mcp add --json` when the server could not be connected: the shape of every

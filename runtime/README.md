@@ -255,6 +255,8 @@ servers through `mcp_servers`, `mcp_tools` and `mcp_call`.
 server from the 401 of the MCP server, waits for a sign-in in the browser, reads the tool list and
 sends everything encrypted for the approvers. `--api-key-prompt --header <name> [--prefix <text>]`
 uses a key instead, which a person types into a masked prompt; no argument or variable takes one.
+Before a sign-in or a key it names the host that will get it, and warns when that is another host than
+the one where the user signs in. At a terminal it asks first.
 
 - Nobody can use the server before a member approves it, also not the Agent that submitted it. The
   runtime keeps no token or key, and ends a sign-in that was not handed over.

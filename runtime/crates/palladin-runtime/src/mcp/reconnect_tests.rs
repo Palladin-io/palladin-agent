@@ -61,10 +61,12 @@ async fn reconnect_with(
     session(palladin, upstream.network(), RuntimeOperation::McpReconnect)
         .reconnect_mcp_server(servers, LABEL, None, cancellation, |sign_in| {
             assert_eq!(sign_in.host, AUTH_HOST);
+            assert_eq!(sign_in.receiver, MCP_HOST);
             let next = browse(Url::parse(&sign_in.url).expect("address"));
             if let Some(next) = next {
                 tokio::spawn(async move { open(&next).await });
             }
+            true
         })
         .await
         .expect("outcome")
@@ -310,7 +312,9 @@ async fn an_unfinished_sign_in_changes_nothing() {
         )
     });
     let outcome = session(&palladin, network(), RuntimeOperation::McpReconnect)
-        .reconnect_mcp_server(&servers(), LABEL, None, &token, |_| panic!("no sign-in"))
+        .reconnect_mcp_server(&servers(), LABEL, None, &token, |_| -> bool {
+            panic!("no sign-in")
+        })
         .await;
     assert_eq!(
         failed(outcome.expect("outcome")).code,

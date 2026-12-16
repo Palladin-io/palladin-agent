@@ -56,6 +56,20 @@ pub enum McpAddOutcome {
     Failed(McpFailure),
 }
 
+/// The host that would get a sign-in or a key, as the connection uses it. The user has to see it
+/// before they type or sign in: the address may come from a model.
+pub fn mcp_server_host(url: &str) -> Result<String, McpFailure> {
+    let unusable = || {
+        McpFailure::new(
+            "invalid-input",
+            "the address must be https with a public host name",
+        )
+    };
+    server_origin(url).map_err(|_| unusable())?;
+    let url = Url::parse(url).map_err(|_| unusable())?;
+    url.host_str().map(str::to_owned).ok_or_else(unusable)
+}
+
 /// The checked parts of a proposal that are not secret.
 struct Proposed {
     url: String,
@@ -68,10 +82,9 @@ struct Proposed {
 impl Proposed {
     fn new(proposal: &McpServerProposal<'_>) -> Result<Self, McpFailure> {
         let invalid = |message: &str| McpFailure::new("invalid-input", message);
-        let unusable = || invalid("the address must be https with a public host name");
-        let origin = server_origin(proposal.url).map_err(|_| unusable())?;
-        let url = Url::parse(proposal.url).map_err(|_| unusable())?;
-        let host = url.host_str().ok_or_else(unusable)?.to_owned();
+        let host = mcp_server_host(proposal.url)?;
+        let origin = server_origin(proposal.url)
+            .map_err(|_| invalid("the address must be https with a public host name"))?;
         let label = normalize_label(proposal.label.unwrap_or(&host));
         let label = label.nfc().collect::<String>();
         if label.is_empty() || label.len() > LABEL_MAX_BYTES || label.chars().any(char::is_control)
@@ -108,7 +121,7 @@ impl RuntimeSession<'_> {
         servers: &McpServers,
         proposal: McpServerProposal<'_>,
         cancellation: &CancellationToken,
-        show: impl FnOnce(&McpSignIn),
+        show: impl FnOnce(&McpSignIn) -> bool,
     ) -> Result<McpAddOutcome, RuntimeError> {
         self.begin_operation(RuntimeOperation::McpAdd)?;
         match self.propose(servers, proposal, cancellation, show).await {
@@ -127,7 +140,7 @@ impl RuntimeSession<'_> {
         servers: &McpServers,
         proposal: McpServerProposal<'_>,
         cancellation: &CancellationToken,
-        show: impl FnOnce(&McpSignIn),
+        show: impl FnOnce(&McpSignIn) -> bool,
     ) -> Result<SubmissionResult, Stop> {
         let proposed = Proposed::new(&proposal)?;
         // Before anybody types or signs in: without trusted approvers there is nobody to send to.
@@ -192,7 +205,7 @@ impl RuntimeSession<'_> {
         servers: &McpServers,
         proposed: &Proposed,
         cancellation: &CancellationToken,
-        show: impl FnOnce(&McpSignIn),
+        show: impl FnOnce(&McpSignIn) -> bool,
     ) -> Result<(Arc<Authorization>, TokenGrant, ProtectedResource), Stop> {
         let network = &self.mcp_network;
         let mut anonymous = UpstreamClient::new(network, &proposed.url, &[]).map_err(unreadable)?;
@@ -210,7 +223,7 @@ impl RuntimeSession<'_> {
             .sign_in_with_browser(
                 servers,
                 server,
-                (&resource.resource, &scopes),
+                (&proposed.host, &resource.resource, &scopes),
                 None,
                 cancellation,
                 show,

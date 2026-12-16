@@ -23,7 +23,11 @@ use crate::{RuntimeError, RuntimeOperation, RuntimeSession};
 #[derive(Debug)]
 pub struct McpSignIn {
     pub url: String,
+    /// Where the user signs in.
     pub host: String,
+    /// The MCP server that gets the sign-in. Nobody else tells the user: the page of the provider
+    /// does not.
+    pub receiver: String,
     pub time_limit: Duration,
     /// The Vault and the Credential Entry for the form, where the members chose one.
     pub credential: Option<(String, String)>,
@@ -46,7 +50,7 @@ struct Leased {
 }
 
 impl RuntimeSession<'_> {
-    /// `show` tells where to sign in. Until the answer arrives the sign-in can be cancelled and
+    /// `show` tells where to sign in and returns whether to go on. Until the answer arrives the sign-in can be cancelled and
     /// nothing has changed.
     pub async fn reconnect_mcp_server(
         &self,
@@ -54,7 +58,7 @@ impl RuntimeSession<'_> {
         server: &str,
         vault: Option<&str>,
         cancellation: &CancellationToken,
-        show: impl FnOnce(&McpSignIn),
+        show: impl FnOnce(&McpSignIn) -> bool,
     ) -> Result<McpReconnectOutcome, RuntimeError> {
         self.begin_operation(RuntimeOperation::McpReconnect)?;
         let name = ServerName::new(server, vault);
@@ -76,7 +80,7 @@ impl RuntimeSession<'_> {
         servers: &McpServers,
         name: &ServerName,
         cancellation: &CancellationToken,
-        show: impl FnOnce(&McpSignIn),
+        show: impl FnOnce(&McpSignIn) -> bool,
     ) -> Result<bool, Stop> {
         let (connection, opened) = self.current_mcp_access(servers, name).await?;
         let Some(keys) = opened.access.state_keys.clone() else {
@@ -120,7 +124,7 @@ impl RuntimeSession<'_> {
         opened: &Opened,
         keys: &StateKeys,
         cancellation: &CancellationToken,
-        show: impl FnOnce(&McpSignIn),
+        show: impl FnOnce(&McpSignIn) -> bool,
     ) -> Result<bool, Stop> {
         let account = &opened.access.account;
         let Some(subject) = account.subject.as_deref() else {
@@ -144,7 +148,7 @@ impl RuntimeSession<'_> {
             .sign_in_with_browser(
                 servers,
                 server,
-                (&keys.resource, &scopes),
+                (host_of(&keys.server_origin), &keys.resource, &scopes),
                 credential,
                 cancellation,
                 show,
@@ -174,10 +178,10 @@ impl RuntimeSession<'_> {
         &self,
         servers: &McpServers,
         server: AuthorizationServer,
-        (resource, scopes): (&str, &[String]),
+        (receiver, resource, scopes): (&str, &str, &[String]),
         credential: Option<(String, String)>,
         cancellation: &CancellationToken,
-        show: impl FnOnce(&McpSignIn),
+        show: impl FnOnce(&McpSignIn) -> bool,
     ) -> Result<(Arc<Authorization>, SecretString), Stop> {
         let network = &self.mcp_network;
         let document = self.api.get_mcp_client_document().await?;
@@ -203,12 +207,16 @@ impl RuntimeSession<'_> {
         } else {
             servers.timing.sign_in_limit
         };
-        show(&McpSignIn {
+        let go_on = show(&McpSignIn {
             host: url.host_str().unwrap_or_default().to_owned(),
+            receiver: receiver.to_owned(),
             url: url.into(),
             time_limit,
             credential,
         });
+        if !go_on {
+            return Err(stopped().into());
+        }
         let code = tokio::select! {
             code = loopback.code(Arc::clone(&authorization)) => code?,
             () = cancellation.cancelled() => return Err(stopped().into()),
@@ -403,6 +411,10 @@ impl RuntimeSession<'_> {
         )
         .await;
     }
+}
+
+fn host_of(origin: &str) -> &str {
+    origin.strip_prefix("https://").unwrap_or(origin)
 }
 
 fn stopped() -> McpFailure {

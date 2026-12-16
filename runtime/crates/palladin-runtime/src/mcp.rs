@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::access::release;
-pub use self::add::{McpAddOutcome, McpApiKey, McpServerProposal};
+pub use self::add::{McpAddOutcome, McpApiKey, McpServerProposal, mcp_server_host};
 use self::catalog::OfferedTool;
 pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
 pub use self::reconnect::{McpReconnectOutcome, McpSignIn};

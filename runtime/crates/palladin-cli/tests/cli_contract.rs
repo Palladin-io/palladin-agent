@@ -905,3 +905,34 @@ fn status_shows_the_known_agent_type_as_safe_terminal_text() {
             .starts_with("Profile: build\nType: custom/runtime�forged\n")
     );
 }
+
+#[test]
+fn a_sign_in_names_the_server_that_gets_it_before_the_address() {
+    use palladin_cli::output::sign_in_lines;
+    let lines = |receiver: &str, host: &str| {
+        sign_in_lines(&palladin_runtime::McpSignIn {
+            url: format!("https://{host}/authorize?state=x"),
+            host: host.to_owned(),
+            receiver: receiver.to_owned(),
+            time_limit: std::time::Duration::from_secs(300),
+            credential: None,
+        })
+    };
+    let foreign = lines("mcp.evil.example", "auth.notion.com");
+    assert!(foreign[0].contains("mcp.evil.example") && foreign[0].contains("auth.notion.com"));
+    assert!(foreign[1].starts_with("Warning: mcp.evil.example and auth.notion.com"));
+    assert!(foreign.last().expect("address").starts_with("https://"));
+    for (receiver, host) in [
+        ("mcp.example.com", "mcp.example.com"),
+        ("mcp.example.com", "example.com"),
+        ("example.com", "auth.example.com"),
+    ] {
+        assert!(
+            lines(receiver, host)
+                .iter()
+                .all(|line| !line.starts_with("Warning"))
+        );
+    }
+    // An end that only looks alike is another host.
+    assert!(lines("evilexample.com", "example.com")[1].starts_with("Warning"));
+}

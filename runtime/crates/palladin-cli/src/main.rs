@@ -23,7 +23,7 @@ use palladin_cli::output::{
     render_init, render_legacy_cleanup, render_legacy_cutover, render_live_flow,
     render_mcp_add_failure, render_mcp_failure, render_mcp_result, render_profile_created,
     render_report_stale, render_search_human, render_security_upgrade, render_status,
-    render_submission_result, render_submission_status,
+    render_submission_result, render_submission_status, sign_in_lines,
 };
 use palladin_cli::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome, CredentialExecRequest,
@@ -62,10 +62,11 @@ use palladin_platform::secure_store::{
 };
 use palladin_runtime::{
     BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpAccessDecision,
-    McpAccessRequest, McpAddOutcome, McpApiKey, McpCallOutcome, McpCallRequest,
+    McpAccessRequest, McpAddOutcome, McpApiKey, McpCallOutcome, McpCallRequest, McpFailure,
     McpReconnectOutcome, McpServerProposal, McpServers, McpSignIn, OperationConnection,
     OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
-    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, open_system_browser,
+    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, mcp_server_host,
+    open_system_browser,
 };
 #[cfg(windows)]
 use palladin_windows_broker::BrokerSecretStore;
@@ -970,8 +971,12 @@ async fn mcp_add(
         Ok(connection) => connection,
         Err(error) => return fail(&error.to_string()),
     };
+    let receiver = match mcp_server_host(&args.url) {
+        Ok(host) => host,
+        Err(failure) => return report_mcp_add_failure(&failure, args.json),
+    };
     let api_key = match args.header.clone() {
-        Some(header) => match read_submission_secret() {
+        Some(header) => match read_mcp_api_key(&receiver) {
             Ok(key) => Some(McpApiKey {
                 header,
                 prefix: args.prefix.clone().unwrap_or_default(),
@@ -1006,30 +1011,14 @@ async fn mcp_add(
             &McpServers::default(),
             proposal,
             &signal_cancellation_token(),
-            |sign_in| {
-                for line in sign_in_lines(sign_in) {
-                    let line = safe_terminal_text(&line);
-                    if args.json {
-                        eprintln!("{line}");
-                    } else {
-                        println!("{line}");
-                    }
-                }
-                let _ = io::stdout().flush();
-            },
+            |sign_in| show_sign_in(sign_in, args.json),
         )
         .await;
     match outcome {
         Ok(McpAddOutcome::Submitted(result)) => {
             emit_output(render_submission_result(&result, args.json))
         }
-        Ok(McpAddOutcome::Failed(failure)) => {
-            if args.json {
-                emit_output(render_mcp_add_failure(&failure))
-            } else {
-                emit_output(render_mcp_failure(&failure))
-            }
-        }
+        Ok(McpAddOutcome::Failed(failure)) => report_mcp_add_failure(&failure, args.json),
         Err(error) => fail(&error.to_string()),
     }
 }
@@ -1067,12 +1056,7 @@ async fn mcp_reconnect(
             server,
             vault,
             &signal_cancellation_token(),
-            |sign_in| {
-                for line in sign_in_lines(sign_in) {
-                    println!("{}", safe_terminal_text(&line));
-                }
-                let _ = io::stdout().flush();
-            },
+            |sign_in| show_sign_in(sign_in, false),
         )
         .await;
     match outcome {
@@ -1092,22 +1076,48 @@ async fn mcp_reconnect(
     }
 }
 
-/// An Agent can follow them with its own browser.
-fn sign_in_lines(sign_in: &McpSignIn) -> Vec<String> {
-    let mut lines = vec![
-        format!(
-            "Open this address in a browser on this computer and sign in at {} within {} minutes:",
-            sign_in.host,
-            sign_in.time_limit.as_secs() / 60
-        ),
-        sign_in.url.clone(),
-    ];
-    if let Some((vault_id, entry_id)) = &sign_in.credential {
-        lines.push(format!(
-            "For the sign-in form use palladin inject with Entry {entry_id} in Vault {vault_id}."
-        ));
+fn report_mcp_add_failure(failure: &McpFailure, json: bool) -> ExitCode {
+    emit_output(if json {
+        render_mcp_add_failure(failure)
+    } else {
+        render_mcp_failure(failure)
+    })
+}
+
+/// Shows where to sign in and who gets the result. A person at a terminal decides; without one the
+/// Agent reads the lines.
+fn show_sign_in(sign_in: &McpSignIn, on_standard_error: bool) -> bool {
+    for line in sign_in_lines(sign_in) {
+        let line = safe_terminal_text(&line);
+        if on_standard_error {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
     }
-    lines
+    let _ = io::stdout().flush();
+    !io::stdin().is_terminal() || confirmed("Continue?")
+}
+
+fn confirmed(question: &str) -> bool {
+    eprint!("{} [y/N] ", safe_terminal_text(question));
+    let mut answer = String::new();
+    io::stdin().lock().take(16).read_line(&mut answer).is_ok()
+        && matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+/// Names the host before anything is typed: the address may come from a model.
+fn read_mcp_api_key(receiver: &str) -> Result<secrecy::SecretString, String> {
+    if !io::stdin().is_terminal() {
+        return Err("the masked prompt requires an interactive terminal".to_owned());
+    }
+    let receiver = safe_terminal_text(receiver);
+    if !confirmed(&format!(
+        "The API key you type will be sent to {receiver}, before any member approves this server. Continue?"
+    )) {
+        return Err("nothing was sent or submitted".to_owned());
+    }
+    read_submission_secret()
 }
 
 async fn mcp_install(
@@ -1131,10 +1141,7 @@ async fn mcp_install(
         if yes {
             return true;
         }
-        eprint!("{} [y/N] ", safe_terminal_text(question));
-        let mut answer = String::new();
-        io::stdin().lock().take(16).read_line(&mut answer).is_ok()
-            && matches!(answer.trim(), "y" | "Y" | "yes")
+        confirmed(question)
     };
     report_client_changes(
         mcp_clients::install(service, profile, &hostname, &machine, client, &mut agree).await,
