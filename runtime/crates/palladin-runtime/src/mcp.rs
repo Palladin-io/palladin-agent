@@ -3,6 +3,8 @@
 
 mod access;
 mod catalog;
+mod serve;
+mod servers;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -12,13 +14,16 @@ use palladin_credential::wait::{
     HeartbeatInfo, WaitError, WaitHints, WaitOptions, await_grant_exponential, resolve_wait_policy,
 };
 use palladin_crypto::{CryptoError, seal_mcp_access_reason};
-use palladin_mcp_upstream::UpstreamError;
+use palladin_mcp_upstream::{UpstreamClient, UpstreamError};
 use serde_json::Value;
 use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use self::access::{McpAccess, McpTarget};
+use self::access::ProtectedLiterals;
+pub use self::serve::{McpToolsOutcome, ServedMcpServer};
+pub use self::servers::McpServers;
+use self::servers::{Connection, Opened};
 use crate::mcp_audit::{INTERRUPTED, McpAuditQueue, McpCallRecord};
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession, script_grant_status_as_access};
 
@@ -81,6 +86,13 @@ impl McpFailure {
         )
     }
 
+    fn approval_pending() -> Self {
+        Self::new(
+            "catalog-approval-pending",
+            "tool changes of this MCP server need a member's approval, which this version of palladin cannot check yet; nothing was sent",
+        )
+    }
+
     fn mismatched_connection() -> Self {
         Self::new(
             "invalid-package",
@@ -96,12 +108,20 @@ impl McpFailure {
     }
 }
 
-/// What one attempt needs to leave a trace before it sends anything.
+/// What the attempts of one call share.
 struct AuditedCall<'a> {
+    servers: &'a McpServers,
+    connection: &'a Connection,
     audit: &'a McpAuditQueue,
     record: &'a McpCallRecord,
     /// Set while the server has the call and has not answered it.
     in_flight: &'a AtomicBool,
+}
+
+/// The tools a call may use, and the connection that listed them.
+struct UpstreamTools {
+    upstream: UpstreamClient,
+    tools: Vec<Value>,
 }
 
 /// Stops a call: a failure for the model, or an error of this runtime.
@@ -118,9 +138,18 @@ impl From<McpFailure> for Stop {
     }
 }
 
+impl Stop {
+    /// Says nothing about the grant, unlike every other answer.
+    fn palladin_is_unavailable(&self) -> bool {
+        matches!(self, Self::Failed(failure)
+            if matches!(failure.code, "palladin-unreachable" | "palladin-rate-limited"))
+    }
+}
+
 impl From<RuntimeError> for Stop {
     fn from(error: RuntimeError) -> Self {
         match error {
+            RuntimeError::Api(error) => error.into(),
             RuntimeError::McpAuditQueueFull | RuntimeError::McpAuditQueueUnusable => {
                 McpFailure::new("audit-queue-unavailable", error.to_string()).into()
             }
@@ -239,20 +268,22 @@ impl RuntimeSession<'_> {
     /// the grant does not cover, or that carries a protected value, is never sent.
     pub async fn call_mcp_tool(
         &self,
+        servers: &McpServers,
         request: McpCallRequest<'_>,
         cancellation: &CancellationToken,
     ) -> Result<McpCallOutcome, RuntimeError> {
         self.begin_operation(RuntimeOperation::McpCall)?;
         let operation = self.operation_cancellation(cancellation)?;
-        let result = self.audited_mcp_call(&request, operation.token()).await;
+        let result = self
+            .audited_mcp_call(servers, &request, operation.token())
+            .await;
         self.ensure_authorized()?;
         match result {
             Ok(result) => Ok(McpCallOutcome::Completed(result)),
             Err(Stop::Failed(failure)) => Ok(McpCallOutcome::Failed(failure)),
-            Err(Stop::Unauthorized) => Ok(McpCallOutcome::Failed(McpFailure::new(
-                UpstreamError::Unauthorized.code(),
-                "the MCP server rejected the stored credential; a member must reconnect it in Palladin",
-            ))),
+            Err(Stop::Unauthorized) => {
+                Ok(McpCallOutcome::Failed(McpFailure::credential_rejected()))
+            }
             Err(Stop::Runtime(error)) => Err(error),
         }
     }
@@ -260,28 +291,31 @@ impl RuntimeSession<'_> {
     /// Writes the audit event before the result leaves this function.
     async fn audited_mcp_call(
         &self,
+        servers: &McpServers,
         request: &McpCallRequest<'_>,
         cancellation: &CancellationToken,
     ) -> Result<Value, Stop> {
         let audit = self.mcp_audit_queue()?;
         audit.ensure_capacity().await?;
-        let (target, access) = tokio::select! {
+        let connection =
+            servers.connection(&self.profile.identity_id, request.server, request.vault);
+        let opened = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled.into()),
-            opened = async {
-                let target = self.resolve_mcp_target(request.server, request.vault).await?;
-                let access = self.open_mcp_access(&target, None).await?;
-                Ok::<_, Stop>((target, access))
-            } => opened?,
+            opened = self.current_mcp_access(&connection, request.server, request.vault) => opened?,
         };
+        let access = &opened.access;
         let record = McpCallRecord::new(
-            &target.scope,
+            &opened.target.scope,
             access.grant_id.clone(),
             access.references.tool_ref(request.tool)?,
             self.palladin_time(),
+            opened.offline,
         )?;
         let in_flight = AtomicBool::new(false);
         let call = AuditedCall {
+            servers,
+            connection: &connection,
             audit: &audit,
             record: &record,
             in_flight: &in_flight,
@@ -290,7 +324,7 @@ impl RuntimeSession<'_> {
         let result = tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(RuntimeError::WaitCancelled.into()),
-            result = self.perform_mcp_call(&target, &access, request, &call) => result,
+            result = self.perform_mcp_call(&opened, request, &call) => result,
         };
         let unanswered = in_flight.into_inner();
         if let Some((outcome, code)) = audited_outcome(&result, record.has_intent(), unanswered) {
@@ -332,55 +366,55 @@ impl RuntimeSession<'_> {
 
     async fn perform_mcp_call(
         &self,
-        target: &McpTarget,
-        access: &McpAccess,
+        opened: &Opened,
         request: &McpCallRequest<'_>,
         call: &AuditedCall<'_>,
     ) -> Result<Value, Stop> {
-        let first = self.call_upstream(target, access, request, call).await;
+        let first = self.call_upstream(opened, request, call, None).await;
         if !matches!(first, Err(CallError::Unauthorized)) {
             return Ok(first?);
         }
         // Another runtime may have refreshed the token since this one was read. Only a different
         // credential is worth the single repetition the contract allows.
-        let mut renewed = self.open_mcp_access(target, Some(access.revisions)).await?;
+        let renewed = self.renewed_mcp_access(call.connection, opened).await?;
         // Another grant would need its own use and audit event.
-        if renewed.grant_id != access.grant_id || renewed.same_credential(access) {
+        if renewed.access.grant_id != opened.access.grant_id
+            || renewed.access.same_credential(&opened.access)
+        {
             return Ok(first?);
         }
-        // The server knows the previous credential too and could return it now.
-        renewed.protected.add(&access.protected);
-        Ok(self.call_upstream(target, &renewed, request, call).await?)
+        Ok(self
+            .call_upstream(&renewed, request, call, Some(&opened.access.protected))
+            .await?)
     }
 
+    /// `previous` are the protected values of an attempt with an older credential: the server
+    /// knows that one too and could return it now.
     async fn call_upstream(
         &self,
-        target: &McpTarget,
-        access: &McpAccess,
+        opened: &Opened,
         request: &McpCallRequest<'_>,
         call: &AuditedCall<'_>,
+        previous: Option<&ProtectedLiterals>,
     ) -> Result<Value, CallError> {
-        if access.requires_approval {
-            return Err(McpFailure::new(
-                "catalog-approval-pending",
-                "tool changes of this MCP server need a member's approval, which this version of palladin cannot check yet; nothing was sent",
-            )
-            .into());
-        }
-        if access.protected.occur_in(request.arguments)
-            || access.protected.occur_in_text(request.tool)
-        {
+        let access = &opened.access;
+        let secret_in = |text: &Value| {
+            access.protected.occur_in(text) || call.servers.released().occur_in(text)
+        };
+        if secret_in(request.arguments) || secret_in(&Value::from(request.tool)) {
             return Err(McpFailure::new(
                 "secret-in-arguments",
-                "the call contains a secret of this MCP server; nothing was sent",
+                "the call contains a secret of this MCP server or one that Palladin released before; nothing was sent",
             )
             .into());
         }
-        let mut upstream = access.connect(&self.mcp_network)?;
-        let tools = access.list_tools(&mut upstream).await?;
+        let UpstreamTools {
+            mut upstream,
+            tools,
+        } = self.upstream_tools(opened).await?;
         let tool = tools
-            .named(request.tool)
-            .filter(|tool| access.covers(tool))
+            .iter()
+            .find(|tool| tool["name"] == request.tool)
             .ok_or_else(|| {
                 McpFailure::new(
                     "outside-scope",
@@ -388,15 +422,21 @@ impl RuntimeSession<'_> {
                 )
             })?;
         if access.counts_uses {
-            self.api
+            let scope = &opened.target.scope;
+            let counted = self
+                .api
                 .count_mcp_use(
-                    &target.scope.vault_id.to_string(),
-                    &target.scope.entry_id.to_string(),
+                    &scope.vault_id.to_string(),
+                    &scope.entry_id.to_string(),
                     &access.grant_id,
                     call.record.event_id(),
                 )
                 .await
-                .map_err(Stop::from)?;
+                .map_err(Stop::from);
+            if let Err(stop) = counted {
+                call.connection.forget();
+                return Err(stop.into());
+            }
         }
         // The repetition after a 401 belongs to the same intent.
         if !call.record.has_intent() {
@@ -410,7 +450,9 @@ impl RuntimeSession<'_> {
             .call_tool(request.tool, &tool["inputSchema"], request.arguments)
             .await;
         call.in_flight.store(false, Ordering::Relaxed);
-        access.release(result)
+        let released = call.servers.released();
+        let others = [Some(&*released), previous];
+        access.release(result, others.into_iter().flatten())
     }
 }
 

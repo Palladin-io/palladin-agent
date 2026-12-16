@@ -61,7 +61,7 @@ appear in search output. Legacy-only `palladin.signin.v1` stays available as
 `signInMethod`; a collection suppresses that singleton, including when malformed.
 Unknown or malformed collections expose no alternatives.
 
-MCP contract v2.3 and the browser-login skill require the Agent to ask the user
+MCP contract v2.4 and the browser-login skill require the Agent to ask the user
 when alternatives are ambiguous. A provider Entry reference always requires its
 own normal grant, and injection retains its exact HTTPS origin checks. FULL
 grants recognize v2 MemberSecret fields only under Credential `never`/`discovery`
@@ -215,14 +215,29 @@ inside the encrypted reason, so Palladin does not see them.
   server-only: its HTTP client re-sends requests by itself and CI bans its features.
 - The runtime opens the `McpAccess` package, or for FULL the Vault key, and compares every
   binding with its own identity, the verified Vault manifest and the fields next to the package.
+- `list_tools` of palladin-crypto reads the raw `tools/list` responses and decides which tools
+  exist. Each call reads the list again, so the scope is checked against the current hints.
 - A call is denied before it is sent when the grant scope does not cover the tool, when the
-  arguments contain a secret of this server, or when a member turned automatic approval of tool
-  changes off. Checking an approved catalog is not implemented yet, so that mode denies every
-  call.
+  arguments contain a secret of this server or one that `get_credential` released in the same
+  process, or when a member turned automatic approval of tool changes off. Checking an approved
+  catalog is not implemented yet, so that mode offers no tools and denies every call.
+- A tool whose definition contains a secret of this server is hidden.
 - `tools/call` is sent once. Only after 401, and only if Palladin now has another credential, is
   it sent a second time.
 - A result or error that contains a secret of this server is withheld. The scan compares exact
   values; it does not recognise an encoded secret.
+
+`palladin --id <profile> mcp serve --entry <entryId> --vault <vaultId>` is an MCP server with the
+tools of one stored server. Names, descriptions, schemas and results pass unchanged; where a
+member classified a tool, its hints follow that classification. `--id` is required, because
+foreign tools have no `profile` argument. Without access the process keeps running with an empty
+list and sends `tools/list_changed` when that changes. Plain `palladin mcp serve` offers the same
+servers through `mcp_servers`, `mcp_tools` and `mcp_call`.
+
+A serving process keeps the opened access material, also the credential, in memory only. It asks
+Palladin again after `recheckAfter` and, while Palladin cannot be reached, works until
+`offlineUntil`, at most 60 minutes. A refusal clears the material at once. Grants with a use
+limit do not work offline. The process sends audit events every 30 seconds or after 50 calls.
 
 Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` in the profile
 directory before its result is shown. An intent is written and synced before the call is sent; if

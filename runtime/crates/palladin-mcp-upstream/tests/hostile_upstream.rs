@@ -367,6 +367,30 @@ async fn a_request_for_input_or_an_unknown_result_is_an_error() {
 }
 
 #[tokio::test]
+async fn every_cursor_is_followed_also_an_empty_one_and_a_broken_one_fails_the_list() {
+    let page = |request: &palladin_mcp_fake::Request, cursor: Value| {
+        Reply::result(
+            &request.body["id"],
+            json!({ "tools": [], "nextCursor": cursor }),
+        )
+    };
+    let fake = fake(Era::Modern).await;
+    fake.once("tools/list", move |request| page(request, json!("")));
+    fake.once("tools/list", move |request| page(request, Value::Null));
+    assert_eq!(client(&fake).list_tools().await.expect("pages").len(), 2);
+    let cursors = fake
+        .requests()
+        .iter()
+        .map(|request| request.body["params"].get("cursor").cloned())
+        .collect::<Vec<_>>();
+    assert_eq!(cursors, [None, Some(json!(""))]);
+
+    fake.once("tools/list", move |request| page(request, json!("next")));
+    fake.once("tools/list", move |request| page(request, json!(7)));
+    assert_eq!(code(client(&fake).list_tools().await), "upstream-error");
+}
+
+#[tokio::test]
 async fn a_page_is_returned_exactly_as_the_server_wrote_it() {
     let fake = fake(Era::Modern).await;
     let text = |id: &Value| {

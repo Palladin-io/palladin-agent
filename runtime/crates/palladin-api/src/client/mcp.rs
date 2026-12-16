@@ -100,6 +100,9 @@ pub struct McpAccessResponse {
     pub query_limit: Option<u32>,
     pub mcp_revision: String,
     pub package_revision: Option<String>,
+    pub recheck_after: String,
+    /// Until then the material may be used while Palladin cannot be reached.
+    pub offline_until: String,
     /// Information only: a stored token may still work in every state.
     pub connection_state: McpConnectionState,
     pub state_revision: Option<String>,

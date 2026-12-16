@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod transparent;
+mod unsent;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
@@ -18,7 +21,7 @@ use palladin_credential::access::access_message;
 use palladin_credential::fields::{
     FieldSelector, ResolvedField, redact_totp_secrets, resolve_field,
 };
-use palladin_credential::secret::parse_secret;
+use palladin_credential::secret::{CustomFieldType, ParsedSecret, parse_secret};
 use palladin_credential::wait::{
     DurationParseError, ProgressMode, WaitOptions, heartbeat_line, parse_duration,
     parse_wait_duration,
@@ -27,8 +30,9 @@ use palladin_crypto::ScriptExecutionParameters;
 use palladin_inject::{BrowserTarget, InjectExecution, InjectOperation, InjectServiceError};
 use palladin_runtime::{
     BrowserPairingMetadata, CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome,
-    CredentialExecRequest, CredentialOutputPolicy, InvocationSurface, OperationConnection,
-    OperationDescriptor, OperatorOutput, RuntimeError, RuntimeService, SecretStore,
+    CredentialExecRequest, CredentialOutputPolicy, InvocationSurface, McpAuditReport,
+    McpCallOutcome, McpCallRequest, McpFailure, McpServers, McpToolsOutcome, OperationConnection,
+    OperationDescriptor, OperatorOutput, RuntimeError, RuntimeService, RuntimeSession, SecretStore,
     open_system_browser,
 };
 use rmcp::model::{
@@ -36,7 +40,7 @@ use rmcp::model::{
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
     Tool,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{Peer, RequestContext, RoleServer, Service};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -47,8 +51,14 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub use transparent::{ServedTools, serve_entry_stdio};
+
+use crate::unsent::UnsentCalls;
+
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_PARALLEL_REQUESTS: usize = 8;
+/// How long calls in progress may take to leave their audit event when the client is gone.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_PARALLEL_SECRET_OPERATIONS: usize = 1;
 const MAX_BATCH_ITEMS: usize = 32;
 const MAX_PENDING_BATCHES: usize = 8;
@@ -59,7 +69,10 @@ const UNSUPPORTED_VERSION_SENTINEL: &str = "palladin-unsupported-version";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
     ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const GET_EXPOSURE_WARNING: &str = "Note: this secret is now in the Agent's context. On a hosted LLM it may leave your machine. Prefer exec_with_credential or inject_credential when the credential only needs to authenticate another operation.";
-const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.3/mcp-tools.json");
+const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.4/mcp-tools.json");
+
+/// Batched requests by their internal ID: `rmcp` does not know the IDs the client used.
+type BatchCancellations = Arc<Mutex<HashMap<String, CancellationToken>>>;
 
 type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'a>>;
 
@@ -120,6 +133,31 @@ pub trait McpApplication: Send + Sync + 'static {
         input: ReportStaleInput,
         cancellation: CancellationToken,
     ) -> ApplicationFuture<'a>;
+
+    fn mcp_servers<'a>(&'a self, _input: McpServersInput) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::error("MCP servers are unavailable in this runtime.") })
+    }
+
+    fn mcp_tools<'a>(
+        &'a self,
+        _input: McpToolsInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::error("MCP servers are unavailable in this runtime.") })
+    }
+
+    fn mcp_call<'a>(
+        &'a self,
+        _input: McpCallInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::error("MCP servers are unavailable in this runtime.") })
+    }
+
+    /// Work between requests. Ends soon after `stop`.
+    fn maintain(&self, _stop: CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 pub struct NativeApplication<S> {
@@ -127,6 +165,10 @@ pub struct NativeApplication<S> {
     hostname: String,
     connection: OperationConnection,
     pairing_host: ApiHost,
+    mcp_servers: McpServers,
+    unsent_mcp_calls: UnsentCalls,
+    /// Opening a session blocks on the profile lock, so two at once could block each other.
+    opening: tokio::sync::Mutex<()>,
 }
 
 impl<S> NativeApplication<S> {
@@ -142,7 +184,40 @@ impl<S> NativeApplication<S> {
             hostname,
             connection,
             pairing_host,
+            mcp_servers: McpServers::default(),
+            unsent_mcp_calls: UnsentCalls::default(),
+            opening: tokio::sync::Mutex::new(()),
         }
+    }
+}
+
+impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
+    async fn open(
+        &self,
+        profile: &str,
+        descriptor: OperationDescriptor,
+    ) -> Result<RuntimeSession<'_>, RuntimeError> {
+        let _opening = self.opening.lock().await;
+        self.service
+            .open_session(
+                Some(profile.trim()),
+                &self.hostname,
+                &self.connection,
+                descriptor,
+            )
+            .await
+    }
+
+    async fn send_mcp_audit(&self, profile: String) -> Result<McpAuditReport, RuntimeError> {
+        let descriptor = OperationDescriptor::McpTools {
+            surface: InvocationSurface::Mcp,
+            server: None,
+            vault: None,
+        };
+        self.open(&profile, descriptor)
+            .await?
+            .send_mcp_audit()
+            .await
     }
 }
 
@@ -150,6 +225,93 @@ impl<S> McpApplication for NativeApplication<S>
 where
     S: SecretStore + Send + Sync + 'static,
 {
+    fn mcp_servers<'a>(&'a self, input: McpServersInput) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let descriptor = OperationDescriptor::McpTools {
+                surface: InvocationSurface::Mcp,
+                server: None,
+                vault: None,
+            };
+            let servers = match self.open(&input.profile, descriptor).await {
+                Ok(session) => session.list_mcp_servers().await,
+                Err(error) => Err(error),
+            };
+            match servers {
+                Ok(servers) => pretty_result(&serde_json::json!({ "servers": servers })),
+                Err(error) => runtime_failure(&error),
+            }
+        })
+    }
+
+    fn mcp_tools<'a>(
+        &'a self,
+        input: McpToolsInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let descriptor = OperationDescriptor::McpTools {
+                surface: InvocationSurface::Mcp,
+                server: Some(input.server.clone()),
+                vault: input.vault_id.clone(),
+            };
+            let (server, vault) = (&input.server, input.vault_id.as_deref());
+            let tools = match self.open(&input.profile, descriptor).await {
+                Ok(session) => {
+                    session
+                        .list_mcp_tools(&self.mcp_servers, server, vault, &cancellation)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            match tools {
+                Ok(McpToolsOutcome::Listed(tools)) => {
+                    pretty_result(&serde_json::json!({ "tools": tools }))
+                }
+                Ok(McpToolsOutcome::Failed(failure)) => ToolOutcome::mcp_failure(&failure),
+                Err(error) => runtime_failure(&error),
+            }
+        })
+    }
+
+    fn mcp_call<'a>(
+        &'a self,
+        input: McpCallInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let arguments = Value::Object(input.arguments);
+            let request = McpCallRequest {
+                server: &input.server,
+                vault: input.vault_id.as_deref(),
+                tool: &input.tool,
+                arguments: &arguments,
+            };
+            let descriptor = request.descriptor(InvocationSurface::Mcp);
+            let called = match self.open(&input.profile, descriptor).await {
+                Ok(session) => {
+                    session
+                        .call_mcp_tool(&self.mcp_servers, request, &cancellation)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            self.unsent_mcp_calls.add(input.profile.trim());
+            match called {
+                Ok(McpCallOutcome::Completed(result)) => ToolOutcome::foreign(result),
+                Ok(McpCallOutcome::Failed(failure)) => ToolOutcome::mcp_failure(&failure),
+                Err(error) => runtime_failure(&error),
+            }
+        })
+    }
+
+    fn maintain(&self, stop: CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let send = |profile| self.send_mcp_audit(profile);
+            self.unsent_mcp_calls.send_regularly(&stop, send).await;
+            self.unsent_mcp_calls.send(send).await;
+        })
+    }
+
     fn list_browser_sessions<'a>(
         &'a self,
         _input: BrowserSessionsInput,
@@ -181,6 +343,7 @@ where
                 Ok(metadata) => metadata,
                 Err(error) => return ToolOutcome::error(error.to_string()),
             };
+            let _opening = self.opening.lock().await;
             match self
                 .service
                 .browser_pair(
@@ -219,16 +382,7 @@ where
                 cursor: input.cursor.clone(),
                 page_size: input.page_size,
             };
-            let session = match self
-                .service
-                .open_session(
-                    Some(input.profile.trim()),
-                    &self.hostname,
-                    &self.connection,
-                    descriptor,
-                )
-                .await
-            {
+            let session = match self.open(&input.profile, descriptor).await {
                 Ok(session) => session,
                 Err(error) => return runtime_failure(&error),
             };
@@ -267,16 +421,7 @@ where
                 field_id: input.field_id.clone(),
                 output: CredentialOutputPolicy::McpSecretResponse,
             };
-            let session = match self
-                .service
-                .open_session(
-                    Some(input.profile.trim()),
-                    &self.hostname,
-                    &self.connection,
-                    descriptor,
-                )
-                .await
-            {
+            let session = match self.open(&input.profile, descriptor).await {
                 Ok(session) => session,
                 Err(error) => return runtime_failure(&error),
             };
@@ -317,6 +462,12 @@ where
                             Ok(selected) => selected,
                             Err(error) => return ToolOutcome::error(error.to_string()),
                         };
+                        if let ResolvedField::Value { label, value, .. } = &selected
+                            && !OPEN_FIELDS.contains(&label.as_str())
+                        {
+                            self.mcp_servers
+                                .protect_released_secret(value.expose_secret());
+                        }
                         match selected {
                             ResolvedField::Value {
                                 label: field,
@@ -343,6 +494,13 @@ where
                             }),
                         }
                     } else {
+                        let Ok(parsed) = parse_secret(credential.expose_for_authorized_operation())
+                        else {
+                            return ToolOutcome::error("The credential payload is invalid.");
+                        };
+                        for secret in released_secrets(&parsed) {
+                            self.mcp_servers.protect_released_secret(secret);
+                        }
                         let unix_seconds =
                             u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp())
                                 .unwrap_or(0);
@@ -405,16 +563,7 @@ where
                 parameters_digest,
                 output: CredentialOutputPolicy::McpChildProcessWithheld,
             };
-            let session = match self
-                .service
-                .open_session(
-                    Some(input.profile.trim()),
-                    &self.hostname,
-                    &self.connection,
-                    descriptor,
-                )
-                .await
-            {
+            let session = match self.open(&input.profile, descriptor).await {
                 Ok(session) => session,
                 Err(error) => return exec_failure(&error),
             };
@@ -491,6 +640,7 @@ where
                 Err(_) => return ToolOutcome::error("The Inject provider is invalid."),
             };
             let progress = wait.progress.unwrap_or(ProgressMode::Plain);
+            let _opening = self.opening.lock().await;
             let execution = palladin_inject::inject(
                 &self.service,
                 InjectOperation {
@@ -576,16 +726,7 @@ where
                 entry_id: request.entry_id.clone(),
                 code: stale_reason_code_name(request.code).to_owned(),
             };
-            let session = match self
-                .service
-                .open_session(
-                    Some(input.profile.trim()),
-                    &self.hostname,
-                    &self.connection,
-                    descriptor,
-                )
-                .await
-            {
+            let session = match self.open(&input.profile, descriptor).await {
                 Ok(session) => session,
                 Err(error) => return runtime_failure(&error),
             };
@@ -603,6 +744,28 @@ where
     }
 }
 
+/// Identify an account or a place. A model may need them in the arguments of an MCP tool.
+const OPEN_FIELDS: [&str; 4] = ["username", "url", "notes", "label"];
+
+/// What `get_credential` just gave to the model and no MCP server may get from it.
+fn released_secrets(secret: &ParsedSecret) -> Vec<&str> {
+    let fields = secret
+        .fields
+        .iter()
+        .filter(|(name, _)| !OPEN_FIELDS.contains(&name.as_str()))
+        .map(|(_, value)| value);
+    let custom = secret
+        .custom_fields
+        .iter()
+        .filter(|field| field.field_type != CustomFieldType::Totp)
+        .map(|field| &field.value);
+    std::iter::once(&secret.password)
+        .chain(fields)
+        .chain(custom)
+        .map(ExposeSecret::expose_secret)
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct PalladinMcpServer<A: McpApplication> {
     application: Arc<A>,
@@ -610,7 +773,7 @@ pub struct PalladinMcpServer<A: McpApplication> {
     authorized_profile: Option<palladin_core::profiles::ProfileName>,
     global_limit: Arc<Semaphore>,
     secret_limit: Arc<Semaphore>,
-    batch_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    batch_cancellations: BatchCancellations,
     next_internal_request_id: Arc<AtomicU64>,
 }
 
@@ -661,16 +824,7 @@ impl<A: McpApplication> PalladinMcpServer<A> {
                 None,
             ));
         }
-        let cancellation = serde_json::to_value(&context.id)
-            .ok()
-            .and_then(|id| request_id_key(&id).ok())
-            .and_then(|id| {
-                self.batch_cancellations
-                    .lock()
-                    .ok()
-                    .and_then(|tokens| tokens.get(&id).cloned())
-            })
-            .unwrap_or_else(|| context.ct.clone());
+        let cancellation = request_cancellation(&self.batch_cancellations, &context);
         let outcome = match request.name.as_ref() {
             "list_browser_sessions" => {
                 let input = parse_input::<BrowserSessionsInput>(arguments)?;
@@ -724,6 +878,24 @@ impl<A: McpApplication> PalladinMcpServer<A> {
                     McpError::internal_error("Another credential operation is in progress", None)
                 })?;
                 self.application.inject(input, cancellation).await
+            }
+            "mcp_servers" => {
+                let input = parse_input::<McpServersInput>(arguments)?;
+                validate_profile(&input.profile)?;
+                self.application.mcp_servers(input).await
+            }
+            "mcp_tools" => {
+                let input = parse_input::<McpToolsInput>(arguments)?;
+                validate_mcp_server(&input.profile, &input.server, input.vault_id.as_deref())?;
+                self.application.mcp_tools(input, cancellation).await
+            }
+            "mcp_call" => {
+                let input = parse_input::<McpCallInput>(arguments)?;
+                validate_mcp_server(&input.profile, &input.server, input.vault_id.as_deref())?;
+                if !valid_required(&input.tool, 128) {
+                    return Err(McpError::invalid_params("tool is invalid", None));
+                }
+                self.application.mcp_call(input, cancellation).await
             }
             "report_credential_stale" => {
                 let input = parse_input::<ReportStaleInput>(arguments)?;
@@ -801,10 +973,36 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let state = Arc::new(Mutex::new(ProtocolBridgeState::new(
+    let state = ProtocolBridgeState::new(
         server.batch_cancellations.clone(),
         server.next_internal_request_id.clone(),
-    )));
+    );
+    let application = Arc::clone(&server.application);
+    let stop = CancellationToken::new();
+    let maintenance = {
+        let stop = stop.clone();
+        tokio::spawn(async move { application.maintain(stop).await })
+    };
+    let served = serve_bridged(server, state, reader, writer, |_| {}).await;
+    stop.cancel();
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, maintenance).await;
+    served
+}
+
+/// `ready` gets the client once the connection is initialized.
+async fn serve_bridged<S, R, W>(
+    server: S,
+    state: ProtocolBridgeState,
+    reader: R,
+    writer: W,
+    ready: impl FnOnce(Peer<RoleServer>),
+) -> Result<(), McpServeError>
+where
+    S: Service<RoleServer>,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let state = Arc::new(Mutex::new(state));
     let (ready_batch_sender, ready_batch_receiver) = mpsc::channel(MAX_PENDING_BATCHES);
     let (normalized_reader, normalized_writer) = tokio::io::duplex(64 * 1024);
     let (server_output_reader, server_output_writer) = tokio::io::duplex(64 * 1024);
@@ -831,6 +1029,7 @@ where
             return Err(McpServeError::Initialization);
         }
     };
+    ready(service.peer().clone());
     service
         .waiting()
         .await
@@ -962,7 +1161,7 @@ struct ProtocolBridgeState {
     request_batches: HashMap<String, TrackedBatchRequest>,
     external_batch_requests: HashMap<String, String>,
     pending_batches: HashMap<u64, PendingBatch>,
-    batch_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    batch_cancellations: BatchCancellations,
 }
 
 impl Default for ProtocolBridgeState {
@@ -976,7 +1175,7 @@ impl Default for ProtocolBridgeState {
 
 impl ProtocolBridgeState {
     fn new(
-        batch_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+        batch_cancellations: BatchCancellations,
         next_internal_request_id: Arc<AtomicU64>,
     ) -> Self {
         Self {
@@ -1263,6 +1462,17 @@ fn complete_batch_item(
     (!batch.responses.is_empty()).then_some(Value::Array(batch.responses))
 }
 
+fn request_cancellation(
+    batches: &BatchCancellations,
+    context: &RequestContext<RoleServer>,
+) -> CancellationToken {
+    serde_json::to_value(&context.id)
+        .ok()
+        .and_then(|id| request_id_key(&id).ok())
+        .and_then(|id| batches.lock().ok()?.get(&id).cloned())
+        .unwrap_or_else(|| context.ct.clone())
+}
+
 fn request_id_key(id: &Value) -> io::Result<String> {
     if !id.is_string() && id.as_i64().is_none() {
         return Err(invalid_frame("JSON-RPC request ID is invalid"));
@@ -1422,8 +1632,8 @@ fn load_tools() -> Result<Vec<Tool>, ContractError> {
     let contract: ContractFile =
         serde_json::from_str(CONTRACT_JSON).map_err(|_| ContractError::Invalid)?;
     if contract.contract != "palladin-agent-mcp-tools"
-        || contract.version != "2.3.0"
-        || contract.status != "frozen"
+        || contract.version != "2.4.0"
+        || contract.status != "draft"
         || contract.server.name != "Palladin Agents"
         || contract.server.title != "Palladin Agent Runtime"
         || contract
@@ -1448,6 +1658,9 @@ fn load_tools() -> Result<Vec<Tool>, ContractError> {
         ("inject_credential", Some("Inject")),
         ("report_credential_stale", None),
         ("list_browser_sessions", None),
+        ("mcp_servers", None),
+        ("mcp_tools", None),
+        ("mcp_call", None),
     ];
     if contract.tools.len() != expected.len()
         || !contract.tools.iter().zip(expected).all(|(tool, expected)| {
@@ -1481,6 +1694,22 @@ fn validate_profile(profile: &str) -> Result<(), McpError> {
     palladin_core::profiles::ProfileName::parse(profile.trim())
         .map(|_| ())
         .map_err(|_| McpError::invalid_params("profile must be a valid local Agent alias", None))
+}
+
+fn validate_mcp_server(
+    profile: &str,
+    server: &str,
+    vault_id: Option<&str>,
+) -> Result<(), McpError> {
+    validate_profile(profile)?;
+    if valid_required(server, 256) && vault_id.is_none_or(|vault| valid_required(vault, 64)) {
+        Ok(())
+    } else {
+        Err(McpError::invalid_params(
+            "server or vaultId is invalid",
+            None,
+        ))
+    }
 }
 
 fn validate_pair_agent(input: &PairAgentInput) -> Result<(), McpError> {
@@ -1768,6 +1997,31 @@ const fn stale_reason_code_name(code: StaleReasonCode) -> &'static str {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpServersInput {
+    pub profile: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpToolsInput {
+    pub profile: String,
+    pub server: String,
+    pub vault_id: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpCallInput {
+    pub profile: String,
+    pub server: String,
+    pub vault_id: Option<String>,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ReportStaleInput {
     pub profile: String,
     pub vault_id: String,
@@ -1829,6 +2083,8 @@ fn wait_options(
 pub struct ToolOutcome {
     text: String,
     is_error: bool,
+    /// The result of another MCP server instead of `text`.
+    foreign: Option<CallToolResult>,
 }
 
 impl ToolOutcome {
@@ -1837,6 +2093,7 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: false,
+            foreign: None,
         }
     }
 
@@ -1845,10 +2102,30 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: true,
+            foreign: None,
         }
     }
 
+    /// Passes the result on, as text when it holds content that this server cannot represent.
+    fn foreign(result: Value) -> Self {
+        let is_error = result["isError"] == true;
+        let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+        let foreign = serde_json::from_value::<CallToolResult>(result).ok();
+        Self {
+            text,
+            is_error,
+            foreign,
+        }
+    }
+
+    fn mcp_failure(failure: &McpFailure) -> Self {
+        Self::error(format!("{} ({})", failure.message, failure.code))
+    }
+
     fn into_mcp(self) -> CallToolResult {
+        if let Some(foreign) = self.foreign {
+            return foreign;
+        }
         let mut result = CallToolResult::default();
         result.content = vec![ContentBlock::text(self.text)];
         result.is_error = self.is_error.then_some(true);
@@ -1872,6 +2149,9 @@ fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
             "The selected profile configuration is invalid or incomplete. Verify its status before using it; do not fall back to another profile."
         }
         RuntimeError::WaitCancelled => "Credential request was cancelled.",
+        RuntimeError::McpServerNotFound
+        | RuntimeError::AmbiguousMcpServer(_)
+        | RuntimeError::McpVaultNeedsEntryId => return ToolOutcome::error(error.to_string()),
         RuntimeError::Api(ApiError::ReasonRequired) => {
             "A reason is required to request this credential."
         }

@@ -173,6 +173,7 @@ pub enum AuthorizationPrompt {
     GetCredential,
     InjectCredential,
     ExecWithCredential,
+    McpTools,
     McpCall,
     McpRequest,
     ReportCredentialStale,
@@ -194,6 +195,7 @@ impl AuthorizationPrompt {
                 "Allow Palladin to inject a credential into a trusted browser provider"
             }
             Self::ExecWithCredential => "Allow Palladin to run a command with a credential",
+            Self::McpTools => "Allow Palladin to list the tools of an MCP server",
             Self::McpCall => "Allow Palladin to call a tool of an MCP server",
             Self::McpRequest => "Allow Palladin to request access to an MCP server",
             Self::ReportCredentialStale => "Allow Palladin to report a stale credential",

@@ -20,7 +20,11 @@ use browser_pairing::{
     MAX_PENDING_BROWSER_PAIRING_STATE_BYTES, PendingBrowserPairingState,
     PendingBrowserPairingStateError,
 };
-pub use mcp::{McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure};
+pub use discovery::McpServerSummary;
+pub use mcp::{
+    McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure, McpServers,
+    McpToolsOutcome, ServedMcpServer,
+};
 pub use mcp_audit::McpAuditReport;
 pub use submission::{
     ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
@@ -229,6 +233,7 @@ pub enum RuntimeOperation {
     GetCredential,
     InjectCredential,
     ExecWithCredential,
+    McpTools,
     McpCall,
     McpRequest,
     ReportCredentialStale,
@@ -252,6 +257,7 @@ impl RuntimeOperation {
             Self::GetCredential => "get_credential",
             Self::InjectCredential => "inject_credential",
             Self::ExecWithCredential => "exec_with_credential",
+            Self::McpTools => "mcp_tools",
             Self::McpCall => "mcp_call",
             Self::McpRequest => "mcp_request",
             Self::ReportCredentialStale => "report_credential_stale",
@@ -275,6 +281,7 @@ impl RuntimeOperation {
             Self::GetCredential => AuthorizationPrompt::GetCredential,
             Self::InjectCredential => AuthorizationPrompt::InjectCredential,
             Self::ExecWithCredential => AuthorizationPrompt::ExecWithCredential,
+            Self::McpTools => AuthorizationPrompt::McpTools,
             Self::McpCall => AuthorizationPrompt::McpCall,
             Self::McpRequest => AuthorizationPrompt::McpRequest,
             Self::ReportCredentialStale => AuthorizationPrompt::ReportCredentialStale,
@@ -355,6 +362,12 @@ pub enum OperationDescriptor {
         parameters_digest: [u8; 32],
         output: CredentialOutputPolicy,
     },
+    /// Lists the tools of one MCP server, or the servers.
+    McpTools {
+        surface: InvocationSurface,
+        server: Option<String>,
+        vault: Option<String>,
+    },
     McpCall {
         surface: InvocationSurface,
         server: String,
@@ -426,6 +439,7 @@ impl OperationDescriptor {
             Self::GetCredential { .. } => RuntimeOperation::GetCredential,
             Self::InjectCredential { .. } => RuntimeOperation::InjectCredential,
             Self::ExecWithCredential { .. } => RuntimeOperation::ExecWithCredential,
+            Self::McpTools { .. } => RuntimeOperation::McpTools,
             Self::McpCall { .. } => RuntimeOperation::McpCall,
             Self::McpRequest { .. } => RuntimeOperation::McpRequest,
             Self::ReportCredentialStale { .. } => RuntimeOperation::ReportCredentialStale,
@@ -542,6 +556,15 @@ impl OperationDescriptor {
                 encoder.strings(env_mappings);
                 encoder.field(parameters_digest);
                 encoder.output(*output);
+            }
+            Self::McpTools {
+                surface,
+                server,
+                vault,
+            } => {
+                encoder.surface(*surface);
+                encoder.optional(server.as_deref());
+                encoder.optional(vault.as_deref());
             }
             Self::McpCall {
                 surface,
@@ -5114,8 +5137,31 @@ impl RuntimeSession<'_> {
         cursor: Option<&str>,
         page_size: Option<u32>,
     ) -> Result<EntrySearchResult, RuntimeError> {
-        self.sync_local_discovery().await?;
-        self.discovery.lock().await.search(query, cursor, page_size)
+        let (_, found) = self
+            .read_synced_discovery(|index| index.search(query, cursor, page_size))
+            .await?;
+        found
+    }
+
+    /// Reads the index of this Agent. Operations of other profiles in this process share the
+    /// memory and may have replaced it since the synchronization.
+    async fn read_synced_discovery<T>(
+        &self,
+        read: impl Fn(&mut LocalDiscoveryIndex) -> T,
+    ) -> Result<(PreparedManifestBatch, T), RuntimeError> {
+        let agent_id = self
+            .config
+            .agent_id
+            .as_deref()
+            .ok_or(RuntimeError::MissingAgentId)?;
+        for _ in 0..3 {
+            let batch = self.sync_local_discovery().await?;
+            let mut index = self.discovery.lock().await;
+            if index.is_scoped_to(&self.profile.identity_id, agent_id) {
+                return Ok((batch, read(&mut index)));
+            }
+        }
+        Err(RuntimeError::IntegrityViolation)
     }
 
     /// Returns the verified manifests of the synchronized Vaults. Their anchors are newer than
@@ -5594,14 +5640,12 @@ impl RuntimeSession<'_> {
         entry_revision: u64,
     ) -> Result<Option<Zeroizing<String>>, RuntimeError> {
         self.ensure_operation(RuntimeOperation::InjectCredential)?;
-        self.sync_local_discovery().await?;
-        self.ensure_operation(RuntimeOperation::InjectCredential)?;
-        let value = self.discovery.lock().await.field_at_revision(
-            vault_id,
-            entry_id,
-            entry_revision,
-            "credential.username",
-        )?;
+        let (_, value) = self
+            .read_synced_discovery(|index| {
+                index.field_at_revision(vault_id, entry_id, entry_revision, "credential.username")
+            })
+            .await?;
+        let value = value?;
         self.ensure_operation(RuntimeOperation::InjectCredential)?;
         Ok(value.map(Zeroizing::new))
     }

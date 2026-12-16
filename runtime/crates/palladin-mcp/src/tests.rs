@@ -90,11 +90,12 @@ fn protected_totp_source_never_enters_mcp_get_result_or_inject_errors() {
 
 use super::{
     AccessResult, ApplicationFuture, BoundedLineReader, ExecInput, ExecToolResult, GetInput,
-    InjectInput, InjectToolResult, MAX_BATCH_ITEMS, MAX_FRAME_BYTES, McpApplication,
-    PairAgentInput, PalladinMcpServer, ProtocolBridgeState, ReportStaleInput, ScriptExecToolResult,
-    SearchInput, ToolOutcome, access_name, collect_batch_response, load_tools, parse_input,
-    prepare_incoming_message, pretty_result, serve_io, validate_exec, validate_get,
-    validate_inject, validate_pair_agent, validate_search, wait_options,
+    InjectInput, InjectToolResult, MAX_BATCH_ITEMS, MAX_FRAME_BYTES, McpApplication, McpCallInput,
+    McpServersInput, McpToolsInput, PairAgentInput, PalladinMcpServer, ProtocolBridgeState,
+    ReportStaleInput, ScriptExecToolResult, SearchInput, ToolOutcome, access_name,
+    collect_batch_response, load_tools, parse_input, prepare_incoming_message, pretty_result,
+    serve_io, validate_exec, validate_get, validate_inject, validate_pair_agent, validate_search,
+    wait_options,
 };
 
 #[derive(Clone, Default)]
@@ -104,6 +105,36 @@ struct FakeApplication {
 }
 
 impl McpApplication for FakeApplication {
+    fn mcp_servers<'a>(&'a self, input: McpServersInput) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.profiles.lock().await.push(input.profile);
+            ToolOutcome::success("synthetic-servers")
+        })
+    }
+
+    fn mcp_tools<'a>(
+        &'a self,
+        input: McpToolsInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.profiles.lock().await.push(input.profile);
+            ToolOutcome::success("synthetic-tools")
+        })
+    }
+
+    fn mcp_call<'a>(
+        &'a self,
+        input: McpCallInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.profiles.lock().await.push(input.profile);
+            assert!(input.arguments.is_empty());
+            ToolOutcome::success("synthetic-call")
+        })
+    }
+
     fn list_browser_sessions<'a>(
         &'a self,
         input: BrowserSessionsInput,
@@ -199,7 +230,7 @@ impl McpApplication for FakeApplication {
 }
 
 #[test]
-fn frozen_contract_exposes_browser_discovery_and_existing_tools() {
+fn the_contract_exposes_the_mcp_server_tools_and_the_existing_ones() {
     let tools = load_tools().expect("contract");
     assert_eq!(
         tools
@@ -214,6 +245,9 @@ fn frozen_contract_exposes_browser_discovery_and_existing_tools() {
             "inject_credential",
             "report_credential_stale",
             "list_browser_sessions",
+            "mcp_servers",
+            "mcp_tools",
+            "mcp_call",
         ]
     );
     for tool in &tools {
@@ -636,7 +670,7 @@ async fn declared_protocol_versions_complete_the_raw_stdio_lifecycle() {
         assert_eq!(listed["id"], 2);
         assert_eq!(
             listed["result"]["tools"].as_array().expect("tools").len(),
-            7
+            10
         );
 
         send(
@@ -1514,6 +1548,9 @@ async fn assert_connection_profiles(authorized_profile: Option<&str>) {
             "report_credential_stale",
             json!({"vaultId":"vault","entryId":"entry"}),
         ),
+        ("mcp_servers", json!({})),
+        ("mcp_tools", json!({"server":"analytics"})),
+        ("mcp_call", json!({"server":"analytics","tool":"query"})),
     ];
     let mut id = 2;
     let mut expected = Vec::new();
@@ -1621,5 +1658,46 @@ fn browser_discovery_accepts_only_an_explicit_agent_profile() {
         json!({"profile":"fixture", "token":"synthetic-canary"}),
     ] {
         assert!(parse_input::<BrowserSessionsInput>(invalid).is_err());
+    }
+}
+
+#[test]
+fn a_foreign_result_keeps_its_content_or_becomes_text() {
+    let result = json!({
+        "content": [{ "type": "text", "text": "ok" }],
+        "structuredContent": { "rows": 1 },
+        "isError": true,
+    });
+    let passed = ToolOutcome::foreign(result.clone()).into_mcp();
+    let mut passed = serde_json::to_value(passed).expect("JSON");
+    passed.as_object_mut().expect("object").remove("resultType");
+    assert_eq!(passed, result);
+
+    let unknown = json!({ "content": [{ "type": "hologram" }], "isError": true });
+    let passed = ToolOutcome::foreign(unknown).into_mcp();
+    assert_eq!(passed.is_error, Some(true));
+    let text = serde_json::to_string(&passed.content).expect("JSON");
+    assert!(text.contains("hologram"));
+}
+
+#[test]
+fn released_secrets_are_values_and_not_account_names() {
+    let secret = json!({
+        "username": "person@example.com",
+        "password": "synthetic-password",
+        "url": "https://service.example.com",
+        "apiToken": "synthetic-token",
+        "fields": [
+            { "id": "a", "label": "PIN", "type": "concealed", "value": "synthetic-pin" },
+        ],
+    });
+    let parsed =
+        palladin_credential::secret::parse_secret(secret.to_string().as_bytes()).expect("secret");
+    let released = super::released_secrets(&parsed);
+    for value in ["synthetic-password", "synthetic-token", "synthetic-pin"] {
+        assert!(released.contains(&value), "{value}");
+    }
+    for value in ["person@example.com", "https://service.example.com"] {
+        assert!(!released.contains(&value), "{value}");
     }
 }

@@ -67,6 +67,7 @@ impl McpCallRecord {
         grant_id: String,
         tool_ref: String,
         occurred_at: OffsetDateTime,
+        offline: bool,
     ) -> Result<Self, RuntimeError> {
         Ok(Self {
             vault_id: server.vault_id.to_string(),
@@ -84,7 +85,7 @@ impl McpCallRecord {
                 duration_ms: None,
                 code: Some(INTERRUPTED.to_owned()),
                 runtime: "cli".to_owned(),
-                offline: false,
+                offline,
             },
             running: OnceLock::new(),
         })
@@ -137,6 +138,29 @@ pub struct McpAuditReport {
     pub discarded: usize,
     /// Palladin refused calls that stay in the queue.
     pub refused: bool,
+    /// No call of an ended or finished operation is left in the queue.
+    pub complete: bool,
+}
+
+impl McpAuditReport {
+    /// What the user must know, for standard error.
+    #[must_use]
+    pub fn notes(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.discarded > 0 {
+            notes.push(format!(
+                "Note: {} audit record(s) of MCP tool calls were damaged, too old or refused by Palladin and were removed.",
+                self.discarded
+            ));
+        }
+        if self.refused {
+            notes.push(
+                "Note: Palladin refused audit records of MCP tool calls; they stay queued."
+                    .to_owned(),
+            );
+        }
+        notes
+    }
 }
 
 impl QueuedCall {
@@ -430,7 +454,7 @@ impl RuntimeSession<'_> {
     pub async fn send_mcp_audit(&self) -> Result<McpAuditReport, RuntimeError> {
         if !matches!(
             self.operation,
-            RuntimeOperation::McpCall | RuntimeOperation::McpRequest
+            RuntimeOperation::McpTools | RuntimeOperation::McpCall | RuntimeOperation::McpRequest
         ) {
             return Err(RuntimeError::OperationAuthorizationMismatch);
         }
@@ -453,7 +477,10 @@ impl RuntimeSession<'_> {
                 .claim(OffsetDateTime::now_utc(), self.api.palladin_time())
                 .await?;
             match claim {
-                Claim::Nothing => return Ok(()),
+                Claim::Nothing => {
+                    report.complete = true;
+                    return Ok(());
+                }
                 Claim::Send { batches, discarded } => {
                     report.discarded += discarded;
                     break batches;
@@ -465,14 +492,17 @@ impl RuntimeSession<'_> {
                 Claim::Wait(_) => return Ok(()),
             }
         };
+        let mut full = false;
         for (vault_id, entry_id, events) in batches {
+            full |= events.len() == MAX_BATCH;
             if !self
                 .send_mcp_audit_batch(&queue, &vault_id, &entry_id, events, report)
                 .await?
             {
-                break;
+                return Ok(());
             }
         }
+        report.complete = !full && !report.refused;
         Ok(())
     }
 

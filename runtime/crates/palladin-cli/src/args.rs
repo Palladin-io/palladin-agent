@@ -505,6 +505,17 @@ pub enum McpCommand {
         /// API host used only when pair_agent creates an unconfigured profile.
         #[arg(long, default_value = "https://api.palladin.io")]
         host: String,
+        /// Serve the tools of this MCP server Entry instead, under their own names.
+        #[arg(
+            long,
+            value_name = "ENTRY_ID",
+            requires = "vault",
+            conflicts_with = "host"
+        )]
+        entry: Option<uuid::Uuid>,
+        /// The Vault of --entry.
+        #[arg(long, value_name = "VAULT_ID", requires = "entry")]
+        vault: Option<uuid::Uuid>,
     },
     /// Call one tool of an MCP server stored in Palladin. The server's credential is never shown.
     Call(McpCallArgs),

@@ -4,7 +4,7 @@
 use palladin_crypto::CryptoError;
 use palladin_crypto::mcp_objects::reduce_catalog;
 use palladin_crypto::mcp_tool_list::list_tools;
-use palladin_mcp_upstream::{UpstreamError, has_valid_param_headers};
+use palladin_mcp_upstream::UpstreamError;
 use serde_json::Value;
 
 use super::McpFailure;
@@ -33,15 +33,21 @@ impl ToolList {
         reduce_catalog(&self.0, MAX_CATALOG_BYTES - others)
     }
 
-    pub(super) fn tools(&self) -> impl Iterator<Item = &Value> {
+    fn tools(&self) -> impl Iterator<Item = &Value> {
         self.0["tools"].as_array().into_iter().flatten()
     }
 
-    /// `None` also for a tool that the MCP specification tells clients to hide.
-    pub(super) fn named(&self, name: &str) -> Option<&Value> {
-        self.tools()
-            .find(|tool| tool["name"] == name)
-            .filter(|tool| has_valid_param_headers(&tool["inputSchema"]))
+    pub(super) fn retain(&mut self, offered: impl FnMut(&Value) -> bool) {
+        if let Some(tools) = self.0["tools"].as_array_mut() {
+            tools.retain(offered);
+        }
+    }
+
+    pub(super) fn into_tools(mut self) -> Vec<Value> {
+        match self.0["tools"].take() {
+            Value::Array(tools) => tools,
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -68,11 +74,20 @@ mod tests {
     fn the_list_is_read_as_the_contract_says() {
         let contract: Value = serde_json::from_str(CASES).expect("cases");
         for case in contract["cases"].as_array().expect("cases") {
+            let fill = &case["fill"];
+            let filled = |page: &str| match fill["marker"].as_str() {
+                Some(marker) => {
+                    let count = usize::try_from(fill["count"].as_u64().expect("count"));
+                    let text = fill["text"].as_str().expect("text");
+                    page.replace(marker, &text.repeat(count.expect("count")))
+                }
+                None => page.to_owned(),
+            };
             let pages = case["messages"]
                 .as_array()
                 .expect("messages")
                 .iter()
-                .map(|page| page.as_str().expect("text").to_owned())
+                .map(|page| filled(page.as_str().expect("text")))
                 .collect::<Vec<_>>();
             let actual = ToolList::read(&pages);
             let code = match case["error"].as_str() {

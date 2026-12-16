@@ -25,6 +25,8 @@ use palladin_mcp_fake::{Reply, Request, serve_plain};
 use secrecy::{ExposeSecret, SecretBox, SecretSlice};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use time::format_description::well_known::{Rfc2822, Rfc3339};
 use uuid::Uuid;
 
 const FIXTURE: &str = include_str!("../../../../contracts/mcp-access/v1/fixture.json");
@@ -62,6 +64,11 @@ pub(super) struct Served {
     pub date: Option<&'static str>,
     pub refused_events: usize,
     pub connection_state: &'static str,
+    pub recheck_seconds: i64,
+    pub offline_seconds: i64,
+    /// Every request fails as if Palladin had an outage.
+    pub down: bool,
+    pub grant: Uuid,
 }
 
 pub(super) struct FakePalladin {
@@ -252,6 +259,10 @@ impl FakePalladin {
             date: None,
             refused_events: 0,
             connection_state: "connected",
+            recheck_seconds: 300,
+            offline_seconds: 3600,
+            down: false,
+            grant: ids.grant,
         }));
         let (state, route_ids) = (Arc::clone(&served), ids.clone());
         let address = serve_plain(move |request| {
@@ -324,6 +335,9 @@ impl FakePalladin {
 impl Served {
     fn answer(&mut self, ids: &Ids, request: &Request) -> Reply {
         let path = request.path.as_str();
+        if self.down {
+            return Reply::json(503, &Value::Null);
+        }
         if let Some(index) = self
             .overrides
             .iter()
@@ -418,15 +432,15 @@ impl Served {
         let mut response = json!({
             "status": "granted",
             "authorizationSource": if self.full { "full" } else { "mcpAccess" },
-            "grantId": ids.grant.to_string(),
+            "grantId": self.grant.to_string(),
             "grantType": if self.full { "full" } else { "mcpAccess" },
             "expiresAt": null,
             "queryLimit": self.query_limit,
             "queryCount": 0,
             "mcpRevision": "3",
             "packageRevision": package.as_ref().map(|package| package.package_revision.clone()),
-            "recheckAfter": "2026-12-16T12:05:00Z",
-            "offlineUntil": "2026-12-16T13:00:00Z",
+            "recheckAfter": self.time_in(self.recheck_seconds),
+            "offlineUntil": self.time_in(self.offline_seconds),
             "connectionState": self.connection_state,
             "stateRevision": token_state.as_ref().map(|_| self.state_revision.to_string()),
             "tokenState": token_state,
@@ -444,6 +458,14 @@ impl Served {
             tamper(&mut response);
         }
         response
+    }
+
+    fn time_in(&self, seconds: i64) -> String {
+        let now = self.date.map_or_else(OffsetDateTime::now_utc, |date| {
+            OffsetDateTime::parse(date, &Rfc2822).expect("date")
+        });
+        let time = now + time::Duration::seconds(seconds);
+        time.format(&Rfc3339).expect("time")
     }
 
     fn uses_key_entry(&self) -> bool {
@@ -465,7 +487,7 @@ impl Served {
         let grant = McpAccessGrant {
             entry: ids.scope,
             mcp_revision: 3,
-            grant_id: ids.grant,
+            grant_id: self.grant,
             agent_id: ids.agent,
             agent_access_epoch: EPOCH,
             recipient_key_version: 2,

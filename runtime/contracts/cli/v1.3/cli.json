@@ -52,6 +52,20 @@
       "argv": ["mcp", "request", "analytics", "--read-only", "--reason", "Weekly report", "--wait"],
       "name": "mcp",
       "secretOutput": false
+    },
+    {
+      "argv": [
+        "--id",
+        "codex",
+        "mcp",
+        "serve",
+        "--entry",
+        "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
+        "--vault",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e"
+      ],
+      "name": "mcp",
+      "secretOutput": false
     }
   ]
 }

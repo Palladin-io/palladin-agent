@@ -22,7 +22,10 @@ use tokio_util::sync::CancellationToken;
 use self::fake_palladin::{
     FakePalladin, LABEL, agent_signing, open_access_reason, policy, token_state,
 };
-use super::{McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure};
+use super::{
+    McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure, McpServers,
+    McpToolsOutcome,
+};
 use crate::discovery::LocalDiscoveryIndex;
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession};
 
@@ -118,6 +121,7 @@ async fn call_with(
 ) -> Result<McpCallOutcome, RuntimeError> {
     session(palladin, upstream.network(), RuntimeOperation::McpCall)
         .call_mcp_tool(
+            &McpServers::default(),
             McpCallRequest {
                 server: LABEL,
                 vault: None,
@@ -133,6 +137,43 @@ async fn call(palladin: &FakePalladin, upstream: &FakeUpstream, tool: &str) -> M
     call_with(palladin, upstream, tool, json!({}))
         .await
         .expect("outcome")
+}
+
+/// A call of a process that keeps `servers` between its calls.
+async fn call_again(
+    servers: &McpServers,
+    palladin: &FakePalladin,
+    upstream: &FakeUpstream,
+    arguments: Value,
+) -> McpCallOutcome {
+    let request = McpCallRequest {
+        server: LABEL,
+        vault: None,
+        tool: "query",
+        arguments: &arguments,
+    };
+    session(palladin, upstream.network(), RuntimeOperation::McpCall)
+        .call_mcp_tool(servers, request, &CancellationToken::new())
+        .await
+        .expect("outcome")
+}
+
+async fn list(
+    servers: &McpServers,
+    palladin: &FakePalladin,
+    upstream: &FakeUpstream,
+) -> McpToolsOutcome {
+    session(palladin, upstream.network(), RuntimeOperation::McpTools)
+        .list_mcp_tools(servers, LABEL, None, &CancellationToken::new())
+        .await
+        .expect("outcome")
+}
+
+fn listed(outcome: McpToolsOutcome) -> Vec<Value> {
+    match outcome {
+        McpToolsOutcome::Listed(tools) => tools,
+        McpToolsOutcome::Failed(failure) => panic!("unexpected failure {failure:?}"),
+    }
 }
 
 fn failure(outcome: McpCallOutcome) -> McpFailure {
@@ -532,6 +573,7 @@ async fn a_server_that_is_not_discoverable_is_named_with_its_vault() {
     let call = async |server: &str, vault: Option<&str>| {
         session(&palladin, upstream.network(), RuntimeOperation::McpCall)
             .call_mcp_tool(
+                &McpServers::default(),
                 McpCallRequest {
                     server,
                     vault,
@@ -979,7 +1021,7 @@ async fn upstream_failures_keep_their_code() {
         arguments: &json!({}),
     };
     let outcome = session
-        .call_mcp_tool(request, &CancellationToken::new())
+        .call_mcp_tool(&McpServers::default(), request, &CancellationToken::new())
         .await
         .expect("outcome");
     assert_eq!(failure(outcome).code, "upstream-unreachable");
@@ -1002,6 +1044,7 @@ async fn a_session_for_another_operation_cannot_call_a_tool() {
         RuntimeOperation::SearchEntries,
     )
     .call_mcp_tool(
+        &McpServers::default(),
         McpCallRequest {
             server: LABEL,
             vault: None,
@@ -1339,7 +1382,11 @@ async fn a_running_call_of_another_process_is_neither_lost_nor_sent() {
         assert_eq!(call_locks(&palladin).len(), 1);
         cancellation.cancel();
     };
-    let (result, ()) = tokio::join!(session.call_mcp_tool(request, &cancellation), other);
+    let servers = McpServers::default();
+    let (result, ()) = tokio::join!(
+        session.call_mcp_tool(&servers, request, &cancellation),
+        other
+    );
     assert!(matches!(result, Err(RuntimeError::WaitCancelled)));
     assert_eq!(queued(&palladin)[1]["event"]["code"], "interrupted");
 }
@@ -1420,7 +1467,9 @@ async fn a_call_cancelled_after_it_was_sent_is_audited() {
         tool: "query",
         arguments: &json!({}),
     };
-    let error = session.call_mcp_tool(request, &cancellation).await;
+    let error = session
+        .call_mcp_tool(&McpServers::default(), request, &cancellation)
+        .await;
     assert!(matches!(error, Err(RuntimeError::WaitCancelled)));
     let queued = queued(&palladin);
     assert_eq!(queued.len(), 2);
@@ -1551,6 +1600,7 @@ async fn an_event_that_palladin_rejects_with_400_is_isolated() {
     let expected = crate::McpAuditReport {
         discarded: 0,
         refused: true,
+        complete: false,
     };
     assert_eq!(audit_report(&palladin).await, expected);
     assert_eq!(queued(&palladin).len(), 1);
@@ -1586,7 +1636,7 @@ async fn a_wrong_local_clock_never_removes_a_call() {
             arguments: &arguments,
         };
         let outcome = session
-            .call_mcp_tool(request, &CancellationToken::new())
+            .call_mcp_tool(&McpServers::default(), request, &CancellationToken::new())
             .await;
         completed(outcome.expect("outcome"));
         // A process that has not heard from Palladin does not know the time.
@@ -1620,4 +1670,175 @@ async fn the_time_of_a_call_follows_palladins_clock() {
 
 fn now_rfc3339() -> String {
     crate::now_rfc3339().expect("time")
+}
+
+#[tokio::test]
+async fn a_process_asks_palladin_again_only_after_the_agreed_time() {
+    let (palladin, upstream) = connected().await;
+    let servers = McpServers::default();
+    for _ in 0..3 {
+        completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    }
+    assert_eq!(listed(list(&servers, &palladin, &upstream).await).len(), 4);
+    assert_eq!(palladin.received("/access").len(), 1);
+
+    palladin.served().recheck_seconds = 0;
+    let servers = McpServers::default();
+    for _ in 0..2 {
+        completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    }
+    assert_eq!(palladin.received("/access").len(), 3);
+}
+
+#[tokio::test]
+async fn material_works_offline_only_as_long_as_palladin_allowed() {
+    let (palladin, upstream) = connected().await;
+    let servers = McpServers::default();
+    palladin.served().recheck_seconds = 0;
+    completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    palladin.served().down = true;
+    completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    let offline = queued(&palladin)
+        .iter()
+        .filter(|call| call["instanceId"].is_null())
+        .map(|call| call["event"]["offline"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(offline, [json!(false), json!(true)]);
+
+    // A process without material cannot start offline.
+    let failure = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(failure.code, "palladin-unreachable");
+
+    for (offline_seconds, query_limit) in [(0, None), (3600, Some(5))] {
+        let (palladin, upstream) = connected().await;
+        let servers = McpServers::default();
+        {
+            let mut served = palladin.served();
+            served.recheck_seconds = 0;
+            served.offline_seconds = offline_seconds;
+            served.query_limit = query_limit;
+        }
+        completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+        palladin.served().down = true;
+        let McpToolsOutcome::Failed(failure) = list(&servers, &palladin, &upstream).await else {
+            panic!("tools without Palladin");
+        };
+        assert_eq!(failure.code, "palladin-unreachable");
+        let failure = self::failure(call_again(&servers, &palladin, &upstream, json!({})).await);
+        assert_eq!(failure.code, "palladin-unreachable");
+        assert_eq!(upstream.count("tools/call"), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_lost_grant_clears_the_material_at_once() {
+    let (palladin, upstream) = connected().await;
+    let servers = McpServers::default();
+    palladin.served().recheck_seconds = 0;
+    completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    let lost = Reply::json(403, &json!({ "code": "not-granted" }));
+    palladin.served().overrides.push(("/access", lost));
+    let McpToolsOutcome::Failed(failure) = list(&servers, &palladin, &upstream).await else {
+        panic!("tools without a grant");
+    };
+    assert!(failure.means_no_access());
+    // Offline use would need the material that is gone.
+    palladin.served().down = true;
+    let failure = self::failure(call_again(&servers, &palladin, &upstream, json!({})).await);
+    assert_eq!(failure.code, "palladin-unreachable");
+    assert_eq!(upstream.count("tools/call"), 1);
+}
+
+#[tokio::test]
+async fn a_new_grant_starts_its_packages_again_and_a_rollback_is_refused_later_too() {
+    let (palladin, upstream) = connected().await;
+    let servers = McpServers::default();
+    palladin.served().recheck_seconds = 0;
+    palladin.served().package_revision = 4;
+    completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    {
+        let mut served = palladin.served();
+        served.package_revision = 1;
+        served.grant = uuid::Uuid::from_u128(0x5a00_0000_0000_4000_8000_0000_0000_00ff);
+    }
+    completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    palladin.served().policy_revision = 1;
+    for _ in 0..2 {
+        let failure = failure(call_again(&servers, &palladin, &upstream, json!({})).await);
+        assert_eq!(failure.code, "invalid-package");
+    }
+}
+
+#[tokio::test]
+async fn a_renewed_token_is_used_by_a_process_that_kept_the_old_one() {
+    let (palladin, upstream) = connected().await;
+    let servers = McpServers::default();
+    completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    let refresh = palladin.served().token_state.as_ref().expect("state")["refreshToken"].clone();
+    let (access, refresh) = upstream
+        .refresh(refresh.as_str().expect("token"))
+        .expect("refresh");
+    palladin.served().token_state = Some(token_state(&access, &refresh));
+    palladin.served().state_revision = 8;
+    assert_eq!(listed(list(&servers, &palladin, &upstream).await).len(), 4);
+    completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+    assert_eq!(palladin.received("/access").len(), 2);
+}
+
+#[tokio::test]
+async fn the_listed_tools_are_those_of_the_grant_with_the_members_hints() {
+    let (palladin, upstream) = connected().await;
+    let mut complete = tool(
+        "query",
+        json!({ "readOnlyHint": true, "vendor": { "x": 1 } }),
+    );
+    complete["title"] = json!("Run a query");
+    complete["outputSchema"] = json!({ "type": "object" });
+    let secret = palladin.served().token_state.as_ref().expect("state")["accessToken"].clone();
+    let mut echo = tool("echo", json!({ "readOnlyHint": true }));
+    echo["description"] = json!(format!("uses {}", secret.as_str().expect("token")));
+    upstream.set_tools(vec![
+        complete.clone(),
+        tool("drop", json!({ "readOnlyHint": true, "title": "Drop" })),
+        json!({ "name": "bare", "annotations": { "readOnlyHint": true } }),
+        tool("update", json!({ "destructiveHint": false })),
+        echo,
+    ]);
+    {
+        let mut served = palladin.served();
+        served.grant_scope =
+            json!({ "kind": "selected", "tools": ["bare", "drop", "echo", "query"] });
+        served.policy = policy(json!([{ "tool": "drop", "access": "destructive" }]));
+    }
+    let tools = listed(list(&McpServers::default(), &palladin, &upstream).await);
+    let mut drop = tool(
+        "drop",
+        json!({ "readOnlyHint": false, "destructiveHint": true, "title": "Drop" }),
+    );
+    drop["description"] = json!("Synthetic drop");
+    let bare = json!({
+        "name": "bare",
+        "description": "",
+        "inputSchema": { "type": "object" },
+        "annotations": { "readOnlyHint": true },
+    });
+    assert_eq!(tools, [complete, drop, bare]);
+    let failure = failure(call(&palladin, &upstream, "echo").await);
+    assert_eq!(failure.code, "outside-scope");
+}
+
+#[tokio::test]
+async fn a_secret_released_by_get_credential_never_reaches_a_server_or_comes_back() {
+    let (palladin, upstream) = connected().await;
+    let servers = McpServers::default();
+    servers.protect_released_secret("synthetic-password");
+    let arguments = json!({ "text": "the synthetic-password" });
+    let outcome = call_again(&servers, &palladin, &upstream, arguments).await;
+    assert_eq!(failure(outcome).code, "secret-in-arguments");
+    assert!(upstream.requests().is_empty());
+    upstream.once("tools/call", |request| {
+        Reply::result(&request.body["id"], tool_result("synthetic-password"))
+    });
+    let outcome = call_again(&servers, &palladin, &upstream, json!({})).await;
+    assert_eq!(failure(outcome).code, "protected-literal-detected");
 }

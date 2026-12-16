@@ -3,8 +3,9 @@
   "contractVersion": 1,
   "notes": {
     "messages": "The exact JSON text of each JSON-RPC response to tools/list, one per page. Do not parse it first: a JavaScript parser loses repeated keys and the written form of numbers.",
+    "fill": "When present, replace every marker in the messages with text repeated count times before the call.",
     "expected": "tools is present where the result is short; toolNames keeps the order of the server.",
-    "error": "list: the whole list is refused. mcp-catalog-too-large: more than 1000 tools are left after skipping."
+    "error": "list: the whole list is refused. mcp-catalog-too-large: more than 100 responses or 8388608 bytes, or more than 1000 tools left after skipping."
   },
   "cases": [
     {
@@ -653,7 +654,7 @@
     {
       "name": "repeated-name-on-another-page",
       "messages": [
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"2\"}}",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
       ],
       "error": "list"
@@ -731,10 +732,574 @@
     {
       "name": "second-page-is-broken",
       "messages": [
-        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"2\"}}",
         "{}"
       ],
       "error": "list"
+    },
+    {
+      "name": "complete-with-null-cursor-and-null-error",
+      "messages": [
+        "{\"error\":null,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"resultType\":\"complete\",\"nextCursor\":null}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 0,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty-cursor-of-an-earlier-page",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 0,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "open-cursor-on-the-last-page",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"2\"}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "empty-cursor-on-the-last-page",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"\"}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "earlier-page-without-cursor",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"z\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "earlier-page-with-null-cursor",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"z\"}],\"nextCursor\":null}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "cursor-is-a-number",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"z\"}],\"nextCursor\":2}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "repeated-cursor",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"2\",\"nextCursor\":null}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "error-next-to-a-result",
+      "messages": [
+        "{\"error\":{\"code\":-32603,\"message\":\"x\"},\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "repeated-error",
+      "messages": [
+        "{\"error\":{\"code\":1},\"error\":null,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "repeated-result",
+      "messages": [
+        "{\"result\":{\"tools\":[]},\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "result-type-input-required",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"resultType\":\"input_required\"}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "result-type-is-null",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"resultType\":null}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "repeated-result-type",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"resultType\":\"input_required\",\"resultType\":\"complete\"}}"
+      ],
+      "error": "list"
+    },
+    {
+      "name": "tool-of-262144-bytes",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"description\":\"@@fill@@\"}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "x"
+        ],
+        "skippedToolCount": 0
+      },
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "x",
+        "count": 262139
+      }
+    },
+    {
+      "name": "tool-of-262145-bytes",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"description\":\"@@fill@@\"},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 1,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      },
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "x",
+        "count": 262140
+      }
+    },
+    {
+      "name": "tool-size-counts-utf8-bytes",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"description\":\"@@fill@@\"},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 1,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      },
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "é",
+        "count": 131072
+      }
+    },
+    {
+      "name": "tool-size-counts-whitespace-inside-a-schema",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"inputSchema\":{@@fill@@}},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 1,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      },
+      "fill": {
+        "marker": "@@fill@@",
+        "text": " ",
+        "count": 262144
+      }
+    },
+    {
+      "name": "ignored-members-do-not-count",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"_meta\":\"@@fill@@\",\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 0,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      },
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "x",
+        "count": 262144
+      }
+    },
+    {
+      "name": "repeated-name-of-an-oversized-tool",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"delete_all\",\"description\":\"@@fill@@\"},{\"name\":\"delete_all\"}]}}"
+      ],
+      "error": "list",
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "x",
+        "count": 262144
+      }
+    },
+    {
+      "name": "responses-of-8388608-bytes",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"_meta\":\"@@fill@@\"}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 0,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      },
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "x",
+        "count": 8388476
+      }
+    },
+    {
+      "name": "responses-of-8388609-bytes",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"_meta\":\"@@fill@@\"}}"
+      ],
+      "error": "mcp-catalog-too-large",
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "x",
+        "count": 8388477
+      }
+    },
+    {
+      "name": "oversized-text-that-is-not-json",
+      "messages": [
+        "@@fill@@"
+      ],
+      "error": "mcp-catalog-too-large",
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "x",
+        "count": 8388609
+      }
+    },
+    {
+      "name": "100-responses",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 0,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "101-responses",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[],\"nextCursor\":\"2\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "error": "mcp-catalog-too-large"
     },
     {
       "name": "no-response",

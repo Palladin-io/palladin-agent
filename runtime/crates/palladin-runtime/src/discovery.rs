@@ -181,6 +181,16 @@ struct IndexedEntry {
     searchable: String,
 }
 
+/// An MCP server that this Agent can discover.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerSummary {
+    pub vault_id: String,
+    pub entry_id: String,
+    pub label: String,
+    pub host: Option<String>,
+}
+
 #[derive(Clone, Copy)]
 struct EntryRevisionCheckpoint {
     revision: u64,
@@ -784,6 +794,19 @@ impl LocalDiscoveryIndex {
         self.entries
             .get(&key)
             .map(|entry| entry.entry_type.as_str())
+    }
+
+    pub(crate) fn mcp_servers(&self) -> Vec<McpServerSummary> {
+        self.entries
+            .values()
+            .filter(|entry| entry.entry_type == MCP_ENTRY_TYPE)
+            .map(|entry| McpServerSummary {
+                vault_id: entry.vault_id.clone(),
+                entry_id: entry.entry_id.clone(),
+                label: entry.label.clone(),
+                host: entry.url_domain.clone(),
+            })
+            .collect()
     }
 
     /// The `(vault, entry)` of the MCP server an Agent names by Entry ID or exact label.

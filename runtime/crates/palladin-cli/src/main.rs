@@ -61,9 +61,9 @@ use palladin_platform::secure_store::{
 };
 use palladin_runtime::{
     BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpAccessDecision,
-    McpAccessRequest, McpCallOutcome, McpCallRequest, OperationConnection, OperationDescriptor,
-    SubmissionHint, SubmissionNotSaved, SubmissionRequest, SubmissionRequestTarget,
-    SubmissionResult, SubmissionSecret, open_system_browser,
+    McpAccessRequest, McpCallOutcome, McpCallRequest, McpServers, OperationConnection,
+    OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
+    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, open_system_browser,
 };
 #[cfg(windows)]
 use palladin_windows_broker::BrokerSecretStore;
@@ -842,7 +842,12 @@ async fn mcp(
     match command {
         McpCommand::Call(args) => mcp_call(&service, profile.as_deref(), args).await,
         McpCommand::Request(args) => mcp_request(&service, profile.as_deref(), args).await,
-        McpCommand::Serve { host } => {
+        McpCommand::Serve {
+            entry: Some(entry),
+            vault: Some(vault),
+            ..
+        } => mcp_serve_entry(service, profile, entry, vault).await,
+        McpCommand::Serve { host, .. } => {
             #[cfg(target_os = "linux")]
             let authenticated_broker = match hardened_linux_worker_root() {
                 Ok(root) => root.is_some(),
@@ -881,6 +886,41 @@ async fn mcp(
                 Err(error) => fail(&error.to_string()),
             }
         }
+    }
+}
+
+/// Foreign tools have no `profile` argument, so the command names the Agent.
+async fn mcp_serve_entry(
+    service: Arc<RuntimeService<RuntimeSecretStore>>,
+    profile: Option<String>,
+    entry: uuid::Uuid,
+    vault: uuid::Uuid,
+) -> ExitCode {
+    let Some(profile) = profile else {
+        return fail("mcp serve --entry needs the Agent profile: palladin --id <name> mcp serve …");
+    };
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let server = ServedMcpServer::new(
+        service,
+        profile,
+        hostname,
+        connection,
+        entry.to_string(),
+        vault.to_string(),
+    );
+    let stop = signal_cancellation_token();
+    match palladin_mcp::serve_entry_stdio(server, stop.clone()).await {
+        // Returning would wait for a read of standard input that only the client can end.
+        Ok(()) if stop.is_cancelled() => std::process::exit(0),
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string()),
     }
 }
 
@@ -989,13 +1029,13 @@ async fn mcp_call(
         Ok(connection) => connection,
         Err(error) => return fail(&error.to_string()),
     };
-    let descriptor = OperationDescriptor::McpCall {
-        surface: InvocationSurface::Cli,
-        server: args.server.clone(),
-        vault: args.vault.clone(),
-        tool: args.tool.clone(),
-        arguments_digest: Sha256::digest(arguments.to_string()).into(),
+    let request = McpCallRequest {
+        server: &args.server,
+        vault: args.vault.as_deref(),
+        tool: &args.tool,
+        arguments: &arguments,
     };
+    let descriptor = request.descriptor(InvocationSurface::Cli);
     let session = match service
         .open_session(profile, &hostname, &connection, descriptor)
         .await
@@ -1003,14 +1043,12 @@ async fn mcp_call(
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
-    let request = McpCallRequest {
-        server: &args.server,
-        vault: args.vault.as_deref(),
-        tool: &args.tool,
-        arguments: &arguments,
-    };
     let exit_code = match session
-        .call_mcp_tool(request, &signal_cancellation_token())
+        .call_mcp_tool(
+            &McpServers::default(),
+            request,
+            &signal_cancellation_token(),
+        )
         .await
     {
         Ok(McpCallOutcome::Completed(result)) => emit_output(render_mcp_result(&result, args.json)),
@@ -1028,16 +1066,8 @@ async fn send_mcp_audit(session: &palladin_cli::RuntimeSession<'_>) {
         eprintln!("Note: the MCP audit queue could not be sent; the next command tries again.");
         return;
     };
-    if report.discarded > 0 {
-        eprintln!(
-            "Note: {} audit record(s) of MCP tool calls were damaged, too old or refused by Palladin and were removed.",
-            report.discarded
-        );
-    }
-    if report.refused {
-        eprintln!(
-            "Note: Palladin refused audit records of MCP tool calls; they stay queued for the next command."
-        );
+    for note in report.notes() {
+        eprintln!("{note}");
     }
 }
 
