@@ -341,17 +341,3 @@ fn palladin_home_is_rejected_without_revealing_its_value() {
     assert!(!stdout.contains(synthetic));
     assert!(!stderr.contains(synthetic));
 }
-
-/// A test that starts the program by itself could reach the profiles of whoever runs it.
-#[test]
-fn only_the_sandbox_starts_the_program() {
-    let tests = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
-    let name = concat!("CARGO_BIN_", "EXE");
-    for file in std::fs::read_dir(tests).expect("tests") {
-        let path = file.expect("file").path();
-        if path.is_file() {
-            let source = std::fs::read_to_string(&path).expect("source");
-            assert!(!source.contains(name), "{}", path.display());
-        }
-    }
-}

@@ -1,31 +1,28 @@
-//! The only way for a test to start the program. It gets a temporary account directory and home,
-//! so it can neither read nor change the profiles and MCP clients of whoever runs the tests.
+//! The only way for a test to start the program. Before anything is started, the guard makes sure
+//! that the program can only find a temporary account directory, so a test can neither read nor
+//! change the profiles and MCP clients of whoever runs it.
+
 // Each test file uses another part of it.
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+
+const ACCOUNT_DIRECTORY: &str = "PALLADIN_TEST_ACCOUNT_DIRECTORY";
 
 pub struct Sandbox(tempfile::TempDir);
 
 impl Sandbox {
-    /// Fails before any test starts the program when it would use another directory.
+    /// Panics, without starting anything, when the guard finds a reason.
     pub fn new() -> Self {
-        static CHECKED: OnceLock<()> = OnceLock::new();
-        CHECKED.get_or_init(|| {
-            if !cfg!(debug_assertions) {
-                panic!("a release build would use the real account directory");
-            }
-            Self::unchecked().check();
-        });
-        Self::unchecked()
-    }
-
-    /// For a program that ends before it looks for a directory. CI also runs that test with a
-    /// release build, which knows no other directory than that of the account.
-    pub fn unchecked() -> Self {
-        Self(tempfile::tempdir().expect("sandbox"))
+        static PROGRAM: OnceLock<Result<(), String>> = OnceLock::new();
+        let sandbox = Self(tempfile::tempdir().expect("sandbox"));
+        let program = PROGRAM.get_or_init(|| knows_the_account_directory(&built_program()));
+        if let Err(reason) = program.clone().and_then(|()| is_temporary(sandbox.home())) {
+            panic!("the program was not started: {reason}");
+        }
+        sandbox
     }
 
     pub fn home(&self) -> &Path {
@@ -49,25 +46,44 @@ impl Sandbox {
 
     /// For a shell that starts the program.
     pub fn isolate(&self, command: &mut Command) {
-        let home = self.0.path();
+        let home = self.home();
         command
             .env("HOME", home)
             .env("USERPROFILE", home)
-            .env("PALLADIN_TEST_ACCOUNT_DIRECTORY", home);
+            .env(ACCOUNT_DIRECTORY, home);
     }
+}
 
-    /// The program leaves its lock next to the profiles, so this proves which directory it uses.
-    /// A program that ignored the name would refuse the foreign home instead.
-    fn check(&self) {
-        let output = self.command().args(["agents", "list"]).output();
-        let output = output.expect("run the program");
-        assert!(
-            self.home()
-                .join("..palladin.palladin-runtime.lock")
-                .is_file()
-                || cfg!(all(target_os = "linux", not(feature = "local-development"))),
-            "the program does not use the directory of the sandbox: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+pub fn built_program() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_palladin"))
+}
+
+/// Reads the file only. A release build does not know the variable and would use the directory of
+/// the account. CI tests one command of it, on a machine without profiles.
+pub fn knows_the_account_directory(program: &Path) -> Result<(), String> {
+    let bytes = std::fs::read(program).map_err(|error| error.to_string())?;
+    let name = ACCOUNT_DIRECTORY.as_bytes();
+    let known = bytes.windows(name.len()).any(|window| window == name);
+    let is_ci_machine = std::env::var_os("GITHUB_ACTIONS").is_some();
+    (known || is_ci_machine)
+        .then_some(())
+        .ok_or_else(|| format!("it does not know {ACCOUNT_DIRECTORY}"))
+}
+
+/// Asks the code that the program itself uses.
+#[cfg(debug_assertions)]
+pub fn is_temporary(directory: &Path) -> Result<(), String> {
+    let root = palladin_platform::root_for_test(Some(directory), Some(directory))
+        .map_err(|error| error.to_string())?;
+    let real = |path: &Path| path.canonicalize().map_err(|error| error.to_string());
+    let home = real(root.parent().ok_or("no account directory")?)?;
+    let temporary = real(&std::env::temp_dir())?;
+    (home.starts_with(&temporary) && home != temporary)
+        .then_some(())
+        .ok_or_else(|| format!("{} is not a temporary directory", home.display()))
+}
+
+#[cfg(not(debug_assertions))]
+pub fn is_temporary(_: &Path) -> Result<(), String> {
+    Ok(())
 }

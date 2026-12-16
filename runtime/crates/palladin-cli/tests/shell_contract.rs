@@ -25,7 +25,7 @@ fn runtime_copy() -> (tempfile::TempDir, PathBuf) {
 /// The shell keeps its environment, but the program in it gets the directory of the sandbox.
 fn isolated(program: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut command = Command::new(program);
-    Sandbox::unchecked().isolate(&mut command);
+    Sandbox::new().isolate(&mut command);
     command
 }
 

@@ -127,6 +127,18 @@ fn account_home() -> Result<PathBuf, PlatformError> {
     )
 }
 
+/// Where a debug build given these two variables would look for its profiles. The tests ask before
+/// they start the program.
+#[cfg(debug_assertions)]
+pub fn root_for_test(
+    test_directory: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Result<PathBuf, PlatformError> {
+    let owned = |path: &std::path::Path| path.to_path_buf();
+    let home = debug_account_home(test_directory.map(owned), home.map(owned), os_account_home)?;
+    Ok(home.join(".palladin"))
+}
+
 /// A debug build started with another or no home directory is a test. It never gets the profiles of
 /// the account, also when its author forgot to name a directory.
 #[cfg(debug_assertions)]
@@ -135,14 +147,15 @@ fn debug_account_home(
     home: Option<PathBuf>,
     account: impl FnOnce() -> Result<PathBuf, PlatformError>,
 ) -> Result<PathBuf, PlatformError> {
-    if let Some(directory) = test_directory {
-        return directory
-            .is_absolute()
-            .then_some(directory)
-            .ok_or(PlatformError::AccountDirectoryUnavailable);
-    }
     let account = account()?;
     let real = |path: &std::path::Path| path.canonicalize().ok();
+    if let Some(directory) = test_directory {
+        // It has to exist and must not be the account's own.
+        return match (real(&directory), real(&account)) {
+            (Some(named), Some(own)) if directory.is_absolute() && named != own => Ok(directory),
+            _ => Err(PlatformError::AccountDirectoryUnavailable),
+        };
+    }
     if home
         .as_deref()
         .and_then(real)
@@ -248,6 +261,8 @@ mod tests {
         );
         assert_eq!(home(None, Some(other.path())), None);
         assert_eq!(home(None, None), None);
+        assert_eq!(home(Some(account.path()), None), None);
+        assert_eq!(home(Some(&other.path().join("missing")), None), None);
         for named in [Some(account.path()), None] {
             assert_eq!(
                 home(Some(other.path()), named),

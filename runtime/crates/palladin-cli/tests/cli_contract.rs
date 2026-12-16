@@ -874,7 +874,7 @@ fn submitted_flow_origin_change_has_neutral_success_exit_without_auth_claim() {
 #[ignore = "starts the program; off until the account directory guard is verified"]
 fn browser_native_host_rejects_a_non_chrome_parent() {
     for origin in palladin_cli::browser::CHROME_EXTENSION_ORIGINS {
-        let output = Sandbox::unchecked()
+        let output = Sandbox::new()
             .command()
             .arg(origin)
             .output()
