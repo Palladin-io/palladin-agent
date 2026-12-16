@@ -5451,8 +5451,7 @@ impl RuntimeSession<'_> {
             XChaChaVaultSuite::derive_key(vdk.expose_for_crypto_operation(), &crypto_descriptor)?;
         let aad = crypto_descriptor.canonical_aad()?;
         let plaintext = XChaChaVaultSuite::open(&key, &payload, &aad)?;
-        serde_json::from_slice(plaintext.expose_secret())
-            .map_err(|_| RuntimeError::InvalidDiscoveryPayload)
+        DiscoveryPlaintext::parse(plaintext.expose_secret())
     }
 
     pub async fn report_credential_stale(
@@ -6908,7 +6907,9 @@ pub enum RuntimeError {
     Environment(#[from] EnvironmentError),
     #[error("the credential payload is invalid")]
     InvalidCredentialPayload,
-    #[error("this Palladin version does not support this entry type; update the Palladin CLI")]
+    #[error(
+        "this Palladin version does not support this entry type; for an npm installation, update it with `npm install --global @palladin/cli`"
+    )]
     UnsupportedEntryType,
     #[error("no command was provided for a non-Script entry")]
     MissingExecCommand,

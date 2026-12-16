@@ -53,10 +53,11 @@ to errors or diagnostics.
 
 ### Entry types added after this release
 
-Search lists such an Entry by name only, with `unsupportedEntryType: true`; its other
-Discovery fields are neither returned nor cached. `get`, `exec` and `inject` refuse it
-with an update message before requesting access when the local cache knows the type. An
-upgraded runtime that supports the type fetches the Vault again.
+Search lists such an Entry by name only, with `unsupportedEntryType: true`, whatever
+capabilities or fields the new type publishes; these are neither returned nor cached.
+`get`, `exec` and `inject` refuse it with an update message before requesting access when
+the local cache knows the type. An upgraded runtime that supports the type fetches the
+Vault again.
 
 ### Federated sign-in alternatives
 

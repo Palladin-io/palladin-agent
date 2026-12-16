@@ -1863,8 +1863,7 @@ fn pretty_result(value: &impl Serialize) -> ToolOutcome {
     }
 }
 
-const UNSUPPORTED_ENTRY_TYPE: &str =
-    "This Palladin version does not support this entry type. Update the Palladin CLI.";
+const UNSUPPORTED_ENTRY_TYPE: &str = "This Palladin version does not support this entry type. Ask the user to update it (npm installation: `npm install --global @palladin/cli`) and to restart this MCP server.";
 
 fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
     let message = match error {

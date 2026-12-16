@@ -23,7 +23,7 @@ const MAX_DURABLE_CACHE_BYTES: usize = MAX_LOGICAL_INDEX_BYTES + 4 * 1024 * 1024
 const SIGN_IN_DISCOVERY_FIELD_ID: &str = "signIn";
 // AgentDiscovery ciphertext is capped at 16 KiB by AadProfile in
 // palladin-crypto/vault_v2.rs; subtract the XChaCha20-Poly1305 tag.
-const MAX_SIGN_IN_COLLECTION_BYTES: usize = 16 * 1024 - 16;
+const MAX_DISCOVERY_FIELD_BYTES: usize = 16 * 1024 - 16;
 const SIGN_IN_SCHEMA: &str = "palladin.signin.v1";
 const SIGN_IN_PROVIDERS: [&str; 5] = ["google", "apple", "microsoft", "github", "facebook"];
 
@@ -81,6 +81,15 @@ pub(crate) struct DiscoveryPlaintext {
     pub execution: Option<ScriptExecutionMetadata>,
 }
 
+/// The part of Discovery every Entry type shares; other properties are ignored.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryName {
+    schema: String,
+    agent_label: String,
+    entry_type: String,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct DiscoveryField {
@@ -111,6 +120,25 @@ impl Drop for DiscoveryPlaintext {
 }
 
 impl DiscoveryPlaintext {
+    /// Reads only the name of a type added after this runtime: its other metadata may have a new
+    /// shape or hold key material, and must not abort Discovery of the remaining Entries.
+    pub(crate) fn parse(plaintext: &[u8]) -> Result<Self, RuntimeError> {
+        let name: DiscoveryName =
+            serde_json::from_slice(plaintext).map_err(|_| RuntimeError::InvalidDiscoveryPayload)?;
+        let name_only = Self {
+            schema: name.schema,
+            agent_label: name.agent_label,
+            capabilities: Vec::new(),
+            fields: Vec::new(),
+            entry_type: name.entry_type,
+            execution: None,
+        };
+        if !is_known_entry_type(&name_only.entry_type) {
+            return Ok(name_only);
+        }
+        serde_json::from_slice(plaintext).map_err(|_| RuntimeError::InvalidDiscoveryPayload)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), RuntimeError> {
         let mut field_ids = BTreeSet::new();
         let mut capabilities = BTreeSet::new();
@@ -119,7 +147,8 @@ impl DiscoveryPlaintext {
             || self.agent_label.trim().is_empty()
             || self.agent_label.len() > 512
             || !(known || is_entry_type_name(&self.entry_type))
-            || known && self.capabilities.is_empty()
+            || known == self.capabilities.is_empty()
+            || !known && !self.fields.is_empty()
             || self.capabilities.len() > 3
             || self.capabilities.iter().any(|capability| {
                 !matches!(capability.as_str(), "get" | "exec" | "inject")
@@ -552,14 +581,7 @@ impl LocalDiscoveryIndex {
         mut plaintext: DiscoveryPlaintext,
     ) -> Result<(), RuntimeError> {
         plaintext.validate()?;
-        // A future type may publish fields this runtime cannot judge, so only its name is kept.
         let unsupported = !is_known_entry_type(&plaintext.entry_type);
-        if unsupported {
-            for field in &mut plaintext.fields {
-                field.value.zeroize();
-            }
-            plaintext.fields.clear();
-        }
         let url_domain = plaintext
             .fields
             .iter()
@@ -841,8 +863,9 @@ fn is_entry_type_name(name: &str) -> bool {
 }
 
 fn discovery_field_limit(id: &str) -> usize {
-    if id == "signInMethods" {
-        MAX_SIGN_IN_COLLECTION_BYTES
+    // Clients allow a Script description of 4096 characters.
+    if matches!(id, "signInMethods" | "description") {
+        MAX_DISCOVERY_FIELD_BYTES
     } else {
         2_048
     }
@@ -1274,18 +1297,24 @@ mod tests {
 
     const VAULT: &str = "11111111-1111-4111-8111-111111111111";
 
-    fn future_entry() -> DiscoveryPlaintext {
-        serde_json::from_value(json!({
+    /// Uses a capability, a field shape and a property this runtime does not know.
+    fn future_payload(entry_type: &str) -> serde_json::Value {
+        json!({
             "schema": "palladin.agent-discovery.v1",
             "agentLabel": "Future entry",
-            "capabilities": [],
+            "capabilities": ["call"],
             "fields": [
                 {"id": "future.catalogKey", "value": "synthetic-key-material"},
-                {"id": "credential.urlDomain", "value": "example.com"}
+                {"id": "future.tools", "value": ["list"], "kind": "tools"}
             ],
-            "entryType": "futureType"
-        }))
-        .expect("discovery fixture")
+            "entryType": entry_type,
+            "futureProperty": {"version": 2}
+        })
+    }
+
+    fn future_entry() -> DiscoveryPlaintext {
+        DiscoveryPlaintext::parse(future_payload("futureType").to_string().as_bytes())
+            .expect("discovery fixture")
     }
 
     fn index_with(entries: Vec<DiscoveryPlaintext>) -> LocalDiscoveryIndex {
@@ -1329,8 +1358,15 @@ mod tests {
     }
 
     #[test]
-    fn only_a_well_formed_unknown_type_may_omit_capabilities() {
+    fn only_a_well_formed_unknown_type_skips_the_strict_contract() {
         assert!(future_entry().validate().is_ok());
+        for known in ["key", "credential", "script", "creditCard"] {
+            let payload = future_payload(known).to_string();
+            assert!(
+                DiscoveryPlaintext::parse(payload.as_bytes()).is_err(),
+                "{known}"
+            );
+        }
         let mut known = account("Service", "alice");
         known.capabilities.clear();
         assert!(known.validate().is_err());
@@ -1341,13 +1377,138 @@ mod tests {
             "future-type",
             &"a".repeat(65),
         ] {
-            let mut entry = future_entry();
-            entry.entry_type = name.to_owned();
+            let payload = future_payload(name).to_string();
+            let entry = DiscoveryPlaintext::parse(payload.as_bytes()).expect("name");
             assert!(entry.validate().is_err(), "{name}");
         }
-        let mut capability = future_entry();
-        capability.capabilities.push("call".to_owned());
-        assert!(capability.validate().is_err());
+        for (property, value) in [
+            ("schema", "palladin.agent-discovery.v2"),
+            ("agentLabel", " "),
+        ] {
+            let mut payload = future_payload("futureType");
+            payload[property] = json!(value);
+            let entry = DiscoveryPlaintext::parse(payload.to_string().as_bytes()).expect("name");
+            assert!(entry.validate().is_err(), "{property}");
+        }
+    }
+
+    /// Metadata exactly as `palladin-crypto` publishes it, with every field an Entry of this
+    /// type may expose in Discovery.
+    fn published_by_core(
+        entry_type: &str,
+        content: serde_json::Value,
+        discoverable_fields: &[&str],
+        private_fields: &[&str],
+    ) -> Vec<u8> {
+        let mut access = json!({
+            "memberLabel": "never", "agentLabel": "discovery", "description": "discovery",
+            "icon": "never", "color": "never", "entryType": "discovery", "notes": "never"
+        });
+        for field in discoverable_fields {
+            access[*field] = json!("discovery");
+        }
+        for field in private_fields {
+            access[*field] = json!("never");
+        }
+        let secret = palladin_crypto::vault_plaintext::checked_member_secret(&json!({
+            "schema": "palladin.member-secret.v1",
+            "memberLabel": entry_type, "agentLabel": format!("Synthetic {entry_type}"),
+            "discoverable": true, "description": "d".repeat(4096),
+            "icon": null, "color": null, "entryType": entry_type,
+            "agentFieldAccess": access, "content": content
+        }))
+        .unwrap_or_else(|error| panic!("{entry_type}: {error}"));
+        palladin_crypto::vault_plaintext::project_agent_discovery(&secret)
+            .expect("projection")
+            .expect("discoverable")
+            .to_canonical_bytes()
+            .expect("canonical JSON")
+            .to_vec()
+    }
+
+    #[test]
+    fn search_accepts_every_entry_type_the_crypto_core_publishes() {
+        let published = [
+            published_by_core(
+                "key",
+                json!({"value": "synthetic", "notes": null, "customFields": []}),
+                &[],
+                &["key.value"],
+            ),
+            published_by_core(
+                "credential",
+                json!({
+                    "username": "alice", "password": "synthetic", "url": "https://example.com",
+                    "urlDomain": "example.com", "totp": null, "notes": null, "customFields": []
+                }),
+                &["credential.username", "credential.urlDomain"],
+                &["credential.password", "credential.url", "credential.totp"],
+            ),
+            published_by_core(
+                "script",
+                json!({
+                    "source": "true", "interpreter": "bash", "refs": [], "notes": null,
+                    "customFields": [],
+                    "execution": {
+                        "contractVersion": 1, "description": "Synthetic", "parameters": [],
+                        "returnResultToAgent": true
+                    }
+                }),
+                &["script.interpreter"],
+                &["script.source", "script.refs"],
+            ),
+            published_by_core(
+                "creditCard",
+                json!({
+                    "cardholderName": "Synthetic", "cardNumber": "4111111111111111",
+                    "expiryMonth": "01", "expiryYear": "2040", "billingAddress": null,
+                    "notes": null, "customFields": []
+                }),
+                &[],
+                &[
+                    "creditCard.cardholderName",
+                    "creditCard.cardNumber",
+                    "creditCard.expiryMonth",
+                    "creditCard.expiryYear",
+                    "creditCard.billingAddress",
+                ],
+            ),
+        ];
+        let index = index_with(
+            published
+                .iter()
+                .map(|bytes| DiscoveryPlaintext::parse(bytes).expect("Discovery"))
+                .collect(),
+        );
+        let found = index.search("synthetic", None, None).unwrap().items;
+        assert_eq!(found.len(), published.len());
+        for item in found {
+            assert!(!item.unsupported_entry_type, "{}", item.label);
+        }
+    }
+
+    #[test]
+    fn a_passkey_does_not_hide_the_other_entries() {
+        let passkey = json!({
+            "schema": "palladin.agent-discovery.v1", "entryType": "passkey",
+            "agentLabel": "Example passkey", "capabilities": ["inject"],
+            "fields": [
+                {"id": "passkey.rpId", "value": "example.com"},
+                {"id": "passkey.username", "value": "alice"}
+            ]
+        });
+        let index = index_with(vec![
+            DiscoveryPlaintext::parse(passkey.to_string().as_bytes()).expect("Discovery"),
+            account("Example service", "alice"),
+        ]);
+        let found = index.search("example", None, None).unwrap().items;
+        assert_eq!(
+            found
+                .iter()
+                .map(|item| (item.label.as_str(), item.unsupported_entry_type))
+                .collect::<Vec<_>>(),
+            [("Example passkey", true), ("Example service", false)]
+        );
     }
 
     #[test]
