@@ -925,6 +925,11 @@ async fn mcp_request(
         reason: &args.reason,
         wait,
     };
+    if scope["kind"] == "selected" {
+        eprintln!(
+            "Note: the tool names are not checked here; the members see which ones the server does not offer."
+        );
+    }
     let decision = session
         .request_mcp_access(request, &signal_cancellation_token(), |heartbeat| {
             if let Some(line) = heartbeat_line(ProgressMode::default(), &heartbeat) {
@@ -1019,8 +1024,20 @@ async fn mcp_call(
 /// Runs after the result was printed and never changes the exit code: whatever is not sent now
 /// goes with the next command.
 async fn send_mcp_audit(session: &palladin_cli::RuntimeSession<'_>) {
-    if let Ok(rejected @ 1..) = session.send_mcp_audit().await {
-        eprintln!("Note: Palladin did not accept {rejected} audit record(s) of MCP tool calls.");
+    let Ok(report) = session.send_mcp_audit().await else {
+        eprintln!("Note: the MCP audit queue could not be sent; the next command tries again.");
+        return;
+    };
+    if report.discarded > 0 {
+        eprintln!(
+            "Note: {} audit record(s) of MCP tool calls were damaged, too old or refused by Palladin and were removed.",
+            report.discarded
+        );
+    }
+    if report.refused {
+        eprintln!(
+            "Note: Palladin refused audit records of MCP tool calls; they stay queued for the next command."
+        );
     }
 }
 

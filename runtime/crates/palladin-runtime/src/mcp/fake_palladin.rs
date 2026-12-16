@@ -47,6 +47,7 @@ pub(super) struct Served {
     pub auto_approve: bool,
     pub token_state: Option<Value>,
     pub state_revision: u64,
+    pub policy_revision: u64,
     /// State key version the token state is sealed under; the package keeps version 1.
     pub state_sealed_version: u32,
     pub package_revision: u64,
@@ -202,7 +203,7 @@ pub(super) fn token_state(access_token: &str, refresh_token: &str) -> Value {
         "schema": "palladin.mcp-token-state.v1",
         "issuer": "https://auth.example.com",
         "clientId": "https://panel.example.invalid/oauth/mcp/client.json",
-        "clientSecret": null,
+        "clientSecret": "synthetic-client-secret",
         "accessToken": access_token,
         "accessTokenExpiresAt": null,
         "refreshToken": refresh_token,
@@ -239,6 +240,7 @@ impl FakePalladin {
             auto_approve: true,
             token_state: None,
             state_revision: 7,
+            policy_revision: 2,
             state_sealed_version: 1,
             package_revision: 1,
             query_limit: None,
@@ -357,6 +359,9 @@ impl Served {
                 Some("access") => Reply::json(200, &self.access(ids)),
                 Some("events") => {
                     let events = request.body["events"].as_array().expect("events");
+                    if events.iter().any(|event| event["durationMs"] == 666) {
+                        return Reply::json(400, &json!({ "statusCode": 400, "errors": {} }));
+                    }
                     let refused = events
                         .iter()
                         .take(self.refused_events)
@@ -400,7 +405,7 @@ impl Served {
         });
         let policy = seal(
             "policyKey",
-            &McpObjectContext::tool_policy(ids.scope, 2, 1),
+            &McpObjectContext::tool_policy(ids.scope, self.policy_revision, 1),
             &self.policy,
         );
         let (package, vault_key, entries) = if self.full {
@@ -424,7 +429,7 @@ impl Served {
             "connectionState": self.connection_state,
             "stateRevision": token_state.as_ref().map(|_| self.state_revision.to_string()),
             "tokenState": token_state,
-            "policyRevision": "2",
+            "policyRevision": self.policy_revision.to_string(),
             "policy": policy,
             "autoApproveToolChanges": self.auto_approve,
             "agentsCanReconnect": true,

@@ -239,6 +239,13 @@ mod tests {
         }
     }
 
+    /// The production resolver with the one name that resolves without a network.
+    #[tokio::test]
+    async fn the_system_resolver_applies_the_same_check() {
+        let name = "localhost".parse::<Name>().expect("name");
+        assert!(PublicResolver::System.resolve(name).await.is_err());
+    }
+
     #[test]
     fn one_private_answer_rejects_the_whole_name() {
         let addresses = |texts: &[&str]| {

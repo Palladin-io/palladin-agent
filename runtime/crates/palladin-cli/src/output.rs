@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 
 use palladin_api::{AgentRegistrationResult, EntrySearchResult};
 use palladin_core::public_store::PublicRegistry;
-use palladin_core::terminal::{safe_terminal_text, shorten_identifier};
+use palladin_core::terminal::{safe_terminal_json, safe_terminal_text, shorten_identifier};
 use serde::Serialize;
 
 use crate::{CreatedProfile, LegacyCleanupOutcome, LegacyCutoverOutcome};
@@ -627,8 +627,8 @@ pub fn render_submission_status(items: &[SubmissionStatusItem], json: bool) -> R
     output
 }
 
-/// The result of an MCP tool. Its text comes from the MCP server, so outside `--json`, where
-/// JSON escapes control characters, terminal sequences are replaced.
+/// The result of an MCP tool. Its text comes from the MCP server, so control and direction
+/// characters are replaced, or escaped with `--json`.
 #[must_use]
 pub fn render_mcp_result(result: &serde_json::Value, json: bool) -> RenderedOutput {
     let exit_code = if result["isError"] == true {
@@ -637,7 +637,7 @@ pub fn render_mcp_result(result: &serde_json::Value, json: bool) -> RenderedOutp
         EX_OK
     };
     let stdout = if json {
-        format!("{result:#}\n")
+        format!("{}\n", safe_terminal_json(&format!("{result:#}")))
     } else {
         let blocks = result["content"].as_array().map_or(&[][..], Vec::as_slice);
         let mut lines = blocks

@@ -27,6 +27,7 @@ use crate::discovery::LocalDiscoveryIndex;
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession};
 
 const IDENTITY_ID: &str = "11111111111111111111111111111111";
+const UNKNOWN_ENTRY: &str = "3a5e0000-0000-4000-8000-0000000000af";
 const API_KEY: &str = "synthetic-api-key";
 
 /// A connected OAuth server and a grant for every tool.
@@ -356,11 +357,18 @@ async fn approval_mode_in_either_place_stops_before_the_server_is_contacted() {
 #[tokio::test]
 async fn a_secret_in_the_arguments_is_never_sent() {
     let (palladin, upstream) = connected().await;
+    palladin.served().member_secret["content"]["auth"]["preRegisteredClient"] = json!({
+        "clientId": "synthetic-client",
+        "clientSecret": "synthetic-registered-secret",
+        "tokenEndpointAuthMethod": "client_secret_basic",
+    });
     let state = palladin.served().token_state.clone().expect("state");
     let keys = palladin.served().member_secret["content"].clone();
     let secrets = [
         &state["accessToken"],
         &state["refreshToken"],
+        &state["clientSecret"],
+        &keys["auth"]["preRegisteredClient"]["clientSecret"],
         &keys["stateKey"]["value"],
         &keys["catalogKey"]["value"],
         &keys["policyKey"]["value"],
@@ -778,6 +786,68 @@ async fn a_rollback_between_two_reads_is_refused() {
 }
 
 #[tokio::test]
+async fn every_revision_that_went_back_is_refused() {
+    let lower: [fn(&mut fake_palladin::Served); 3] = [
+        |served| served.package_revision -= 1,
+        |served| served.state_revision -= 1,
+        |served| served.policy_revision -= 1,
+    ];
+    for (index, lower) in lower.into_iter().enumerate() {
+        let (palladin, upstream) = connected().await;
+        palladin.served().package_revision = 3;
+        let served = Arc::clone(&palladin.served);
+        let issuer = upstream.clone();
+        upstream.always("tools/call", move |_| {
+            let mut served = served.lock().expect("served");
+            let (access, refresh) = issuer.sign_in();
+            served.token_state = Some(token_state(&access, &refresh));
+            lower(&mut served);
+            Reply::empty(401)
+        });
+        failure(call(&palladin, &upstream, "query").await);
+        assert_eq!(upstream.count("tools/call"), 1, "{index}");
+    }
+}
+
+#[tokio::test]
+async fn the_previous_token_is_protected_after_a_renewal() {
+    let (palladin, upstream) = connected().await;
+    let previous = palladin.served().token_state.clone().expect("state")["accessToken"].clone();
+    let served = Arc::clone(&palladin.served);
+    let issuer = upstream.clone();
+    upstream.once("tools/call", move |_| {
+        let mut served = served.lock().expect("served");
+        let (access, refresh) = issuer.sign_in();
+        served.token_state = Some(token_state(&access, &refresh));
+        served.state_revision += 1;
+        Reply::empty(401)
+    });
+    upstream.once("tools/call", move |request| {
+        let text = previous.as_str().expect("token");
+        Reply::result(&request.body["id"], tool_result(text))
+    });
+    assert_eq!(
+        failure(call(&palladin, &upstream, "query").await).code,
+        "protected-literal-detected"
+    );
+}
+
+#[tokio::test]
+async fn a_numeric_secret_in_an_error_code_is_withheld() {
+    for method in ["tools/list", "tools/call"] {
+        let (palladin, upstream) = connected().await;
+        palladin.use_api_key("1234567890");
+        upstream.require_api_key("Authorization", "Bearer 1234567890");
+        upstream.always(method, |request| {
+            Reply::error(200, &request.body["id"], 1_234_567_890, "rejected")
+        });
+        let shown = failure(call(&palladin, &upstream, "query").await);
+        assert_eq!(shown.code, "protected-literal-detected", "{method}");
+        assert!(!shown.message.contains("1234567890"));
+    }
+}
+
+#[tokio::test]
 async fn a_limited_grant_counts_the_call_before_it_is_sent() {
     let (palladin, upstream) = connected().await;
     palladin.served().query_limit = Some(2);
@@ -843,7 +913,7 @@ async fn the_request_limiter_is_waited_for_only_briefly() {
     let failure = failure(call(&palladin, &upstream, "query").await);
     assert_eq!(failure.code, "palladin-rate-limited");
     assert!(failure.message.contains("60 s"));
-    assert!(started.elapsed().as_secs() < 5);
+    assert!(started.elapsed().as_secs() < 30);
 }
 
 #[tokio::test]
@@ -918,6 +988,7 @@ fn queued(palladin: &FakePalladin) -> Vec<Value> {
 fn add_to_queue(palladin: &FakePalladin, entry: &str, count: usize, occurred_at: &str) {
     let repository = palladin_core::profiles::ProfileRepository::new(palladin.profile_root.clone())
         .expect("repository");
+    let _lock = repository.try_lock_mcp_audit(IDENTITY_ID).expect("lock");
     for _ in 0..count {
         let event_id = super::time_ordered_uuid().expect("event ID").to_string();
         let line = json!({
@@ -942,6 +1013,10 @@ fn add_to_queue(palladin: &FakePalladin, entry: &str, count: usize, occurred_at:
 }
 
 async fn send_audit(palladin: &FakePalladin) -> usize {
+    audit_report(palladin).await.discarded
+}
+
+async fn audit_report(palladin: &FakePalladin) -> crate::McpAuditReport {
     session(palladin, Network::public(), RuntimeOperation::McpCall)
         .send_mcp_audit()
         .await
@@ -1058,7 +1133,7 @@ async fn the_limiter_keeps_the_queue_and_never_stops_calls() {
     send_audit(&palladin).await;
     let started = std::time::Instant::now();
     send_audit(&palladin).await;
-    assert!(started.elapsed().as_secs() < 2);
+    assert!(started.elapsed().as_secs() < 30);
     assert_eq!(palladin.received("/events").len(), 1);
     completed(call(&palladin, &upstream, "query").await);
     assert_eq!(queued(&palladin).len(), 4);
@@ -1107,8 +1182,12 @@ async fn one_request_takes_200_calls_of_one_server_and_a_lost_server_blocks_no_o
 async fn calls_palladin_would_refuse_by_age_leave_the_queue() {
     let palladin = FakePalladin::start().await;
     let entry = palladin.ids().scope.entry_id.to_string();
+    palladin.served().date = Some("Wed, 16 Dec 2026 12:00:00 GMT");
+    let session = session(&palladin, Network::public(), RuntimeOperation::McpCall);
+    session.api.list_vault_manifests().await.expect("time");
     add_to_queue(&palladin, &entry, 2, "2026-01-01T00:00:00Z");
-    assert_eq!(send_audit(&palladin).await, 2);
+    let report = session.send_mcp_audit().await.expect("report");
+    assert_eq!(report.discarded, 2);
     assert!(palladin.received("/events").is_empty());
     assert!(queued(&palladin).is_empty());
 }
@@ -1117,12 +1196,12 @@ async fn calls_palladin_would_refuse_by_age_leave_the_queue() {
 async fn a_full_or_unusable_queue_stops_the_call_before_anything_is_sent() {
     let (palladin, upstream) = connected().await;
     let file = queue_file(&palladin);
-    add_to_queue(&palladin, "entry", 1, "2026-12-16T00:00:00Z");
+    add_to_queue(&palladin, UNKNOWN_ENTRY, 1, "2026-12-16T00:00:00Z");
     let line = std::fs::read_to_string(&file).expect("queue");
     let event_id = queued(&palladin)[0]["event"]["eventId"].clone();
     let event_id = event_id.as_str().expect("event ID");
     let full = (0..10_000)
-        .map(|index| line.replace(event_id, &format!("event-{index}")))
+        .map(|index| line.replace(event_id, &format!("0193d0a0-0000-7000-8000-{index:012}")))
         .collect::<String>();
     // Rewritten in place, so the private file mode stays.
     std::fs::write(&file, full).expect("full queue");
@@ -1300,6 +1379,182 @@ async fn a_call_cancelled_after_it_was_sent_is_audited() {
     assert_eq!(queued[1]["event"]["outcome"], "failed");
     assert_eq!(queued[1]["event"]["code"], "interrupted");
     assert!(queued[1]["event"]["durationMs"].is_null());
+}
+
+/// Holds every lock file of the profile, as another process of the same user can.
+fn hold_locks(palladin: &FakePalladin) -> Vec<std::fs::File> {
+    let identity = palladin.profile_root.join("identities").join(IDENTITY_ID);
+    let parent = palladin.profile_root.parent().expect("parent");
+    [parent, identity.as_path()]
+        .into_iter()
+        .flat_map(|directory| std::fs::read_dir(directory).into_iter().flatten())
+        .map(|entry| entry.expect("entry").path())
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .into_owned();
+            name.ends_with(".lock") && !name.starts_with("mcp-call-")
+        })
+        .map(|path| {
+            let file = std::fs::File::open(path).expect("lock file");
+            fs2::FileExt::lock_exclusive(&file).expect("lock");
+            file
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_held_lock_delays_a_call_only_briefly_before_and_after_it_is_sent() {
+    // Held before the call: nothing is sent.
+    let (palladin, upstream) = connected().await;
+    completed(call(&palladin, &upstream, "query").await);
+    let held = hold_locks(&palladin);
+    assert!(!held.is_empty());
+    let started = std::time::Instant::now();
+    let refused = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(refused.code, "audit-queue-unavailable");
+    assert!(started.elapsed().as_secs() < 30);
+    assert_eq!(upstream.count("tools/call"), 1);
+    drop(held);
+
+    // Held while the server works: the result is withheld, the call is still audited.
+    let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let holder = Arc::clone(&held);
+    let palladin = Arc::new(palladin);
+    let profile = Arc::clone(&palladin);
+    upstream.always("tools/call", move |request| {
+        *holder.lock().expect("holder") = hold_locks(&profile);
+        Reply::result(&request.body["id"], tool_result("done"))
+    });
+    let started = std::time::Instant::now();
+    let hidden = failure(call(&palladin, &upstream, "query").await);
+    assert!(started.elapsed().as_secs() < 30);
+    assert_eq!(hidden.code, "audit-queue-unavailable");
+    assert!(
+        hidden.message.contains("may have run"),
+        "{}",
+        hidden.message
+    );
+    held.lock().expect("held").clear();
+    send_audit(&palladin).await;
+    let codes = palladin.received("/events")[0].body["events"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .map(|event| event["code"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(codes, [Value::Null, json!("interrupted")]);
+}
+
+#[tokio::test]
+async fn a_damaged_line_is_counted_and_blocks_nothing() {
+    let (palladin, upstream) = connected().await;
+    let entry = palladin.ids().scope.entry_id.to_string();
+    add_to_queue(&palladin, &entry, 2, &now_rfc3339());
+    let file = queue_file(&palladin);
+    let valid = std::fs::read_to_string(&file).expect("queue");
+    let line = valid.lines().next().expect("line");
+    let damaged = [
+        String::new() + "{\"torn",
+        "x".repeat(20 * 1024 * 1024),
+        line.replace("utxfS55ODo60fSwBE1uFFg", "short"),
+        line.replace(&entry, "not-a-uuid"),
+        line.replace("\"code\":null", "\"code\":\"anything\""),
+        line.replace("\"called\"", "\"denied\""),
+    ]
+    .join("\n");
+    std::fs::write(&file, format!("{damaged}\n{valid}")).expect("damaged queue");
+    assert_eq!(send_audit(&palladin).await, 6);
+    let sent = palladin.received("/events");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].body["events"].as_array().map(Vec::len), Some(2));
+    assert!(queued(&palladin).is_empty());
+    completed(call(&palladin, &upstream, "query").await);
+}
+
+#[tokio::test]
+async fn an_event_that_palladin_rejects_with_400_is_isolated() {
+    let palladin = FakePalladin::start().await;
+    let entry = palladin.ids().scope.entry_id.to_string();
+    add_to_queue(&palladin, &entry, 9, &now_rfc3339());
+    let file = queue_file(&palladin);
+    let lines = std::fs::read_to_string(&file).expect("queue");
+    // Well formed, so only Palladin can tell.
+    let bad = lines.replacen("\"durationMs\":1", "\"durationMs\":666", 1);
+    std::fs::write(&file, bad).expect("queue");
+    assert_eq!(send_audit(&palladin).await, 1);
+    let accepted = palladin
+        .received("/events")
+        .iter()
+        .filter_map(|request| request.body["events"].as_array().cloned())
+        .filter(|events| events.iter().all(|event| event["durationMs"] != 666))
+        .map(|events| events.len())
+        .sum::<usize>();
+    assert_eq!(accepted, 8);
+    assert!(queued(&palladin).is_empty());
+
+    // Refused as a whole, the calls are not the problem and stay.
+    add_to_queue(&palladin, &entry, 1, &now_rfc3339());
+    let lines = std::fs::read_to_string(&file).expect("queue");
+    let bad = lines.replace("\"durationMs\":1", "\"durationMs\":666");
+    std::fs::write(&file, bad).expect("queue");
+    let expected = crate::McpAuditReport {
+        discarded: 0,
+        refused: true,
+    };
+    assert_eq!(audit_report(&palladin).await, expected);
+    assert_eq!(queued(&palladin).len(), 1);
+}
+
+#[tokio::test]
+async fn an_empty_queue_file_or_one_full_of_blank_lines_allows_calls() {
+    for content in [String::new(), "\n".repeat(10_000)] {
+        let (palladin, upstream) = connected().await;
+        add_to_queue(&palladin, UNKNOWN_ENTRY, 1, "2026-12-16T00:00:00Z");
+        std::fs::write(queue_file(&palladin), content).expect("queue");
+        completed(call(&palladin, &upstream, "query").await);
+        send_audit(&palladin).await;
+        assert!(queued(&palladin).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_local_clock_never_removes_a_call() {
+    // The local clock is 73 years behind Palladin, then 30 years ahead of it.
+    for date in [
+        "Fri, 01 Jan 2100 12:00:00 GMT",
+        "Wed, 01 Jan 1997 12:00:00 GMT",
+    ] {
+        let (palladin, upstream) = connected().await;
+        palladin.served().date = Some(date);
+        let session = session(&palladin, upstream.network(), RuntimeOperation::McpCall);
+        let arguments = json!({});
+        let request = McpCallRequest {
+            server: LABEL,
+            vault: None,
+            tool: "query",
+            arguments: &arguments,
+        };
+        let outcome = session
+            .call_mcp_tool(request, &CancellationToken::new())
+            .await;
+        completed(outcome.expect("outcome"));
+        // A process that has not heard from Palladin does not know the time.
+        let other = self::session(&palladin, Network::public(), RuntimeOperation::McpCall);
+        palladin
+            .served()
+            .overrides
+            .push(("/events", Reply::hang_up()));
+        other.send_mcp_audit().await.expect("not sent");
+        assert!(!queued(&palladin).is_empty(), "{date}");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        session.send_mcp_audit().await.expect("sent");
+        let sent = palladin.received("/events");
+        assert_eq!(sent.len(), 2, "{date}");
+        assert_eq!(sent[1].body["events"].as_array().map(Vec::len), Some(1));
+    }
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -304,15 +304,19 @@ pub struct ApiClient {
     hostname: HeaderValue,
     signing: Option<SigningContext>,
     /// Palladin's clock minus the local one, from the `Date` of the latest response.
-    clock_offset_seconds: AtomicI64,
+    clock_offset_seconds: Mutex<Option<i64>>,
 }
 
 impl ApiClient {
-    /// The current time by Palladin's clock, as far as a response told it.
+    /// The current time by Palladin's clock, once a response told it.
     #[must_use]
-    pub fn now(&self) -> OffsetDateTime {
-        let offset = self.clock_offset_seconds.load(Ordering::Relaxed);
-        OffsetDateTime::now_utc().saturating_add(time::Duration::seconds(offset))
+    pub fn palladin_time(&self) -> Option<OffsetDateTime> {
+        let offset = *self
+            .clock_offset_seconds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let offset = time::Duration::seconds(offset?);
+        Some(OffsetDateTime::now_utc().saturating_add(offset))
     }
 
     pub fn encrypt_access_reason(
@@ -366,7 +370,7 @@ impl ApiClient {
             agent_key_identifier: agent_key_identifier.to_owned(),
             hostname,
             signing,
-            clock_offset_seconds: AtomicI64::new(0),
+            clock_offset_seconds: Mutex::new(None),
         })
     }
 
@@ -929,7 +933,10 @@ impl ApiClient {
                     if let Some(date) = response.headers().get(DATE).and_then(http_date) {
                         let offset =
                             date.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp();
-                        self.clock_offset_seconds.store(offset, Ordering::Relaxed);
+                        *self
+                            .clock_offset_seconds
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(offset);
                     }
                     return Ok(response);
                 }

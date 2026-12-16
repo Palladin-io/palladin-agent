@@ -21,6 +21,7 @@ use browser_pairing::{
     PendingBrowserPairingStateError,
 };
 pub use mcp::{McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure};
+pub use mcp_audit::McpAuditReport;
 pub use submission::{
     ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
     SubmissionRequestTarget, SubmissionResult, SubmissionSaved, SubmissionSecret,
@@ -7002,7 +7003,7 @@ pub enum RuntimeError {
     )]
     McpAuditQueueFull,
     #[error(
-        "the MCP audit queue (mcp-audit-queue.jsonl in this Agent's profile directory) cannot be used, so no tool result is shown"
+        "the MCP audit queue (mcp-audit-queue.jsonl in this Agent's profile directory) cannot be used, so nothing was sent"
     )]
     McpAuditQueueUnusable,
     #[error("Agent Submission verification failed: {0}")]

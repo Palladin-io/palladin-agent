@@ -7,17 +7,39 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use palladin_api::{ApiError, McpRejection, McpToolCallEvent, McpToolCallOutcome};
-use palladin_core::profiles::{McpCallLock, ProfileRepository};
+use palladin_core::profiles::{McpAuditLock, McpCallLock, ProfileRepository};
 use palladin_crypto::mcp_objects::McpEntryScope;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
 
 use crate::mcp::time_ordered_uuid;
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession, generate_opaque_id};
 
 const MAX_QUEUED_CALLS: usize = 10_000;
-const MAX_QUEUE_BYTES: usize = 16 * 1024 * 1024;
+/// Longer than any line this runtime writes.
+const MAX_LINE_BYTES: usize = 2048;
+/// How long a call may wait for another process that uses the queue.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+const DENIED_CODES: [&str; 3] = [
+    "outside-scope",
+    "catalog-approval-pending",
+    "secret-in-arguments",
+];
+const FAILED_CODES: [&str; 10] = [
+    "upstream-unauthorized",
+    "upstream-error",
+    "upstream-timeout",
+    "upstream-unreachable",
+    "upstream-redirect-rejected",
+    "upstream-response-too-large",
+    "upstream-input-required",
+    "protected-literal-detected",
+    "tool-error",
+    INTERRUPTED,
+];
 const MAX_BATCH: usize = 200;
 /// Palladin refuses older calls, so keeping them would only fill the queue.
 const MAX_AGE: time::Duration = time::Duration::days(30);
@@ -103,8 +125,47 @@ enum Claim {
     Send {
         /// At most [`MAX_BATCH`] calls for each server, oldest server first.
         batches: Vec<(String, String, Vec<McpToolCallEvent>)>,
-        expired: usize,
+        /// Damaged lines and calls that are too old, all removed from the queue.
+        discarded: usize,
     },
+}
+
+/// What happened to queued calls. The caller tells the user, so nothing disappears silently.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct McpAuditReport {
+    /// Damaged, too old, or refused by Palladin for good.
+    pub discarded: usize,
+    /// Palladin refused calls that stay in the queue.
+    pub refused: bool,
+}
+
+impl QueuedCall {
+    /// The format Palladin accepts. It validates a request as a whole, so one edited line would
+    /// take every other call of the request with it.
+    fn is_well_formed(&self) -> bool {
+        let event = &self.event;
+        let code_fits = match (event.outcome, event.code.as_deref()) {
+            (McpToolCallOutcome::Called, code) => code.is_none(),
+            (McpToolCallOutcome::Failed, Some(code)) => FAILED_CODES.contains(&code),
+            (McpToolCallOutcome::Denied, Some(code)) => DENIED_CODES.contains(&code),
+            (_, None) => false,
+        };
+        code_fits
+            && [
+                &self.vault_id,
+                &self.entry_id,
+                &event.event_id,
+                &event.grant_id,
+            ]
+            .iter()
+            .all(|id| Uuid::try_parse(id).is_ok_and(|uuid| !uuid.is_nil()))
+            && event.tool_ref.len() == 22
+            && URL_SAFE_NO_PAD
+                .decode(&event.tool_ref)
+                .is_ok_and(|reference| reference.len() == 16)
+            && event.runtime == "cli"
+            && OffsetDateTime::parse(&event.occurred_at, &Rfc3339).is_ok()
+    }
 }
 
 pub(crate) struct McpAuditQueue {
@@ -113,9 +174,28 @@ pub(crate) struct McpAuditQueue {
 }
 
 impl McpAuditQueue {
-    pub(crate) fn ensure_capacity(&self) -> Result<(), RuntimeError> {
-        let _lock = self.repository.acquire_transaction_lock()?;
-        if self.load()?.len() < MAX_QUEUED_CALLS {
+    /// Waits without blocking the thread and gives up after [`LOCK_TIMEOUT`], so a process that
+    /// keeps the lock can delay a call but not outlast its cancellation.
+    async fn lock(&self) -> Result<McpAuditLock, RuntimeError> {
+        let deadline = tokio::time::Instant::now() + LOCK_TIMEOUT;
+        loop {
+            let lock = self
+                .repository
+                .try_lock_mcp_audit(&self.identity_id)
+                .map_err(|_| RuntimeError::McpAuditQueueUnusable)?;
+            if let Some(lock) = lock {
+                return Ok(lock);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RuntimeError::McpAuditQueueUnusable);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    pub(crate) async fn ensure_capacity(&self) -> Result<(), RuntimeError> {
+        let _lock = self.lock().await?;
+        if self.load()?.0.len() < MAX_QUEUED_CALLS {
             Ok(())
         } else {
             Err(RuntimeError::McpAuditQueueFull)
@@ -123,9 +203,9 @@ impl McpAuditQueue {
     }
 
     /// Must be on disk before the call is sent.
-    pub(crate) fn write_intent(&self, record: &McpCallRecord) -> Result<(), RuntimeError> {
+    pub(crate) async fn write_intent(&self, record: &McpCallRecord) -> Result<(), RuntimeError> {
         let instance_id = generate_opaque_id()?;
-        let _lock = self.repository.acquire_transaction_lock()?;
+        let _lock = self.lock().await?;
         let running = self
             .repository
             .lock_mcp_call(&self.identity_id, &instance_id)
@@ -138,14 +218,14 @@ impl McpAuditQueue {
     }
 
     /// Replaces the intent, if the call had one.
-    pub(crate) fn finish(
+    pub(crate) async fn finish(
         &self,
         record: &McpCallRecord,
         outcome: McpToolCallOutcome,
         code: Option<&str>,
         duration_ms: Option<u32>,
     ) -> Result<(), RuntimeError> {
-        let _lock = self.repository.acquire_transaction_lock()?;
+        let _lock = self.lock().await?;
         let event = McpToolCallEvent {
             outcome,
             code: code.map(str::to_owned),
@@ -206,27 +286,34 @@ impl McpAuditQueue {
 
     /// Takes the right to send for [`SEND_INTERVAL`], so that parallel processes combine their
     /// calls instead of spending one request each.
-    fn claim(&self, now: OffsetDateTime) -> Result<Claim, RuntimeError> {
-        let _lock = self.repository.acquire_transaction_lock()?;
-        let mut calls = self.load()?;
-        if calls.is_empty() {
+    async fn claim(
+        &self,
+        now: OffsetDateTime,
+        palladin_time: Option<OffsetDateTime>,
+    ) -> Result<Claim, RuntimeError> {
+        let _lock = self.lock().await?;
+        let (mut calls, damaged) = self.load()?;
+        if calls.is_empty() && damaged == 0 {
             return Ok(Claim::Nothing);
         }
         if let Some(wait) = self.remaining_wait(now) {
             return Ok(Claim::Wait(wait));
         }
         self.settle(&mut calls)?;
-        let total = calls.len();
-        calls.retain(|call| {
-            OffsetDateTime::parse(&call.event.occurred_at, &Rfc3339)
-                .is_ok_and(|occurred_at| now - occurred_at <= MAX_AGE)
-        });
-        let expired = total - calls.len();
-        if expired > 0 {
+        let readable = calls.len();
+        // The local clock may be wrong by years, so it never decides that a call is too old.
+        if let Some(palladin_time) = palladin_time {
+            calls.retain(|call| {
+                OffsetDateTime::parse(&call.event.occurred_at, &Rfc3339)
+                    .is_ok_and(|occurred_at| palladin_time - occurred_at <= MAX_AGE)
+            });
+        }
+        let discarded = damaged + readable - calls.len();
+        if discarded > 0 {
             self.store(&calls)?;
         }
         calls.retain(|call| call.instance_id.is_none());
-        if calls.is_empty() && expired == 0 {
+        if calls.is_empty() && discarded == 0 {
             return Ok(Claim::Nothing);
         }
         let mut order = BTreeMap::new();
@@ -242,7 +329,7 @@ impl McpAuditQueue {
             }
         }
         self.postpone(now, SEND_INTERVAL)?;
-        Ok(Claim::Send { batches, expired })
+        Ok(Claim::Send { batches, discarded })
     }
 
     fn remaining_wait(&self, now: OffsetDateTime) -> Option<Duration> {
@@ -256,7 +343,7 @@ impl McpAuditQueue {
             .then(|| Duration::from_millis(wait.unsigned_abs()))
     }
 
-    /// The caller holds the transaction lock.
+    /// The caller holds the audit lock.
     fn postpone(&self, now: OffsetDateTime, delay: Duration) -> Result<(), RuntimeError> {
         let delay = i64::try_from(delay.as_millis()).unwrap_or(i64::MAX);
         let schedule = serde_json::to_vec(&Schedule {
@@ -268,46 +355,49 @@ impl McpAuditQueue {
             .map_err(|_| RuntimeError::McpAuditQueueUnusable)
     }
 
-    fn postpone_for_limiter(&self, seconds: u64) -> Result<(), RuntimeError> {
-        let _lock = self.repository.acquire_transaction_lock()?;
+    async fn postpone_for_limiter(&self, seconds: u64) -> Result<(), RuntimeError> {
+        let _lock = self.lock().await?;
         self.postpone(OffsetDateTime::now_utc(), Duration::from_secs(seconds))
     }
 
     /// Removes reported calls and keeps what other processes added meanwhile.
-    fn remove(&self, events: &[McpToolCallEvent]) -> Result<(), RuntimeError> {
+    async fn remove(&self, events: &[McpToolCallEvent]) -> Result<(), RuntimeError> {
         let reported = events
             .iter()
             .map(|event| event.event_id.as_str())
             .collect::<BTreeSet<_>>();
-        let _lock = self.repository.acquire_transaction_lock()?;
-        let mut remaining = self.load()?;
+        let _lock = self.lock().await?;
+        let (mut remaining, _) = self.load()?;
         remaining.retain(|call| !reported.contains(call.event.event_id.as_str()));
         self.store(&remaining)
     }
 
-    /// The queued calls in order, each once: a final event takes the place of its intent. A
-    /// line that does not parse was cut off or edited and cannot be reported.
-    fn load(&self) -> Result<Vec<QueuedCall>, RuntimeError> {
-        let lines = self
-            .repository
-            .load_mcp_audit_queue(&self.identity_id, MAX_QUEUE_BYTES)
-            .map_err(|_| RuntimeError::McpAuditQueueUnusable)?;
+    /// The queued calls in order, each once: a final event takes the place of its intent. Also
+    /// the number of lines that were cut off or edited and cannot be reported.
+    fn load(&self) -> Result<(Vec<QueuedCall>, usize), RuntimeError> {
         let mut calls = Vec::<QueuedCall>::new();
         let mut positions = BTreeMap::new();
-        for line in lines.split(|byte| *byte == b'\n') {
-            let Ok(call) = serde_json::from_slice::<QueuedCall>(line) else {
-                continue;
-            };
-            match positions.get(&call.event.event_id) {
-                Some(&position) if call.instance_id.is_none() => calls[position] = call,
-                Some(_) => {}
-                None => {
-                    positions.insert(call.event.event_id.clone(), calls.len());
-                    calls.push(call);
+        let mut damaged = 0;
+        self.repository
+            .read_mcp_audit_queue(&self.identity_id, MAX_LINE_BYTES, |line| {
+                let call = serde_json::from_slice::<QueuedCall>(line)
+                    .ok()
+                    .filter(QueuedCall::is_well_formed);
+                let Some(call) = call else {
+                    damaged += 1;
+                    return;
+                };
+                match positions.get(&call.event.event_id) {
+                    Some(&position) if call.instance_id.is_none() => calls[position] = call,
+                    Some(_) => {}
+                    None => {
+                        positions.insert(call.event.event_id.clone(), calls.len());
+                        calls.push(call);
+                    }
                 }
-            }
-        }
-        Ok(calls)
+            })
+            .map_err(|_| RuntimeError::McpAuditQueueUnusable)?;
+        Ok((calls, damaged))
     }
 
     fn store(&self, calls: &[QueuedCall]) -> Result<(), RuntimeError> {
@@ -335,10 +425,9 @@ impl RuntimeSession<'_> {
         })
     }
 
-    /// Sends queued tool calls, also those earlier commands could not send. Returns how many
-    /// Palladin will never accept. Whatever is not sent stays queued for the next command, so a
-    /// failure here never changes the outcome of a call.
-    pub async fn send_mcp_audit(&self) -> Result<usize, RuntimeError> {
+    /// Sends queued tool calls, also those earlier commands could not send. Whatever is not sent
+    /// stays queued for the next command, so a failure here never changes the outcome of a call.
+    pub async fn send_mcp_audit(&self) -> Result<McpAuditReport, RuntimeError> {
         if !matches!(
             self.operation,
             RuntimeOperation::McpCall | RuntimeOperation::McpRequest
@@ -346,46 +435,98 @@ impl RuntimeSession<'_> {
             return Err(RuntimeError::OperationAuthorizationMismatch);
         }
         self.ensure_authorized()?;
-        tokio::time::timeout(SEND_TIMEOUT, self.send_claimed_mcp_audit())
+        let mut report = McpAuditReport::default();
+        tokio::time::timeout(SEND_TIMEOUT, self.send_claimed_mcp_audit(&mut report))
             .await
-            .unwrap_or(Ok(0))
+            .unwrap_or(Ok(()))?;
+        Ok(report)
     }
 
-    async fn send_claimed_mcp_audit(&self) -> Result<usize, RuntimeError> {
+    async fn send_claimed_mcp_audit(
+        &self,
+        report: &mut McpAuditReport,
+    ) -> Result<(), RuntimeError> {
         let queue = self.mcp_audit_queue()?;
         let started = std::time::Instant::now();
-        let (batches, mut rejected) = loop {
-            match queue.claim(OffsetDateTime::now_utc())? {
-                Claim::Nothing => return Ok(0),
-                Claim::Send { batches, expired } => break (batches, expired),
+        let batches = loop {
+            let claim = queue
+                .claim(OffsetDateTime::now_utc(), self.api.palladin_time())
+                .await?;
+            match claim {
+                Claim::Nothing => return Ok(()),
+                Claim::Send { batches, discarded } => {
+                    report.discarded += discarded;
+                    break batches;
+                }
                 // Another process is sending and may take these calls along.
                 Claim::Wait(wait) if started.elapsed() + wait <= SEND_INTERVAL => {
                     tokio::time::sleep(wait).await;
                 }
-                Claim::Wait(_) => return Ok(0),
+                Claim::Wait(_) => return Ok(()),
             }
         };
         for (vault_id, entry_id, events) in batches {
+            if !self
+                .send_mcp_audit_batch(&queue, &vault_id, &entry_id, events, report)
+                .await?
+            {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns whether another batch may follow. Palladin answers 400 for a whole request, so
+    /// the batch is halved until the bad call stands alone. That call is dropped only when
+    /// others of the batch were accepted: if Palladin refuses all of them, they are not the
+    /// problem and stay queued.
+    async fn send_mcp_audit_batch(
+        &self,
+        queue: &McpAuditQueue,
+        vault_id: &str,
+        entry_id: &str,
+        events: Vec<McpToolCallEvent>,
+        report: &mut McpAuditReport,
+    ) -> Result<bool, RuntimeError> {
+        let mut open = vec![events];
+        let mut unacceptable = Vec::new();
+        let mut accepted = false;
+        while let Some(mut events) = open.pop() {
             let reported = self
                 .api
-                .report_mcp_tool_calls(&vault_id, &entry_id, &events)
+                .report_mcp_tool_calls(vault_id, entry_id, &events)
                 .await;
             match reported {
                 Ok(refused) => {
-                    queue.remove(&events)?;
-                    rejected += refused.len();
+                    queue.remove(&events).await?;
+                    report.discarded += refused.len();
+                    accepted = true;
                 }
+                Err(ApiError::Http(400)) if events.len() > 1 => {
+                    open.push(events.split_off(events.len() / 2));
+                    open.push(events);
+                }
+                Err(ApiError::Http(400)) => unacceptable.extend(events),
                 Err(ApiError::McpRejected(McpRejection::RateLimited {
                     retry_after_seconds,
                 })) => {
-                    queue.postpone_for_limiter(retry_after_seconds)?;
-                    break;
+                    queue.postpone_for_limiter(retry_after_seconds).await?;
+                    return Ok(false);
                 }
-                Err(ApiError::Transport) => break,
+                Err(ApiError::Transport) => return Ok(false),
                 // A server this Agent lost for now must not hold back the others.
-                Err(_) => {}
+                Err(_) => {
+                    report.refused = true;
+                    return Ok(true);
+                }
             }
         }
-        Ok(rejected)
+        if accepted && !unacceptable.is_empty() {
+            queue.remove(&unacceptable).await?;
+            report.discarded += unacceptable.len();
+        } else if !unacceptable.is_empty() {
+            report.refused = true;
+        }
+        Ok(true)
     }
 }

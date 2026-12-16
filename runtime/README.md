@@ -228,7 +228,10 @@ Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` i
 directory before its result is shown. An intent is written and synced before the call is sent; if
 that fails, nothing is sent. When a process ends without the final event, the next MCP command
 reports the call as `interrupted`, which means that the result is unknown. A running call is
-recognised by the system lock on `mcp-call-<instance>.lock`, not by age or process ID. The file holds IDs, the keyed tool reference, the outcome and
+recognised by the system lock on `mcp-call-<instance>.lock`, not by age or process ID. A damaged
+line, or a call that Palladin refuses for good, is removed and counted on standard error, so it
+cannot hold back the others. No call waits longer than two seconds for another process that uses
+the queue. The file holds IDs, the keyed tool reference, the outcome and
 the time; never a tool name, argument or result. All processes of the profile share it and send it
 to the Palladin audit log after a command. With 10,000 unsent calls new calls are refused. The
 owner of the machine can still delete the file.

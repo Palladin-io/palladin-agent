@@ -177,6 +177,7 @@ struct McpTarget {
 /// Revisions only grow. A lower one in the same process is a rollback by the server.
 #[derive(Clone, Copy)]
 struct Revisions {
+    mcp: u64,
     package: u64,
     state: u64,
     policy: u64,
@@ -184,7 +185,10 @@ struct Revisions {
 
 impl Revisions {
     const fn went_back_from(self, earlier: Self) -> bool {
-        self.package < earlier.package || self.state < earlier.state || self.policy < earlier.policy
+        self.mcp < earlier.mcp
+            || self.package < earlier.package
+            || self.state < earlier.state
+            || self.policy < earlier.policy
     }
 }
 
@@ -227,6 +231,10 @@ impl ProtectedLiterals {
                 .map(|literal| SecretString::from(literal.to_owned()))
                 .collect(),
         )
+    }
+
+    fn add(&mut self, others: &Self) {
+        self.0.extend(others.0.iter().cloned());
     }
 
     /// Looks at decoded strings, which JSON escapes cannot hide, and at the serialized form,
@@ -362,7 +370,7 @@ impl RuntimeSession<'_> {
         cancellation: &CancellationToken,
     ) -> Result<Value, Stop> {
         let audit = self.mcp_audit_queue()?;
-        audit.ensure_capacity()?;
+        audit.ensure_capacity().await?;
         let (target, access) = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled.into()),
@@ -376,7 +384,7 @@ impl RuntimeSession<'_> {
             &target.scope,
             access.grant_id.clone(),
             access.references.tool_ref(request.tool)?,
-            self.api.now(),
+            self.palladin_time(),
         )?;
         let in_flight = AtomicBool::new(false);
         let call = AuditedCall {
@@ -394,7 +402,18 @@ impl RuntimeSession<'_> {
         if let Some((outcome, code)) = audited_outcome(&result, record.has_intent(), unanswered) {
             let duration = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             let known = outcome != McpToolCallOutcome::Denied && code != Some(INTERRUPTED);
-            audit.finish(&record, outcome, code, known.then_some(duration))?;
+            audit
+                .finish(&record, outcome, code, known.then_some(duration))
+                .await
+                .map_err(|error| match record.has_intent() {
+                    // The intent stays and is reported as interrupted.
+                    true => McpFailure::new(
+                        "audit-queue-unavailable",
+                        "the result is withheld because the audit queue could not be written; the call may have run",
+                    )
+                    .into(),
+                    false => Stop::from(error),
+                })?;
         }
         match result {
             Err(Stop::Unauthorized) if access.reconnect_required => {
@@ -430,11 +449,13 @@ impl RuntimeSession<'_> {
         }
         // Another runtime may have refreshed the token since this one was read. Only a different
         // credential is worth the single repetition the contract allows.
-        let renewed = self.open_mcp_access(target, Some(access.revisions)).await?;
+        let mut renewed = self.open_mcp_access(target, Some(access.revisions)).await?;
         // Another grant would need its own use and audit event.
         if renewed.grant_id != access.grant_id || renewed.same_credential(access) {
             return Ok(first?);
         }
+        // The server knows the previous credential too and could return it now.
+        renewed.protected.add(&access.protected);
         Ok(self.call_upstream(target, &renewed, request, call).await?)
     }
 
@@ -566,7 +587,7 @@ impl RuntimeSession<'_> {
             target,
             &response,
             package_revision,
-            self.api.now(),
+            self.palladin_time(),
             &Connection {
                 content: payload,
                 grant_scope: payload["scope"].clone(),
@@ -669,7 +690,7 @@ impl RuntimeSession<'_> {
             target,
             &response,
             0,
-            self.api.now(),
+            self.palladin_time(),
             &Connection {
                 content,
                 grant_scope: serde_json::json!({ "kind": "all" }),
@@ -684,6 +705,13 @@ impl RuntimeSession<'_> {
                 policy_key: &policy_key,
             },
         )
+    }
+
+    /// Palladin's clock, or the local one before the first response.
+    fn palladin_time(&self) -> OffsetDateTime {
+        self.api
+            .palladin_time()
+            .unwrap_or_else(OffsetDateTime::now_utc)
     }
 
     fn mcp_agent_id(&self) -> Result<Uuid, RuntimeError> {
@@ -718,7 +746,10 @@ impl RuntimeSession<'_> {
             .into());
         }
         let mut upstream = access.connect(&self.mcp_network)?;
-        let tools = upstream.list_tools().await?;
+        let tools = upstream
+            .list_tools()
+            .await
+            .map_err(|error| access.upstream_failure(error))?;
         let tool = tools
             .iter()
             .find(|tool| tool.name() == request.tool && access.covers(tool))
@@ -741,7 +772,10 @@ impl RuntimeSession<'_> {
         }
         // The repetition after a 401 belongs to the same intent.
         if !call.record.has_intent() {
-            call.audit.write_intent(call.record).map_err(Stop::from)?;
+            call.audit
+                .write_intent(call.record)
+                .await
+                .map_err(Stop::from)?;
         }
         call.in_flight.store(true, Ordering::Relaxed);
         let result = upstream.call_tool(tool, request.arguments).await;
@@ -913,6 +947,7 @@ impl McpAccess {
             grant_id: response.grant_id.clone(),
             counts_uses: response.query_limit.is_some(),
             revisions: Revisions {
+                mcp: revision(Some(&response.mcp_revision))?,
                 package: package_revision,
                 state: state_revision,
                 policy: policy_revision,
@@ -979,25 +1014,31 @@ impl McpAccess {
 
     /// Server text leaves this process only after the scan.
     fn release(&self, result: Result<Value, UpstreamError>) -> Result<Value, CallError> {
-        let withheld = || {
-            McpFailure::new(
-                "protected-literal-detected",
-                "the result contains a secret of this MCP server and was withheld",
-            )
-        };
         match result {
-            Ok(result) if self.protected.occur_in(&result) => Err(withheld().into()),
+            Ok(result) if self.protected.occur_in(&result) => Err(Self::withheld().into()),
             Ok(result) => Ok(result),
-            Err(UpstreamError::Rpc { message, .. }) if self.protected.occur_in_text(&message) => {
-                Err(withheld().into())
-            }
-            Err(UpstreamError::Rpc { code, message }) => Err(McpFailure::new(
-                "upstream-error",
-                format!("the MCP server returned error {code}: {message}"),
-            )
-            .into()),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(self.upstream_failure(error)),
         }
+    }
+
+    /// Scans the text exactly as it will be shown, with the error code the server chose.
+    fn upstream_failure(&self, error: UpstreamError) -> CallError {
+        let UpstreamError::Rpc { code, message } = error else {
+            return error.into();
+        };
+        let shown = format!("the MCP server returned error {code}: {message}");
+        if self.protected.occur_in_text(&shown) {
+            Self::withheld().into()
+        } else {
+            McpFailure::new("upstream-error", shown).into()
+        }
+    }
+
+    fn withheld() -> McpFailure {
+        McpFailure::new(
+            "protected-literal-detected",
+            "the answer contains a secret of this MCP server and was withheld",
+        )
     }
 }
 

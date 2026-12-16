@@ -283,6 +283,22 @@ fn mcp_results_keep_text_and_lose_terminal_sequences() {
 }
 
 #[test]
+fn mcp_json_hides_no_control_or_direction_character() {
+    let hostile = "a\u{9b}2J\u{7f}\u{202e}\u{200b}\u{feff}b";
+    let result = serde_json::json!({ "content": [{ "type": "text", "text": hostile }] });
+    let json = render_mcp_result(&result, true).stdout;
+    assert!(
+        json.chars().all(|character| character == '\n'
+            || palladin_core::terminal::is_safe_terminal_text(&character.to_string())),
+        "{json:?}"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).expect("JSON"),
+        result
+    );
+}
+
+#[test]
 fn mcp_failures_name_their_code_on_standard_error() {
     for (code, exit_code) in [
         ("not-granted", 77),
