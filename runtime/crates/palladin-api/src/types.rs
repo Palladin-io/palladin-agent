@@ -18,6 +18,9 @@ pub struct EntrySearchItem {
     pub entry_id: String,
     pub vault_id: String,
     pub label: String,
+    /// The Entry has a type added after this runtime; only its name is known.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unsupported_entry_type: bool,
     pub url_domain: Option<String>,
     pub description: Option<String>,
     #[serde(default)]

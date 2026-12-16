@@ -40,9 +40,11 @@ the Agent's X25519 identity, and written atomically. Its digest and sequence are
 bound into the signed profile plus the protected secure-store checkpoint, so a
 copied, modified, or rolled-back cache is rejected. `search` loads this cache,
 performs the required snapshot or delta synchronization, and publishes a cloned
-index only after every Vault and the signed checkpoint commit succeed. `inject`
-and `exec` do not synchronize Discovery; credential delivery is fetched and
-validated fresh for every operation.
+index only after every Vault and the signed checkpoint commit succeed. `get`,
+`inject` and `exec` synchronize Discovery before an access request only when the
+call carries a reason and the Entry is missing from the local index, and keep the
+result in memory; credential delivery is fetched and validated fresh for every
+operation.
 
 Snapshot or delta `409 { "outcome": "sync-state-changed" }` responses discard
 the complete working attempt. The runtime repeats the operation from a fresh
@@ -50,6 +52,13 @@ manifest authorization read at most three times with bounded linear backoff.
 Other conflicts are not retried, retry exhaustion fails closed, and response
 bodies, ciphertext, credentials, and private identity material are never added
 to errors or diagnostics.
+
+### Entry types added after this release
+
+Search lists such an Entry by name only, with `unsupportedEntryType: true`, whatever
+capabilities or fields the new type publishes; these are neither returned nor cached.
+`get`, `exec` and `inject` refuse it with an update message before requesting access.
+An upgraded runtime that supports the type fetches the Vault again.
 
 ### Federated sign-in alternatives
 
