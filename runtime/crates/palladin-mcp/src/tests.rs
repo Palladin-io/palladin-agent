@@ -94,9 +94,23 @@ use super::{
     McpServersInput, McpToolsInput, PairAgentInput, PalladinMcpServer, ProtocolBridgeState,
     ReportStaleInput, ScriptExecToolResult, SearchInput, ToolOutcome, access_name,
     collect_batch_response, load_tools, parse_input, prepare_incoming_message, pretty_result,
-    serve_io, validate_exec, validate_get, validate_inject, validate_pair_agent, validate_search,
-    wait_options,
+    serve_until, validate_exec, validate_get, validate_inject, validate_pair_agent,
+    validate_search, wait_options,
 };
+
+/// Serves until the client leaves.
+async fn serve_io<A, R, W>(
+    server: PalladinMcpServer<A>,
+    reader: R,
+    writer: W,
+) -> Result<(), super::McpServeError>
+where
+    A: McpApplication,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_until(server, CancellationToken::new(), reader, writer).await
+}
 
 #[derive(Clone, Default)]
 struct FakeApplication {
@@ -1764,4 +1778,103 @@ fn only_palladin_writes_its_mark() {
     };
     let text = ToolOutcome::mcp_failure(&failure).text;
     assert_eq!(text, "[Palladin] synthetic (not-granted)");
+}
+
+/// A tool that runs until it is cancelled, and a sign-in that still has to be saved.
+#[derive(Clone, Default)]
+struct BusyApplication {
+    steps: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    started: Arc<Notify>,
+}
+
+impl McpApplication for BusyApplication {
+    fn search<'a>(
+        &'a self,
+        _input: SearchInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.started.notify_one();
+            cancellation.cancelled().await;
+            // A call still has to write its audit event.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.steps.lock().expect("steps").push("tool ended");
+            ToolOutcome::error("cancelled")
+        })
+    }
+
+    fn get<'a>(&'a self, _: GetInput, _: CancellationToken) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::success("unused") })
+    }
+
+    fn report_stale<'a>(
+        &'a self,
+        _: ReportStaleInput,
+        _: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::success("unused") })
+    }
+
+    fn maintain(
+        &self,
+        stop: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            stop.cancelled().await;
+            self.steps.lock().expect("steps").push("audit sent");
+        })
+    }
+
+    fn finish(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            // Longer than the grace for tools would allow in a real save.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.steps.lock().expect("steps").push("sign-in saved");
+        })
+    }
+}
+
+#[tokio::test]
+async fn stopping_cancels_tools_then_sends_the_audit_then_saves_sign_ins() {
+    // `rmcp` cancels single requests by itself, but knows nothing about a batch.
+    for (signal, batch) in [(true, false), (false, false), (true, true), (false, true)] {
+        let application = BusyApplication::default();
+        let server = PalladinMcpServer::new(application.clone()).expect("server");
+        let stop = CancellationToken::new();
+        let (client, transport) = tokio::io::duplex(128 * 1024);
+        let (read, write) = tokio::io::split(transport);
+        let task = tokio::spawn(serve_until(server, stop.clone(), read, write));
+        let (read, mut write) = tokio::io::split(client);
+        let mut read = BufReader::new(read);
+        let hello = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" },
+            },
+        });
+        send(&mut write, &hello).await;
+        receive(&mut read).await;
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        send(&mut write, &initialized).await;
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "search_entries",
+                "arguments": { "profile": "first", "query": "fixture" },
+            },
+        });
+        send(&mut write, &if batch { json!([call]) } else { call }).await;
+        application.started.notified().await;
+        if signal {
+            stop.cancel();
+        } else {
+            write.shutdown().await.expect("shutdown");
+            drop((read, write));
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(10), task).await;
+        let _ = ended.expect("in time").expect("server task");
+        assert_eq!(
+            *application.steps.lock().expect("steps"),
+            ["tool ended", "audit sent", "sign-in saved"]
+        );
+    }
 }

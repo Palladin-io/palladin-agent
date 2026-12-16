@@ -985,6 +985,24 @@
       }
     },
     {
+      "name": "schema-of-125000-elements",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"inputSchema\":{\"enum\":[@@fill@@0]}},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "x",
+          "good"
+        ],
+        "skippedToolCount": 0
+      },
+      "fill": {
+        "marker": "@@fill@@",
+        "text": "0,",
+        "count": 124999
+      }
+    },
+    {
       "name": "ignored-members-do-not-count",
       "messages": [
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"_meta\":\"@@fill@@\",\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"

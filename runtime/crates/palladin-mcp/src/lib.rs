@@ -898,6 +898,8 @@ pub struct PalladinMcpServer<A: McpApplication> {
     secret_limit: Arc<Semaphore>,
     batch_cancellations: BatchCancellations,
     next_internal_request_id: Arc<AtomicU64>,
+    /// Ends the running tools with the process.
+    stopping: CancellationToken,
 }
 
 impl<A: McpApplication> PalladinMcpServer<A> {
@@ -910,6 +912,7 @@ impl<A: McpApplication> PalladinMcpServer<A> {
             secret_limit: Arc::new(Semaphore::new(MAX_PARALLEL_SECRET_OPERATIONS)),
             batch_cancellations: Arc::new(Mutex::new(HashMap::new())),
             next_internal_request_id: Arc::new(AtomicU64::new(0)),
+            stopping: CancellationToken::new(),
         })
     }
 
@@ -947,7 +950,8 @@ impl<A: McpApplication> PalladinMcpServer<A> {
                 None,
             ));
         }
-        let cancellation = request_cancellation(&self.batch_cancellations, &context);
+        let request_ended = request_cancellation(&self.batch_cancellations, &context);
+        let cancellation = either(request_ended, &self.stopping);
         let outcome = match request.name.as_ref() {
             "list_browser_sessions" => {
                 let input = parse_input::<BrowserSessionsInput>(arguments)?;
@@ -1080,14 +1084,18 @@ impl<A: McpApplication> ServerHandler for PalladinMcpServer<A> {
     }
 }
 
+/// Serves until the client closes the connection or `stop` is cancelled. Running tools are then
+/// cancelled, and renewed sign-ins are saved before this returns.
 pub async fn serve_stdio<A: McpApplication>(
     server: PalladinMcpServer<A>,
+    stop: CancellationToken,
 ) -> Result<(), McpServeError> {
-    serve_io(server, tokio::io::stdin(), tokio::io::stdout()).await
+    serve_until(server, stop, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
-async fn serve_io<A, R, W>(
+async fn serve_until<A, R, W>(
     server: PalladinMcpServer<A>,
+    stop: CancellationToken,
     reader: R,
     writer: W,
 ) -> Result<(), McpServeError>
@@ -1101,14 +1109,22 @@ where
         server.next_internal_request_id.clone(),
     );
     let application = Arc::clone(&server.application);
-    let stop = CancellationToken::new();
+    let (stopping, running) = (server.stopping.clone(), Arc::clone(&server.global_limit));
+    let maintained = CancellationToken::new();
     let maintenance = {
-        let stop = stop.clone();
+        let maintained = maintained.clone();
         let application = Arc::clone(&application);
-        tokio::spawn(async move { application.maintain(stop).await })
+        tokio::spawn(async move { application.maintain(maintained).await })
     };
-    let served = serve_bridged(server, state, reader, writer, |_| {}).await;
-    stop.cancel();
+    let served = tokio::select! {
+        served = serve_bridged(server, state, reader, writer, |_| {}) => served,
+        () = stop.cancelled() => Ok(()),
+    };
+    stopping.cancel();
+    // Every permit back means that no tool runs. Only then are all audit events written.
+    let parallel = u32::try_from(MAX_PARALLEL_REQUESTS).unwrap_or(u32::MAX);
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, running.acquire_many(parallel)).await;
+    maintained.cancel();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, maintenance).await;
     application.finish().await;
     served
@@ -1602,6 +1618,21 @@ fn complete_batch_item(
     }
     let batch = state.pending_batches.remove(&batch_id)?;
     (!batch.responses.is_empty()).then_some(Value::Array(batch.responses))
+}
+
+/// Ends with the client's request or with this process.
+fn either(request: CancellationToken, stopping: &CancellationToken) -> CancellationToken {
+    let both = stopping.child_token();
+    let cancelled = both.clone();
+    let finished = both.clone().drop_guard();
+    tokio::spawn(async move {
+        let _finished = finished;
+        tokio::select! {
+            () = request.cancelled() => {}
+            () = cancelled.cancelled() => {}
+        }
+    });
+    both
 }
 
 fn request_cancellation(

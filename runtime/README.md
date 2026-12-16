@@ -232,8 +232,8 @@ inside the encrypted reason, so Palladin does not see them.
 - An access token with less than five minutes or a fifth of its life left, or one that the server
   rejected, is renewed. The refresh token is sent under a lease of the Palladin server, only to
   the token endpoint in the metadata of the configured issuer, and by a task that a cancelled call
-  cannot stop. New tokens are used at once and saved for up to ten minutes; the process does not
-  end before that unless it is interrupted. A crash in between loses the sign-in.
+  cannot stop. New tokens are used at once and saved for up to ten minutes; a process that is told to
+  stop waits for that, unless it is interrupted once more. A crash in between loses the sign-in.
 - When the answer of the provider is lost, the old access token is used for as long as it works.
   Then the same refresh token is sent once more, at the earliest after 30 seconds. Only an answer
   of the provider, or a second loss, reports that a member must reconnect the server.

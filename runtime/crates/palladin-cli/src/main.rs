@@ -896,7 +896,10 @@ async fn mcp(
                 Some(profile) => server.with_authorized_profile(profile),
                 None => server,
             };
-            match palladin_mcp::serve_stdio(server).await {
+            let stop = signal_cancellation_token();
+            match palladin_mcp::serve_stdio(server, stop.clone()).await {
+                // Returning would wait for a read of standard input that only the client can end.
+                Ok(()) if stop.is_cancelled() => std::process::exit(0),
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => fail(&error.to_string()),
             }

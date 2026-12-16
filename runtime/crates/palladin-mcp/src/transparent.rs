@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 use crate::unsent::UnsentCalls;
 use crate::{
     BatchCancellations, MAX_PARALLEL_REQUESTS, McpServeError, ProtocolBridgeState, SHUTDOWN_GRACE,
-    ToolOutcome, finish_renewals, keep_alive_regularly, request_cancellation, runtime_failure,
-    serve_bridged,
+    ToolOutcome, either, finish_renewals, keep_alive_regularly, request_cancellation,
+    runtime_failure, serve_bridged,
 };
 
 const TOOLS_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -170,20 +170,9 @@ impl<T: ServedTools> Service<RoleServer> for TransparentServer<T> {
 }
 
 impl<T> TransparentServer<T> {
-    /// Ends with the client's request or with this process.
     fn cancellation(&self, context: &RequestContext<RoleServer>) -> CancellationToken {
         let request = request_cancellation(&self.batch_cancellations, context);
-        let both = self.shared.stopping.child_token();
-        let cancelled = both.clone();
-        let finished = both.clone().drop_guard();
-        tokio::spawn(async move {
-            let _finished = finished;
-            tokio::select! {
-                () = request.cancelled() => {}
-                () = cancelled.cancelled() => {}
-            }
-        });
-        both
+        either(request, &self.shared.stopping)
     }
 }
 

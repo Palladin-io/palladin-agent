@@ -22,11 +22,19 @@ fn palladin(home: &std::path::Path, arguments: &[&str]) -> Command {
 
 #[test]
 fn a_termination_signal_ends_the_server_while_its_client_is_connected() {
+    for arguments in [
+        vec![
+            "--id", "missing", "mcp", "serve", "--entry", ENTRY, "--vault", VAULT,
+        ],
+        vec!["mcp", "serve"],
+    ] {
+        ends_with_a_signal(&arguments);
+    }
+}
+
+fn ends_with_a_signal(arguments: &[&str]) {
     let home = tempfile::tempdir().expect("home");
-    let arguments = [
-        "--id", "missing", "mcp", "serve", "--entry", ENTRY, "--vault", VAULT,
-    ];
-    let mut child = palladin(home.path(), &arguments).spawn().expect("spawn");
+    let mut child = palladin(home.path(), arguments).spawn().expect("spawn");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
     let mut ask = |message: serde_json::Value| {
@@ -41,10 +49,7 @@ fn a_termination_signal_ends_the_server_while_its_client_is_connected() {
             "clientInfo": { "name": "test", "version": "1" },
         },
     }));
-    assert_eq!(
-        hello["result"]["capabilities"]["tools"]["listChanged"],
-        true
-    );
+    assert!(hello["result"]["capabilities"]["tools"].is_object());
     let pong = ask(serde_json::json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }));
     assert_eq!(pong["result"], serde_json::json!({}));
 
