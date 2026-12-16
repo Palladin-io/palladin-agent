@@ -1,18 +1,20 @@
 #![cfg(unix)]
 //! `palladin mcp serve --entry` as an MCP client starts it.
 
+mod support;
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use support::Sandbox;
+
 const ENTRY: &str = "5a000000-0000-4000-8000-000000000003";
 const VAULT: &str = "5a000000-0000-4000-8000-000000000002";
 
-fn palladin(home: &std::path::Path, arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_palladin"));
+fn palladin(home: &Sandbox, arguments: &[&str]) -> Command {
+    let mut command = home.command();
     command
-        .env_clear()
-        .env("HOME", home)
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -33,8 +35,8 @@ fn a_termination_signal_ends_the_server_while_its_client_is_connected() {
 }
 
 fn ends_with_a_signal(arguments: &[&str]) {
-    let home = tempfile::tempdir().expect("home");
-    let mut child = palladin(home.path(), arguments).spawn().expect("spawn");
+    let home = Sandbox::new();
+    let mut child = palladin(&home, arguments).spawn().expect("spawn");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut stdout = BufReader::new(child.stdout.take().expect("stdout"));
     let mut ask = |message: serde_json::Value| {
@@ -74,7 +76,7 @@ fn ends_with_a_signal(arguments: &[&str]) {
 
 #[test]
 fn the_transparent_server_needs_a_profile_and_both_ids() {
-    let home = tempfile::tempdir().expect("home");
+    let home = Sandbox::new();
     for (arguments, message) in [
         (
             vec!["mcp", "serve", "--entry", ENTRY, "--vault", VAULT],
@@ -97,7 +99,7 @@ fn the_transparent_server_needs_a_profile_and_both_ids() {
         // Without --entry every tool call names its profile.
         (vec!["--id", "a", "mcp", "serve"], "Remove --id"),
     ] {
-        let child = palladin(home.path(), &arguments).spawn().expect("spawn");
+        let child = palladin(&home, &arguments).spawn().expect("spawn");
         let output = child.wait_with_output().expect("output");
         assert!(!output.status.success(), "{arguments:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);

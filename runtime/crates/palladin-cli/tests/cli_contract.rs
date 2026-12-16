@@ -1,5 +1,6 @@
+mod support;
+
 use std::collections::BTreeMap;
-use std::process::Command;
 
 use clap::Parser;
 use palladin_api::{
@@ -18,6 +19,8 @@ use palladin_core::public_store::{PUBLIC_SCHEMA_VERSION, PublicAgentEntry, Publi
 use palladin_credential::access::{access_message, exit_code_for_access};
 use palladin_runtime::McpFailure;
 use serde::Deserialize;
+
+use support::Sandbox;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -464,8 +467,8 @@ fn disconnect_purge_requires_an_explicit_two_flag_acknowledgement() {
 #[test]
 fn frozen_process_outputs_keep_stdout_stderr_and_exit_codes_distinct() {
     for case in contract().process_cases {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-            .env_clear()
+        let output = Sandbox::new()
+            .command()
             .envs(&case.environment)
             .args(&case.argv)
             .output()
@@ -774,8 +777,8 @@ fn api_key_canary_is_rejected_anywhere_in_argv_without_echo() {
         format!("key={canary}"),
         format!("prefix-{canary}-suffix"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-            .env_clear()
+        let output = Sandbox::new()
+            .command()
             .args(["connect", &argument])
             .output()
             .expect("run canary case");
@@ -795,8 +798,8 @@ fn clap_never_receives_terminal_control_or_bidi_arguments() {
         "unknown\u{1b}[31mred",
         "unknown\u{202e}spoofed",
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-            .env_clear()
+        let output = Sandbox::new()
+            .command()
             .arg(argument)
             .output()
             .expect("run terminal canary");
@@ -814,8 +817,8 @@ fn clap_never_receives_terminal_control_or_bidi_arguments() {
 
 #[test]
 fn connect_word_inside_another_command_does_not_trigger_the_id_deprecation() {
-    let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-        .env_clear()
+    let output = Sandbox::new()
+        .command()
         .args(["search", "connect", "--id", "build", "--help"])
         .output()
         .expect("run search help");
@@ -866,7 +869,8 @@ fn submitted_flow_origin_change_has_neutral_success_exit_without_auth_claim() {
 #[test]
 fn browser_native_host_rejects_a_non_chrome_parent() {
     for origin in palladin_cli::browser::CHROME_EXTENSION_ORIGINS {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
+        let output = Sandbox::unchecked()
+            .command()
             .arg(origin)
             .output()
             .expect("native host process");
