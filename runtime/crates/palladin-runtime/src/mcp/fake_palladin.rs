@@ -60,6 +60,7 @@ pub(super) struct Served {
     /// Sent as the `Date` header of every response.
     pub date: Option<&'static str>,
     pub refused_events: usize,
+    pub connection_state: &'static str,
 }
 
 pub(super) struct FakePalladin {
@@ -247,6 +248,7 @@ impl FakePalladin {
             requests: Vec::new(),
             date: None,
             refused_events: 0,
+            connection_state: "connected",
         }));
         let (state, route_ids) = (Arc::clone(&served), ids.clone());
         let address = serve_plain(move |request| {
@@ -419,7 +421,7 @@ impl Served {
             "packageRevision": package.as_ref().map(|package| package.package_revision.clone()),
             "recheckAfter": "2026-12-16T12:05:00Z",
             "offlineUntil": "2026-12-16T13:00:00Z",
-            "connectionState": "connected",
+            "connectionState": self.connection_state,
             "stateRevision": token_state.as_ref().map(|_| self.state_revision.to_string()),
             "tokenState": token_state,
             "policyRevision": "2",

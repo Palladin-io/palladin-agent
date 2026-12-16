@@ -66,6 +66,14 @@ pub enum McpAuthorizationSource {
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub enum McpConnectionState {
+    Connected,
+    ReconnectRecommended,
+    ReconnectRequired,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub enum McpEntryDeliveryPolicy {
     Standard,
     CallOnly,
@@ -92,6 +100,8 @@ pub struct McpAccessResponse {
     pub query_limit: Option<u32>,
     pub mcp_revision: String,
     pub package_revision: Option<String>,
+    /// Information only: a stored token may still work in every state.
+    pub connection_state: McpConnectionState,
     pub state_revision: Option<String>,
     pub token_state: Option<McpObjectEnvelope>,
     pub policy_revision: String,

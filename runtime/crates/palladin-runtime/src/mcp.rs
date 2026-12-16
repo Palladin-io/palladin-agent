@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use palladin_api::{
-    ApiError, CredentialAccess, McpAccessResponse, McpAuthorizationSource, McpEntryDeliveryPolicy,
-    McpRejection, McpToolCallOutcome,
+    ApiError, CredentialAccess, McpAccessResponse, McpAuthorizationSource, McpConnectionState,
+    McpEntryDeliveryPolicy, McpRejection, McpToolCallOutcome,
 };
 use palladin_core::public_store::PublicVaultTrustAnchor;
 use palladin_credential::wait::{
@@ -25,6 +25,7 @@ use palladin_crypto::{
 use palladin_mcp_upstream::{ListedTool, UpstreamClient, UpstreamError};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::Value;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -92,11 +93,20 @@ impl McpFailure {
             "the access material of this MCP server is invalid or out of date; nothing was sent",
         )
     }
+
+    fn reconnect_required() -> Self {
+        Self::new(
+            "mcp-reconnect-required",
+            "this MCP server is not connected; a member must reconnect it in Palladin",
+        )
+    }
 }
 
 /// Stops a call: a failure for the model, or an error of this runtime.
 enum Stop {
     Failed(McpFailure),
+    /// The server answered 401 to the newest credential.
+    Unauthorized,
     Runtime(RuntimeError),
 }
 
@@ -169,7 +179,8 @@ struct McpAccess {
     policy: McpDocument,
     requires_approval: bool,
     url: SecretString,
-    /// The header that authenticates, or `None` when the server was never connected.
+    reconnect_required: bool,
+    /// The header that authenticates, or `None` without a token that is still valid.
     credential: Option<(String, SecretString)>,
     extra_headers: Vec<(String, SecretString)>,
     protected: ProtectedLiterals,
@@ -315,6 +326,10 @@ impl RuntimeSession<'_> {
         match result {
             Ok(result) => Ok(McpCallOutcome::Completed(result)),
             Err(Stop::Failed(failure)) => Ok(McpCallOutcome::Failed(failure)),
+            Err(Stop::Unauthorized) => Ok(McpCallOutcome::Failed(McpFailure::new(
+                UpstreamError::Unauthorized.code(),
+                "the MCP server rejected the stored credential; a member must reconnect it in Palladin",
+            ))),
             Err(Stop::Runtime(error)) => Err(error),
         }
     }
@@ -357,7 +372,12 @@ impl RuntimeSession<'_> {
                 },
             )?;
         }
-        result
+        match result {
+            Err(Stop::Unauthorized) if access.reconnect_required => {
+                Err(McpFailure::reconnect_required().into())
+            }
+            result => result,
+        }
     }
 
     /// `sent` is set just before the tool call leaves, because from then on it may have run.
@@ -495,6 +515,7 @@ impl RuntimeSession<'_> {
             target,
             &response,
             package_revision,
+            self.api.now(),
             &Connection {
                 content: payload,
                 grant_scope: payload["scope"].clone(),
@@ -597,6 +618,7 @@ impl RuntimeSession<'_> {
             target,
             &response,
             0,
+            self.api.now(),
             &Connection {
                 content,
                 grant_scope: serde_json::json!({ "kind": "all" }),
@@ -695,6 +717,10 @@ fn audited_outcome(
             }
             _ => possibly_run,
         },
+        Err(Stop::Unauthorized) => Some((
+            McpToolCallOutcome::Failed,
+            Some(UpstreamError::Unauthorized.code()),
+        )),
         Err(Stop::Runtime(_)) => possibly_run,
     }
 }
@@ -730,11 +756,7 @@ impl From<CallError> for Stop {
     fn from(error: CallError) -> Self {
         match error {
             CallError::Stopped(stop) => stop,
-            CallError::Unauthorized => McpFailure::new(
-                UpstreamError::Unauthorized.code(),
-                "the MCP server rejected the stored credential; a member must reconnect it in Palladin",
-            )
-            .into(),
+            CallError::Unauthorized => Self::Unauthorized,
         }
     }
 }
@@ -752,6 +774,7 @@ impl McpAccess {
         target: &McpTarget,
         response: &McpAccessResponse,
         package_revision: u64,
+        now: OffsetDateTime,
         connection: &Connection<'_>,
     ) -> Result<Option<Self>, Stop> {
         let key_version = connection.state_key_version;
@@ -786,8 +809,12 @@ impl McpAccess {
         };
         let token = |field: &str| token_state.as_ref()?.as_value()[field].as_str();
         let secret = |text: &str| SecretString::from(text.to_owned());
+        let expired = token("accessTokenExpiresAt").is_some_and(|expires_at| {
+            OffsetDateTime::parse(expires_at, &Rfc3339).is_ok_and(|expires_at| expires_at <= now)
+        });
         let credential = match auth["kind"].as_str() {
             Some("oauth") => token("accessToken")
+                .filter(|_| !expired)
                 .map(|token| ("Authorization".to_owned(), format!("Bearer {token}").into())),
             Some("header") => {
                 let name = auth["headerName"].as_str().unwrap_or_default().to_owned();
@@ -836,6 +863,7 @@ impl McpAccess {
             requires_approval: !response.auto_approve_tool_changes
                 || policy.as_value()["autoApproveToolChanges"] != true,
             policy,
+            reconnect_required: response.connection_state == McpConnectionState::ReconnectRequired,
             url: secret(
                 connection.content["server"]["url"]
                     .as_str()
@@ -865,12 +893,10 @@ impl McpAccess {
         &self,
         network: &palladin_mcp_upstream::Network,
     ) -> Result<UpstreamClient, CallError> {
-        let credential = self.credential.as_ref().ok_or_else(|| {
-            McpFailure::new(
-                "mcp-reconnect-required",
-                "this MCP server is not connected; a member must reconnect it in Palladin",
-            )
-        })?;
+        let credential = self
+            .credential
+            .as_ref()
+            .ok_or_else(McpFailure::reconnect_required)?;
         let headers = std::iter::once(credential)
             .chain(&self.extra_headers)
             .map(|(name, value)| (name.as_str(), value.expose_secret()))
@@ -928,7 +954,7 @@ fn revision(text: Option<&str>) -> Result<u64, Stop> {
 
 /// UUIDv7.
 pub(crate) fn time_ordered_uuid() -> Result<Uuid, RuntimeError> {
-    let milliseconds = time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
+    let milliseconds = OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000;
     let mut random = [0_u8; 10];
     getrandom::fill(&mut random).map_err(|_| RuntimeError::RandomGenerationFailed)?;
     let milliseconds = u64::try_from(milliseconds).map_err(|_| RuntimeError::Clock)?;

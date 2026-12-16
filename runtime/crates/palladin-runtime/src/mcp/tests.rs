@@ -554,6 +554,48 @@ async fn a_server_that_was_never_connected_needs_a_member() {
 }
 
 #[tokio::test]
+async fn an_expired_token_is_not_sent_and_needs_a_member() {
+    let (palladin, upstream) = connected().await;
+    let expire = |at: &str| {
+        let mut served = palladin.served();
+        served.token_state.as_mut().expect("state")["accessTokenExpiresAt"] = json!(at);
+    };
+    expire("2026-01-01T00:00:00Z");
+    assert_eq!(
+        failure(call(&palladin, &upstream, "query").await).code,
+        "mcp-reconnect-required"
+    );
+    assert!(upstream.requests().is_empty() && queued(&palladin).is_empty());
+    // Palladin's clock decides, not a wrong local one.
+    expire("2099-01-01T00:00:00Z");
+    completed(call(&palladin, &upstream, "query").await);
+    palladin.served().date = Some("Fri, 01 Jan 2100 12:00:00 GMT");
+    assert_eq!(
+        failure(call(&palladin, &upstream, "query").await).code,
+        "mcp-reconnect-required"
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_needs_reconnecting_works_until_it_answers_401() {
+    let (palladin, upstream) = connected().await;
+    palladin.served().connection_state = "reconnectRequired";
+    completed(call(&palladin, &upstream, "query").await);
+
+    upstream.always("tools/call", |_| Reply::empty(401));
+    assert_eq!(
+        failure(call(&palladin, &upstream, "query").await).code,
+        "mcp-reconnect-required"
+    );
+    assert_eq!(
+        queued(&palladin)[1]["event"]["code"],
+        "upstream-unauthorized"
+    );
+    // Only a provider's invalid_grant may change the state in Palladin.
+    assert!(palladin.received("/reconnect-required").is_empty());
+}
+
+#[tokio::test]
 async fn substituted_or_stale_material_is_never_used() {
     type Tamper = fn(&mut Value);
     const OTHER: &str = "3a5e0000-0000-4000-8000-0000000000af";
