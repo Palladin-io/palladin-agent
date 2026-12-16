@@ -53,7 +53,7 @@ palladin-crypto = { git = "https://github.com/Palladin-io/palladin-crypto", rev 
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
-rsa = "0.9.10"
+rsa = "0.10.0"
 rustls = { version = "0.23.47", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rpassword = "7.5.4"
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-async-rw"] }
