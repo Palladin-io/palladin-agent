@@ -42,8 +42,9 @@ copied, modified, or rolled-back cache is rejected. `search` loads this cache,
 performs the required snapshot or delta synchronization, and publishes a cloned
 index only after every Vault and the signed checkpoint commit succeed. `get`,
 `inject` and `exec` synchronize Discovery before an access request only when the
-call carries a reason and the Entry is missing from the local index; credential
-delivery is fetched and validated fresh for every operation.
+call carries a reason and the Entry is missing from the local index, and keep the
+result in memory; credential delivery is fetched and validated fresh for every
+operation.
 
 Snapshot or delta `409 { "outcome": "sync-state-changed" }` responses discard
 the complete working attempt. The runtime repeats the operation from a fresh
