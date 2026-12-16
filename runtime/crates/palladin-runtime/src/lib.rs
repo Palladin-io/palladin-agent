@@ -5560,6 +5560,7 @@ impl RuntimeSession<'_> {
             if !request.env_mappings.is_empty() {
                 return Err(RuntimeError::EnvironmentMappingForScript);
             }
+            self.refuse_unsupported_entry_type(request.delivery).await?;
             return self
                 .execute_atomic_script(&request, cancellation, &mut heartbeat)
                 .await;
@@ -5953,6 +5954,24 @@ impl RuntimeSession<'_> {
         }
     }
 
+    /// Spares the user an approval this runtime cannot use. It reads only the local cache; an Entry
+    /// missing there is still refused by the crypto core, which opens no unknown type.
+    async fn refuse_unsupported_entry_type(
+        &self,
+        request: CredentialDeliveryRequest<'_>,
+    ) -> Result<(), RuntimeError> {
+        if self.ensure_discovery_cache_loaded().await.is_ok()
+            && self
+                .discovery
+                .lock()
+                .await
+                .is_unsupported(request.vault_id, request.entry_id)
+        {
+            return Err(RuntimeError::UnsupportedEntryType);
+        }
+        Ok(())
+    }
+
     async fn deliver_credential<H>(
         &self,
         request: CredentialDeliveryRequest<'_>,
@@ -5964,6 +5983,7 @@ impl RuntimeSession<'_> {
         H: FnMut(HeartbeatInfo),
     {
         self.ensure_authorized()?;
+        self.refuse_unsupported_entry_type(request).await?;
         let operation_cancellation = self.operation_cancellation(cancellation)?;
         let cancellation = operation_cancellation.token();
         let prepared = self.credential_options(request, method).await?;
@@ -6888,6 +6908,8 @@ pub enum RuntimeError {
     Environment(#[from] EnvironmentError),
     #[error("the credential payload is invalid")]
     InvalidCredentialPayload,
+    #[error("this Palladin version does not support this entry type; update the Palladin CLI")]
+    UnsupportedEntryType,
     #[error("no command was provided for a non-Script entry")]
     MissingExecCommand,
     #[error("a command cannot be provided for a Script entry")]
@@ -9985,6 +10007,75 @@ mod tests {
         assert!(requests[0].contains("/credential"));
         assert!(!requests[0].contains("/discovery"));
         assert!(!requests[0].contains("/manifests"));
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_entry_type_is_refused_before_any_access_request() {
+        let encryption = agent_keys();
+        let (host, requests) = credential_server_owned(Vec::new()).await;
+        let api = ApiClient::new(
+            ApiHost::parse(&host).expect("host"),
+            OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
+            &STANDARD.encode(encryption.current().public_key()),
+            "fixture-host",
+            None,
+        )
+        .expect("API client");
+        let mut session = runtime_session(host, api, encryption);
+        {
+            let agent_id = session.config.agent_id.as_deref().expect("agent ID");
+            let mut index = session.discovery.lock().await;
+            index.scope_to_identity(&session.profile.identity_id, agent_id);
+            index.prepare_vault(TEST_VAULT_ID, 1);
+            index
+                .upsert(
+                    TEST_VAULT_ID,
+                    TEST_ENTRY_ID,
+                    1,
+                    [1; 32],
+                    serde_json::from_value(json!({
+                        "schema": "palladin.agent-discovery.v1", "agentLabel": "Future entry",
+                        "capabilities": [], "fields": [], "entryType": "futureType"
+                    }))
+                    .expect("discovery fixture"),
+                )
+                .expect("head");
+        }
+        let cancellation = CancellationToken::new();
+
+        session.operation = RuntimeOperation::GetCredential;
+        let get = session
+            .deliver_for_get(request(), &cancellation, |_| {})
+            .await;
+        assert!(matches!(get, Err(RuntimeError::UnsupportedEntryType)));
+
+        session.consumed = AtomicBool::new(false);
+        session.operation = RuntimeOperation::InjectCredential;
+        let inject = session
+            .deliver_for_inject(request(), &cancellation, |_| {})
+            .await;
+        assert!(matches!(inject, Err(RuntimeError::UnsupportedEntryType)));
+
+        let command = vec!["true".to_owned()];
+        for command in [None, Some(command.as_slice())] {
+            session.consumed = AtomicBool::new(false);
+            session.operation = RuntimeOperation::ExecWithCredential;
+            let exec = session
+                .execute_with_credential(
+                    CredentialExecRequest {
+                        delivery: request(),
+                        command,
+                        env_mappings: &[],
+                        parameters: &json!({}),
+                        output: OperatorOutput::Discard,
+                    },
+                    &cancellation,
+                    |_| {},
+                )
+                .await;
+            assert!(matches!(exec, Err(RuntimeError::UnsupportedEntryType)));
+        }
+        assert!(requests.lock().expect("requests").is_empty());
     }
 
     #[tokio::test]

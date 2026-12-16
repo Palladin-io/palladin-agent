@@ -51,6 +51,13 @@ Other conflicts are not retried, retry exhaustion fails closed, and response
 bodies, ciphertext, credentials, and private identity material are never added
 to errors or diagnostics.
 
+### Entry types added after this release
+
+Search lists such an Entry by name only, with `unsupportedEntryType: true`; its other
+Discovery fields are neither returned nor cached. `get`, `exec` and `inject` refuse it
+with an update message before requesting access when the local cache knows the type. An
+upgraded runtime that supports the type fetches the Vault again.
+
 ### Federated sign-in alternatives
 
 Search exposes member-approved `palladin.signin.v2` projections as

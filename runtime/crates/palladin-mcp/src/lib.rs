@@ -1863,6 +1863,9 @@ fn pretty_result(value: &impl Serialize) -> ToolOutcome {
     }
 }
 
+const UNSUPPORTED_ENTRY_TYPE: &str =
+    "This Palladin version does not support this entry type. Update the Palladin CLI.";
+
 fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
     let message = match error {
         RuntimeError::ProfileNotFound => {
@@ -1872,6 +1875,7 @@ fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
             "The selected profile configuration is invalid or incomplete. Verify its status before using it; do not fall back to another profile."
         }
         RuntimeError::WaitCancelled => "Credential request was cancelled.",
+        RuntimeError::UnsupportedEntryType => UNSUPPORTED_ENTRY_TYPE,
         RuntimeError::Api(ApiError::ReasonRequired) => {
             "A reason is required to request this credential."
         }
@@ -1890,6 +1894,7 @@ fn exec_failure(error: &RuntimeError) -> ToolOutcome {
     }
     let message = match error {
         RuntimeError::WaitCancelled => "Credential execution was cancelled.",
+        RuntimeError::UnsupportedEntryType => UNSUPPORTED_ENTRY_TYPE,
         RuntimeError::MissingExecCommand => "No command was provided for this non-Script entry.",
         RuntimeError::CommandProvidedForScript => {
             "This is a Script entry - omit command to run its stored script."

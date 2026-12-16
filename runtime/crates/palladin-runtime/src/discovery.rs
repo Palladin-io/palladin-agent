@@ -47,6 +47,9 @@ struct DurableIndexedEntry {
     approved_fields: Vec<AgentVisibleField>,
     entry_type: String,
     script_execution: Option<ScriptExecutionMetadata>,
+    /// The fields were dropped because this runtime did not know `entry_type`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsupported: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -111,11 +114,12 @@ impl DiscoveryPlaintext {
     pub(crate) fn validate(&self) -> Result<(), RuntimeError> {
         let mut field_ids = BTreeSet::new();
         let mut capabilities = BTreeSet::new();
+        let known = is_known_entry_type(&self.entry_type);
         if self.schema != "palladin.agent-discovery.v1"
             || self.agent_label.trim().is_empty()
             || self.agent_label.len() > 512
-            || !matches!(self.entry_type.as_str(), "key" | "credential" | "script")
-            || self.capabilities.is_empty()
+            || !(known || is_entry_type_name(&self.entry_type))
+            || known && self.capabilities.is_empty()
             || self.capabilities.len() > 3
             || self.capabilities.iter().any(|capability| {
                 !matches!(capability.as_str(), "get" | "exec" | "inject")
@@ -151,6 +155,7 @@ struct IndexedEntry {
     approved_fields: Vec<AgentVisibleField>,
     entry_type: String,
     script_execution: Option<ScriptExecutionMetadata>,
+    unsupported: bool,
     searchable: String,
 }
 
@@ -250,6 +255,7 @@ impl LocalDiscoveryIndex {
                     approved_fields: entry.approved_fields.clone(),
                     entry_type: entry.entry_type.clone(),
                     script_execution: entry.script_execution.clone(),
+                    unsupported: entry.unsupported,
                 })
                 .collect(),
             checkpoints: self
@@ -372,8 +378,13 @@ impl LocalDiscoveryIndex {
                 approved_fields: entry.approved_fields,
                 entry_type: entry.entry_type,
                 script_execution: entry.script_execution,
+                unsupported: entry.unsupported,
                 searchable,
             };
+            if indexed.unsupported && is_known_entry_type(&indexed.entry_type) {
+                // An upgraded runtime learned this type: fetch the dropped fields again.
+                index.applied_sequences.remove(&key.0);
+            }
             index.logical_bytes = index
                 .logical_bytes
                 .checked_add(indexed.logical_bytes())
@@ -541,6 +552,14 @@ impl LocalDiscoveryIndex {
         mut plaintext: DiscoveryPlaintext,
     ) -> Result<(), RuntimeError> {
         plaintext.validate()?;
+        // A future type may publish fields this runtime cannot judge, so only its name is kept.
+        let unsupported = !is_known_entry_type(&plaintext.entry_type);
+        if unsupported {
+            for field in &mut plaintext.fields {
+                field.value.zeroize();
+            }
+            plaintext.fields.clear();
+        }
         let url_domain = plaintext
             .fields
             .iter()
@@ -562,6 +581,7 @@ impl LocalDiscoveryIndex {
             approved_fields,
             entry_type: std::mem::take(&mut plaintext.entry_type),
             script_execution: plaintext.execution.take(),
+            unsupported,
             searchable,
         };
         let replaced_bytes = self
@@ -641,6 +661,7 @@ impl LocalDiscoveryIndex {
                 entry_id: entry.entry_id.clone(),
                 vault_id: entry.vault_id.clone(),
                 label: entry.label.clone(),
+                unsupported_entry_type: entry.unsupported,
                 url_domain: entry.url_domain.clone(),
                 description: entry
                     .script_execution
@@ -748,6 +769,12 @@ impl LocalDiscoveryIndex {
             .map(|entry| entry.entry_type.as_str())
     }
 
+    pub(crate) fn is_unsupported(&self, vault_id: &str, entry_id: &str) -> bool {
+        self.entries
+            .get(&(vault_id.to_owned(), entry_id.to_owned()))
+            .is_some_and(|entry| entry.unsupported && !is_known_entry_type(&entry.entry_type))
+    }
+
     fn encode_cursor(
         &self,
         key: &(String, String),
@@ -802,6 +829,17 @@ impl LocalDiscoveryIndex {
     }
 }
 
+fn is_known_entry_type(name: &str) -> bool {
+    matches!(name, "key" | "credential" | "script" | "creditCard")
+}
+
+/// The naming rule of `palladin-crypto` for Entry types added later.
+fn is_entry_type_name(name: &str) -> bool {
+    name.len() <= 64
+        && name.starts_with(|first: char| first.is_ascii_lowercase())
+        && name.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
 fn discovery_field_limit(id: &str) -> usize {
     if id == "signInMethods" {
         MAX_SIGN_IN_COLLECTION_BYTES
@@ -818,7 +856,13 @@ fn valid_cache_entry(entry: &DurableIndexedEntry) -> bool {
     valid_cache_text(&entry.vault_id, 256)
         && valid_cache_text(&entry.entry_id, 256)
         && valid_cache_text(&entry.label, 512)
-        && matches!(entry.entry_type.as_str(), "key" | "credential" | "script")
+        && if entry.unsupported {
+            is_entry_type_name(&entry.entry_type)
+                && entry.approved_fields.is_empty()
+                && entry.script_execution.is_none()
+        } else {
+            is_known_entry_type(&entry.entry_type)
+        }
         && (entry.entry_type == "script" || entry.script_execution.is_none())
         && entry
             .script_execution
@@ -1226,6 +1270,102 @@ mod tests {
         assert!(oversized.validate().is_err());
         let legacy = with_sign_in(account("Legacy", "alice"), &"x".repeat(2049));
         assert!(legacy.validate().is_err());
+    }
+
+    const VAULT: &str = "11111111-1111-4111-8111-111111111111";
+
+    fn future_entry() -> DiscoveryPlaintext {
+        serde_json::from_value(json!({
+            "schema": "palladin.agent-discovery.v1",
+            "agentLabel": "Future entry",
+            "capabilities": [],
+            "fields": [
+                {"id": "future.catalogKey", "value": "synthetic-key-material"},
+                {"id": "credential.urlDomain", "value": "example.com"}
+            ],
+            "entryType": "futureType"
+        }))
+        .expect("discovery fixture")
+    }
+
+    fn index_with(entries: Vec<DiscoveryPlaintext>) -> LocalDiscoveryIndex {
+        let mut index = LocalDiscoveryIndex::new();
+        index.scope_to_identity("profile-a", "agent-a");
+        index.prepare_vault(VAULT, 1);
+        let heads = entries
+            .into_iter()
+            .enumerate()
+            .map(|(position, entry)| (format!("entry-{position}"), 1, envelope_digest(1), entry))
+            .collect();
+        index.replace_vault(VAULT, heads).expect("snapshot");
+        index.mark_applied(VAULT, "12".to_owned());
+        index
+    }
+
+    #[test]
+    fn an_unknown_entry_type_is_listed_by_name_only_next_to_known_entries() {
+        let mut card = account("Company card", "alice");
+        card.capabilities = vec!["inject".to_owned()];
+        card.entry_type = "creditCard".to_owned();
+        let index = index_with(vec![account("Service", "alice"), future_entry(), card]);
+        for (label, unsupported) in [
+            ("service", false),
+            ("future entry", true),
+            ("company card", false),
+        ] {
+            let found = index.search(label, None, None).unwrap().items;
+            assert_eq!(found.len(), 1, "{label}");
+            assert_eq!(found[0].unsupported_entry_type, unsupported, "{label}");
+        }
+        let item = &index.search("future entry", None, None).unwrap().items[0];
+        assert!(item.agent_fields.is_empty() && item.url_domain.is_none());
+        for hidden in ["synthetic-key-material", "future.catalogKey"] {
+            assert!(index.search(hidden, None, None).unwrap().items.is_empty());
+            let cache = index.encode_durable_cache().unwrap();
+            assert!(!String::from_utf8_lossy(&cache).contains(hidden));
+        }
+        assert!(index.is_unsupported(VAULT, "entry-1"));
+        assert!(!index.is_unsupported(VAULT, "entry-0"));
+    }
+
+    #[test]
+    fn only_a_well_formed_unknown_type_may_omit_capabilities() {
+        assert!(future_entry().validate().is_ok());
+        let mut known = account("Service", "alice");
+        known.capabilities.clear();
+        assert!(known.validate().is_err());
+        for name in [
+            "",
+            "FutureType",
+            "future type",
+            "future-type",
+            &"a".repeat(65),
+        ] {
+            let mut entry = future_entry();
+            entry.entry_type = name.to_owned();
+            assert!(entry.validate().is_err(), "{name}");
+        }
+        let mut capability = future_entry();
+        capability.capabilities.push("call".to_owned());
+        assert!(capability.validate().is_err());
+    }
+
+    #[test]
+    fn the_cache_refetches_a_vault_once_the_runtime_knows_its_unsupported_type() {
+        let cache = index_with(vec![future_entry()])
+            .encode_durable_cache()
+            .unwrap();
+        let decode = |text: &str| {
+            LocalDiscoveryIndex::decode_durable_cache(text.as_bytes(), "profile-a", "agent-a")
+        };
+        let text = std::str::from_utf8(&cache).unwrap();
+        let same_version = decode(text).unwrap();
+        assert!(same_version.is_unsupported(VAULT, "entry-0"));
+        assert_eq!(same_version.applied_sequence(VAULT), Some("12"));
+        let upgraded = decode(&text.replace("futureType", "credential")).unwrap();
+        assert_eq!(upgraded.applied_sequence(VAULT), None);
+        assert!(!upgraded.is_unsupported(VAULT, "entry-0"));
+        assert!(decode(&text.replace(r#","unsupported":true"#, "")).is_err());
     }
 
     #[test]
