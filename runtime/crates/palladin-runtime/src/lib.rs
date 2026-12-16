@@ -5559,7 +5559,8 @@ impl RuntimeSession<'_> {
             if !request.env_mappings.is_empty() {
                 return Err(RuntimeError::EnvironmentMappingForScript);
             }
-            self.refuse_unsupported_entry_type(request.delivery).await?;
+            self.refuse_unsupported_entry_type(request.delivery, cancellation)
+                .await?;
             return self
                 .execute_atomic_script(&request, cancellation, &mut heartbeat)
                 .await;
@@ -5953,18 +5954,42 @@ impl RuntimeSession<'_> {
         }
     }
 
-    /// Spares the user an approval this runtime cannot use. It reads only the local cache; an Entry
-    /// missing there is still refused by the crypto core, which opens no unknown type.
+    /// Spares the user an approval this runtime cannot use. Only a request with a reason can create
+    /// one, so only then is an Entry missing from the local index looked up. A failed lookup does not
+    /// block the request: the crypto core still refuses to open an unknown type.
     async fn refuse_unsupported_entry_type(
         &self,
         request: CredentialDeliveryRequest<'_>,
+        cancellation: &CancellationToken,
     ) -> Result<(), RuntimeError> {
-        if self.ensure_discovery_cache_loaded().await.is_ok()
-            && self
-                .discovery
-                .lock()
-                .await
-                .is_unsupported(request.vault_id, request.entry_id)
+        if self.ensure_discovery_cache_loaded().await.is_err() {
+            return Ok(());
+        }
+        let has_reason = request
+            .reason
+            .is_some_and(|reason| !reason.trim().is_empty());
+        let indexed = self
+            .discovery
+            .lock()
+            .await
+            .entry_type(request.vault_id, request.entry_id)
+            .is_some();
+        if has_reason && !indexed {
+            tokio::select! {
+                biased;
+                () = cancellation.cancelled() => {
+                    self.ensure_authorized()?;
+                    return Err(RuntimeError::WaitCancelled);
+                }
+                _ = self.sync_local_discovery() => {}
+            }
+            self.ensure_authorized()?;
+        }
+        if self
+            .discovery
+            .lock()
+            .await
+            .is_unsupported(request.vault_id, request.entry_id)
         {
             return Err(RuntimeError::UnsupportedEntryType);
         }
@@ -5982,9 +6007,10 @@ impl RuntimeSession<'_> {
         H: FnMut(HeartbeatInfo),
     {
         self.ensure_authorized()?;
-        self.refuse_unsupported_entry_type(request).await?;
         let operation_cancellation = self.operation_cancellation(cancellation)?;
         let cancellation = operation_cancellation.token();
+        self.refuse_unsupported_entry_type(request, cancellation)
+            .await?;
         let prepared = self.credential_options(request, method).await?;
         let options = &prepared.options;
         let initial = tokio::select! {
@@ -8810,20 +8836,142 @@ mod tests {
                     minimum_agent_runtime_protocol: 2,
                     signature: String::new(),
                 };
-                let mut unsigned = serde_json::to_value(&manifest).expect("manifest JSON");
-                unsigned
-                    .as_object_mut()
-                    .expect("manifest object")
-                    .remove("signature");
-                let canonical = serde_json::to_vec(&unsigned).expect("canonical manifest");
-                let mut signed = b"PLDNV2SIG:VAULT-MANIFEST:".to_vec();
-                signed.extend_from_slice(&2_u16.to_be_bytes());
-                signed.extend_from_slice(&canonical);
-                manifest.signature = URL_SAFE_NO_PAD.encode(signing.sign(&signed).to_bytes());
+                sign_manifest(&mut manifest, &signing);
                 manifest
             })
             .collect();
         (identity, manifests)
+    }
+
+    fn sign_manifest(manifest: &mut VaultManifestV2, signing: &SigningKey) {
+        let mut unsigned = serde_json::to_value(&*manifest).expect("manifest JSON");
+        unsigned
+            .as_object_mut()
+            .expect("manifest object")
+            .remove("signature");
+        let canonical = serde_json::to_vec(&unsigned).expect("canonical manifest");
+        let mut signed = b"PLDNV2SIG:VAULT-MANIFEST:".to_vec();
+        signed.extend_from_slice(&2_u16.to_be_bytes());
+        signed.extend_from_slice(&canonical);
+        manifest.signature = URL_SAFE_NO_PAD.encode(signing.sign(&signed).to_bytes());
+    }
+
+    /// Manifest, snapshot and delta responses that publish one Entry to `recipient`.
+    fn discovery_sync_responses(
+        recipient: &AgentEncryptionKeys,
+        discovery: &serde_json::Value,
+    ) -> (VaultManifestV2, Vec<(u16, String)>) {
+        let vdk = SecretBox::new(Box::new([0x42; 32]));
+        let fingerprint = recipient
+            .current()
+            .fingerprint(RecipientKeyKind::AgentEncryption);
+        let vault_scope = |entry_id: Option<&str>, agent_id: Option<&str>| EnvelopeScope {
+            organization_id: test_uuid(TEST_ORGANIZATION_ID),
+            vault_id: test_uuid(TEST_VAULT_ID),
+            entry_id: entry_id.map(test_uuid),
+            grant_or_request_id: None,
+            agent_id: agent_id.map(test_uuid),
+            member_id: None,
+        };
+        let wrapped = WrapperContext {
+            protocol_version: 2,
+            wrapper_suite_id: recipient.current().suite_id().to_owned(),
+            purpose: WrapperPurpose::AgentVdk,
+            scope: vault_scope(None, Some(TEST_AGENT_ID)),
+            resource_revision: 1,
+            wrapped_key_version: 1,
+            member_key_generation: None,
+            recipient_key_kind: RecipientKeyKind::AgentEncryption,
+            recipient_key_version: 1,
+            recipient_fingerprint: fingerprint,
+            parent_descriptor_hash: None,
+        }
+        .seal(&vdk, &recipient.current().recipient_public_key())
+        .expect("wrapped VDK");
+
+        let (_, mut manifests) = signed_manifest_fixture();
+        let mut manifest = manifests.remove(1);
+        let mut digest = Sha256::new();
+        digest.update(AGENT_WRAPPED_VDK_DIGEST_PREFIX);
+        digest.update(2_u16.to_be_bytes());
+        digest.update(wrapped.as_bytes());
+        manifest.agent_wrapped_vdk_digest = URL_SAFE_NO_PAD.encode(digest.finalize());
+        manifest.wrapper_suite_id = recipient.current().suite_id().to_owned();
+        manifest.agent_x25519_fingerprint = URL_SAFE_NO_PAD.encode(fingerprint);
+        sign_manifest(&mut manifest, &SigningKey::from_bytes(&[4; 32]));
+
+        let descriptor = EnvelopeDescriptor {
+            protocol_version: 2,
+            crypto_suite_id: VAULT_XCHACHA_V1.to_owned(),
+            purpose: EnvelopePurpose::AgentDiscovery,
+            scope: vault_scope(Some(TEST_ENTRY_ID), None),
+            resource_revision: 1,
+            key_version: 1,
+            member_key_generation: Some(1),
+            binding: EnvelopeBinding::None,
+        };
+        let key = XChaChaVaultSuite::derive_key(vdk.expose_secret(), &descriptor).expect("key");
+        let payload = XChaChaVaultSuite::seal(
+            &key,
+            discovery.to_string().as_bytes(),
+            &descriptor.canonical_aad().expect("AAD"),
+        )
+        .expect("Discovery payload");
+        let scope = |entry_id: Option<&str>, agent_id: Option<&str>| {
+            json!({
+                "organizationId": TEST_ORGANIZATION_ID, "vaultId": TEST_VAULT_ID,
+                "entryId": entry_id, "grantOrRequestId": null, "agentId": agent_id,
+                "memberId": null
+            })
+        };
+        let manifests = json!({
+            "agentAccessEpoch": 1,
+            "items": [{
+                "manifest": &manifest,
+                "envelope": {
+                    "protocolVersion": 2, "organizationId": TEST_ORGANIZATION_ID,
+                    "vaultId": TEST_VAULT_ID, "agentId": TEST_AGENT_ID, "vdkVersion": 1,
+                    "manifestRevision": &manifest.manifest_revision,
+                    "manifestSignature": &manifest.signature,
+                    "wrappedVdk": {
+                        "descriptor": {
+                            "protocolVersion": 2, "wrapperSuiteId": &manifest.wrapper_suite_id,
+                            "purpose": AGENT_DISCOVERY_VDK_WRAPPER_PURPOSE,
+                            "scope": scope(None, Some(TEST_AGENT_ID)), "resourceRevision": "1",
+                            "wrappedKeyVersion": 1, "memberKeyGeneration": null,
+                            "recipientKeyKind": AGENT_ENCRYPTION_RECIPIENT_KEY_KIND,
+                            "recipientKeyVersion": 1,
+                            "recipientFingerprint": &manifest.agent_x25519_fingerprint,
+                            "parentDescriptorHash": null
+                        },
+                        "encodedSealedKeyPackage": URL_SAFE_NO_PAD.encode(wrapped.as_bytes())
+                    }
+                }
+            }]
+        });
+        let snapshot = json!({
+            "snapshotBaseSequence": "1", "nextCursor": null,
+            "items": [{
+                "kind": "head", "entryId": TEST_ENTRY_ID, "agentDiscoveryRevision": "1",
+                "agentDiscovery": {
+                    "descriptor": {
+                        "protocolVersion": 2, "cryptoSuiteId": VAULT_XCHACHA_V1,
+                        "purpose": "agentDiscovery", "scope": scope(Some(TEST_ENTRY_ID), None),
+                        "resourceRevision": "1", "keyVersion": 1, "memberKeyGeneration": 1,
+                        "binding": {}
+                    },
+                    "encodedSuitePayload": URL_SAFE_NO_PAD.encode(payload.as_bytes())
+                }
+            }]
+        });
+        let delta = json!({
+            "deltaUpperBound": "1", "appliedThroughSequence": "1", "items": [],
+            "continuationCursor": null
+        });
+        let responses = [manifests, snapshot, delta]
+            .map(|body| (200, body.to_string()))
+            .to_vec();
+        (manifest, responses)
     }
 
     #[test]
@@ -10080,6 +10228,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unsupported_entry_missing_from_the_cache_is_looked_up_before_an_access_request() {
+        let passkey = json!({
+            "schema": "palladin.agent-discovery.v1", "entryType": "passkey",
+            "agentLabel": "Example passkey", "capabilities": ["inject"],
+            "fields": [{"id": "passkey.rpId", "value": "example.com"}]
+        });
+        let command = vec!["true".to_owned()];
+        for (operation, command) in [
+            (RuntimeOperation::GetCredential, None),
+            (RuntimeOperation::InjectCredential, None),
+            (RuntimeOperation::ExecWithCredential, None),
+            (
+                RuntimeOperation::ExecWithCredential,
+                Some(command.as_slice()),
+            ),
+        ] {
+            let encryption = agent_keys();
+            let (manifest, responses) = discovery_sync_responses(&encryption, &passkey);
+            let (host, requests) = response_server_owned(responses).await;
+            let api = ApiClient::new(
+                ApiHost::parse(&host).expect("host"),
+                OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
+                &STANDARD.encode(encryption.current().public_key()),
+                "fixture-host",
+                None,
+            )
+            .expect("API client");
+            let persistence = Box::leak(Box::new(CountingManifestPersistence::default()));
+            let mut session = runtime_session(host, api, encryption);
+            session.operation = operation;
+            session.manifest_persistence = Some(persistence);
+            let signing = Ed25519Identity::from_seed(vec![9; 32]).expect("signing");
+            session.config.signing_public_key = Some(STANDARD.encode(signing.public_key()));
+            session.profile_signing = Some(AgentSigningIdentity::new(signing, None));
+            let anchor = &mut session.config.vault_trust_anchors[0];
+            anchor.vault_signing_public_key = manifest.vault_signing_public_key;
+            anchor.vault_signing_key_fingerprint = manifest.vault_signing_key_fingerprint;
+            let delivery = CredentialDeliveryRequest {
+                reason: Some("synthetic reason"),
+                ..request()
+            };
+            let cancellation = CancellationToken::new();
+
+            let error = match operation {
+                RuntimeOperation::GetCredential => session
+                    .deliver_for_get(delivery, &cancellation, |_| {})
+                    .await
+                    .err(),
+                RuntimeOperation::InjectCredential => session
+                    .deliver_for_inject(delivery, &cancellation, |_| {})
+                    .await
+                    .err(),
+                _ => session
+                    .execute_with_credential(
+                        CredentialExecRequest {
+                            delivery,
+                            command,
+                            env_mappings: &[],
+                            parameters: &json!({}),
+                            output: OperatorOutput::Discard,
+                        },
+                        &cancellation,
+                        |_| {},
+                    )
+                    .await
+                    .err(),
+            };
+
+            assert!(
+                matches!(error, Some(RuntimeError::UnsupportedEntryType)),
+                "{operation:?}: {error:?}"
+            );
+            let requests = requests.lock().expect("requests");
+            assert_eq!(requests.len(), 3, "{operation:?}");
+            assert!(requests[0].contains("/vault-manifests"));
+            assert!(requests[1].contains("/discovery/sync/snapshot"));
+            assert!(requests[2].contains("/discovery/sync/delta"));
+        }
+    }
+
+    #[tokio::test]
     async fn deferred_submit_reauthorization_reuses_exactly_one_api_delivery() {
         let root = tempfile::tempdir().expect("root");
         let service = RuntimeService::new(
@@ -10413,7 +10642,7 @@ mod tests {
                 let request = read_request(&mut stream).await;
                 captured.lock().expect("requests").push(request);
                 let response = format!(
-                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nX-Palladin-Vault-Protocol: 2\r\nX-Palladin-Sync-Policy: 1\r\nContent-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 stream.write_all(response.as_bytes()).await.expect("write");
