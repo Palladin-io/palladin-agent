@@ -983,10 +983,17 @@ async fn mcp_request(
         reason: &args.reason,
         wait,
     };
-    if scope["kind"] == "selected" {
-        eprintln!(
-            "Note: the tool names are not checked here; the members see which ones the server does not offer."
-        );
+    if let Some(tools) = scope["tools"].as_array() {
+        let tools = tools
+            .iter()
+            .filter_map(|tool| tool.as_str())
+            .collect::<Vec<_>>();
+        let unknown = session
+            .unknown_mcp_tools(&args.server, args.vault.as_deref(), &tools)
+            .await;
+        if let Some(note) = unknown_tools_note(unknown.as_deref()) {
+            eprintln!("{note}");
+        }
     }
     let decision = session
         .request_mcp_access(request, &signal_cancellation_token(), |heartbeat| {
@@ -1013,6 +1020,21 @@ async fn mcp_request(
 }
 
 /// The narrowest scope unless the caller names another one. Members see what was asked for.
+/// A hint only: the server may offer more than its catalog says, and the members decide.
+fn unknown_tools_note(unknown: Option<&[String]>) -> Option<String> {
+    match unknown {
+        None => Some(
+            "Note: the tool names could not be checked; the members see which ones the server does not offer."
+                .to_owned(),
+        ),
+        Some([]) => None,
+        Some(unknown) => Some(format!(
+            "Note: the catalog of this server does not list {}. The request is sent anyway.",
+            safe_terminal_text(&unknown.join(", "))
+        )),
+    }
+}
+
 fn requested_mcp_scope(args: McpScopeArgs) -> serde_json::Value {
     let kind = if args.all {
         "all"
@@ -2943,6 +2965,22 @@ mod mcp_scope_tests {
             return None;
         };
         Some(requested_mcp_scope(args.scope))
+    }
+
+    #[test]
+    fn unknown_names_are_a_note_and_never_an_error() {
+        let note = |names: &[&str]| {
+            let names = names
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<Vec<_>>();
+            super::unknown_tools_note(Some(&names))
+        };
+        assert_eq!(note(&[]), None);
+        let shown = note(&["drop\u{1b}[2J", "other"]).expect("note");
+        assert!(shown.contains("other") && !shown.contains('\u{1b}'));
+        let unread = super::unknown_tools_note(None).expect("note");
+        assert!(unread.contains("could not be checked"));
     }
 
     #[test]

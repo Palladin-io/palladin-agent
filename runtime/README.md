@@ -206,7 +206,8 @@ Discovery label; `--vault <vaultId>` with the Entry ID names a server that is no
 
 `palladin mcp request <server> --reason <text>` asks the Vault members for access, with
 `--read-only` (default), `--read-write`, `--all` or `--tools a,b`. The wanted tools are sealed
-inside the encrypted reason, so Palladin does not see them.
+inside the encrypted reason, so Palladin does not see them. Names that the catalog of a discoverable
+server does not list are mentioned on standard error; the request is sent anyway.
 
 - `palladin-mcp-upstream` is the only code that sends the credential. It accepts named HTTPS
   hosts whose every DNS answer is a public address and connects to exactly the checked address.

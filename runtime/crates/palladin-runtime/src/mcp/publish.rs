@@ -1,18 +1,21 @@
 //! Keeps the catalog that the members see in step with the tools of an MCP server (contract
 //! section 4.3): published where changes need no approval, proposed where they do.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use palladin_api::{ApiError, McpCatalogChanges, McpRejection};
 use palladin_crypto::mcp_objects::{self, McpDocument, McpObjectContext};
+use secrecy::ExposeSecret;
 use time::format_description::well_known::Rfc3339;
 
 use super::access::revision;
 use super::catalog::{Difference, ToolList};
 use super::servers::{Connection, Deadline, McpServers, Opened};
 use super::{McpFailure, Stop, off_thread};
-use crate::{McpAuditReport, RuntimeError, RuntimeSession};
+use crate::discovery::LocalDiscoveryIndex;
+use crate::{McpAuditReport, RuntimeError, RuntimeOperation, RuntimeSession};
 
 /// Other clients may change the catalog at the same time, but not again and again.
 const MAX_ATTEMPTS: usize = 3;
@@ -41,6 +44,57 @@ impl RuntimeSession<'_> {
         }
         self.ensure_authorized()?;
         Ok(report)
+    }
+
+    /// Those of `tools` that the catalog of the members does not list. `None` when this Agent
+    /// cannot read one: the server is not discoverable, or something failed.
+    pub async fn unknown_mcp_tools(
+        &self,
+        server: &str,
+        vault: Option<&str>,
+        tools: &[&str],
+    ) -> Option<Vec<String>> {
+        self.ensure_operation(RuntimeOperation::McpRequest).ok()?;
+        let listed = tokio::time::timeout(SYNC_TIMEOUT, self.catalog_tool_names(server, vault));
+        let listed = listed.await.ok()?.ok()?;
+        let unknown = tools.iter().filter(|tool| !listed.contains(**tool));
+        Some(unknown.map(|tool| (*tool).to_owned()).collect())
+    }
+
+    /// Opens the catalog with the key from Discovery, as an Agent without a grant can. The key is
+    /// in no cache, so the Vault is read once more.
+    async fn catalog_tool_names(
+        &self,
+        server: &str,
+        vault: Option<&str>,
+    ) -> Result<BTreeSet<String>, Stop> {
+        let target = self.resolve_mcp_target(server, vault).await?;
+        let (vault_id, entry_id) = target.ids();
+        let batch = self.prepare_manifest_batch(self.api.list_vault_manifests().await?)?;
+        let item = batch
+            .items
+            .iter()
+            .find(|item| item.manifest.vault_id == vault_id)
+            .ok_or(RuntimeError::McpServerNotFound)?;
+        let mut index = LocalDiscoveryIndex::with_catalog_keys();
+        self.sync_discovery_vault(&vault_id, item.manifest.vdk_version, &item.vdk, &mut index)
+            .await?;
+        let key = index
+            .catalog_key(&vault_id, &entry_id)
+            .ok_or(RuntimeError::McpServerNotFound)?;
+        let response = self.api.get_mcp_catalog(&vault_id, &entry_id).await?;
+        let catalog_revision = revision(Some(&response.catalog_revision))?;
+        let catalog = mcp_objects::open_object(
+            &mcp_objects::decode_key(key.expose_secret())?,
+            &McpObjectContext::catalog(target.scope, catalog_revision),
+            &response.catalog,
+        )?;
+        let tools = catalog.as_value()["tools"].as_array();
+        let names = tools
+            .into_iter()
+            .flatten()
+            .map(|tool| tool["name"].as_str());
+        Ok(names.flatten().map(str::to_owned).collect())
     }
 
     /// The catalog that a member approved. Anything else means that a member has to look first.

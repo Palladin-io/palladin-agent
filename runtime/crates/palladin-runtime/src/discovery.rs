@@ -6,6 +6,7 @@ use palladin_api::{
     SignInAlternative, SignInMethod, SignInProviderEntry,
 };
 use palladin_crypto::ScriptExecutionMetadata;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -254,6 +255,8 @@ pub(crate) struct LocalDiscoveryIndex {
     vault_versions: BTreeMap<String, u32>,
     applied_sequences: BTreeMap<String, String>,
     logical_bytes: usize,
+    /// Catalog keys of MCP servers, only in an index made for reading catalogs.
+    catalog_keys: Option<BTreeMap<(String, String), SecretString>>,
 }
 
 impl LocalDiscoveryIndex {
@@ -265,7 +268,21 @@ impl LocalDiscoveryIndex {
             vault_versions: BTreeMap::new(),
             applied_sequences: BTreeMap::new(),
             logical_bytes: 0,
+            catalog_keys: None,
         }
+    }
+
+    /// For one look at a catalog: this index must be neither shared nor cached.
+    pub(crate) fn with_catalog_keys() -> Self {
+        Self {
+            catalog_keys: Some(BTreeMap::new()),
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn catalog_key(&self, vault_id: &str, entry_id: &str) -> Option<&SecretString> {
+        let key = (vault_id.to_owned(), entry_id.to_owned());
+        self.catalog_keys.as_ref()?.get(&key)
     }
 
     pub(crate) fn encode_durable_cache(&self) -> Result<Zeroizing<Vec<u8>>, RuntimeError> {
@@ -582,6 +599,9 @@ impl LocalDiscoveryIndex {
         if plaintext.entry_type == MCP_ENTRY_TYPE {
             for field in &mut plaintext.fields {
                 if field.id == MCP_CATALOG_KEY_FIELD_ID {
+                    if let Some(keys) = &mut self.catalog_keys {
+                        keys.insert(key.clone(), field.value.as_str().into());
+                    }
                     field.value.zeroize();
                 }
             }

@@ -441,3 +441,26 @@ async fn an_older_server_is_published_with_its_own_protocol_version() {
     look(&McpServers::default(), &palladin, &upstream).await;
     assert_eq!(palladin.served().catalog["protocolVersion"], "2025-06-18");
 }
+
+#[tokio::test]
+async fn an_agent_without_a_grant_checks_tool_names_against_the_catalog() {
+    let (palladin, _) = connected().await;
+    palladin.set_catalog(&[described("query", "Text"), described("drop", "Text")]);
+    let lost = Reply::json(403, &json!({ "code": "not-granted" }));
+    palladin.served().overrides.push(("/access", lost));
+    let check = async |tools: &[&str]| {
+        session(&palladin, Network::public(), RuntimeOperation::McpRequest)
+            .unknown_mcp_tools(super::LABEL, None, tools)
+            .await
+    };
+    assert_eq!(check(&["query", "drop"]).await, Some(Vec::new()));
+    let unknown = check(&["query", "Query", "gone"]).await;
+    assert_eq!(unknown, Some(vec!["Query".to_owned(), "gone".to_owned()]));
+    // A catalog that cannot be read means only that nothing is known.
+    palladin
+        .served()
+        .overrides
+        .push(("/catalog", Reply::empty(404)));
+    assert_eq!(check(&["query"]).await, None);
+    assert!(palladin.received("/access").is_empty());
+}
