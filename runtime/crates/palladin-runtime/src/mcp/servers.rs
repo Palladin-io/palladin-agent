@@ -204,6 +204,11 @@ pub(super) struct Timing {
     pub(super) first_refusal_wait: Duration,
     /// How long a call waits for another process: its provider timeout and its lease.
     pub(super) held_limit: Duration,
+    /// How long a new sign-in waits for the lease before its code gets too old.
+    pub(super) code_limit: Duration,
+    /// For the user to sign in, and for an Agent that fills in the form.
+    pub(super) sign_in_limit: Duration,
+    pub(super) agent_sign_in_limit: Duration,
 }
 
 impl Default for Timing {
@@ -216,6 +221,9 @@ impl Default for Timing {
             first_backoff: Duration::from_secs(1),
             first_refusal_wait: Duration::from_secs(30),
             held_limit: Duration::from_secs(80),
+            code_limit: Duration::from_secs(60),
+            sign_in_limit: Duration::from_secs(5 * 60),
+            agent_sign_in_limit: Duration::from_secs(10 * 60),
         }
     }
 }

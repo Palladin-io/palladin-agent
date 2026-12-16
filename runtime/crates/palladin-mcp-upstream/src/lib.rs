@@ -8,17 +8,23 @@
 
 mod allowance;
 mod client;
+mod loopback;
 mod network;
 mod oauth;
 mod param_headers;
+mod sign_in;
 mod transport;
 
 pub use allowance::AnswerBudget;
 pub use client::UpstreamClient;
+pub use loopback::Loopback;
 pub use network::Network;
 pub use oauth::{
     OAuthClient, RefreshFailure, TokenEndpoint, TokenGrant, discover_token_endpoint, refresh,
     revoke,
+};
+pub use sign_in::{
+    Authorization, AuthorizationServer, ClientKind, SignInError, SignInRequest, account_of,
 };
 
 /// Whether the `x-mcp-header` annotations of a tool are valid. The MCP specification demands that

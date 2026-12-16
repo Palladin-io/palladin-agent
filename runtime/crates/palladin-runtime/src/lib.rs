@@ -23,7 +23,8 @@ use browser_pairing::{
 pub use discovery::McpServerSummary;
 pub use mcp::{
     MAX_FOREIGN_BYTES, McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest,
-    McpFailure, McpServerAccess, McpServers, McpToolsOutcome, PALLADIN_MARK, ServedMcpServer,
+    McpFailure, McpReconnectOutcome, McpServerAccess, McpServers, McpSignIn, McpToolsOutcome,
+    PALLADIN_MARK, ServedMcpServer,
 };
 pub use mcp_audit::McpAuditReport;
 pub use submission::{
@@ -236,6 +237,7 @@ pub enum RuntimeOperation {
     McpTools,
     McpCall,
     McpRequest,
+    McpReconnect,
     ReportCredentialStale,
     SubmitEntry,
     SubmissionStatus,
@@ -260,6 +262,7 @@ impl RuntimeOperation {
             Self::McpTools => "mcp_tools",
             Self::McpCall => "mcp_call",
             Self::McpRequest => "mcp_request",
+            Self::McpReconnect => "mcp_reconnect",
             Self::ReportCredentialStale => "report_credential_stale",
             Self::SubmitEntry => "submit_entry",
             Self::SubmissionStatus => "submission_status",
@@ -284,6 +287,7 @@ impl RuntimeOperation {
             Self::McpTools => AuthorizationPrompt::McpTools,
             Self::McpCall => AuthorizationPrompt::McpCall,
             Self::McpRequest => AuthorizationPrompt::McpRequest,
+            Self::McpReconnect => AuthorizationPrompt::McpReconnect,
             Self::ReportCredentialStale => AuthorizationPrompt::ReportCredentialStale,
             Self::SubmitEntry => AuthorizationPrompt::SubmitEntry,
             Self::SubmissionStatus => AuthorizationPrompt::Status,
@@ -384,6 +388,11 @@ pub enum OperationDescriptor {
         reason: String,
         wait: WaitOptions,
     },
+    McpReconnect {
+        surface: InvocationSurface,
+        server: String,
+        vault: Option<String>,
+    },
     ReportCredentialStale {
         surface: InvocationSurface,
         vault_id: String,
@@ -442,6 +451,7 @@ impl OperationDescriptor {
             Self::McpTools { .. } => RuntimeOperation::McpTools,
             Self::McpCall { .. } => RuntimeOperation::McpCall,
             Self::McpRequest { .. } => RuntimeOperation::McpRequest,
+            Self::McpReconnect { .. } => RuntimeOperation::McpReconnect,
             Self::ReportCredentialStale { .. } => RuntimeOperation::ReportCredentialStale,
             Self::SubmitEntry { .. } => RuntimeOperation::SubmitEntry,
             Self::SubmissionStatus { .. } => RuntimeOperation::SubmissionStatus,
@@ -578,6 +588,15 @@ impl OperationDescriptor {
                 encoder.optional(vault.as_deref());
                 encoder.field(tool.as_bytes());
                 encoder.field(arguments_digest);
+            }
+            Self::McpReconnect {
+                surface,
+                server,
+                vault,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(server.as_bytes());
+                encoder.optional(vault.as_deref());
             }
             Self::McpRequest {
                 surface,

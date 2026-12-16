@@ -76,6 +76,15 @@ impl Reply {
         }
     }
 
+    /// The JSON body, so that a script can change one field of an answer.
+    #[must_use]
+    pub fn json_body(&self) -> Value {
+        match self.chunks.first() {
+            Some(Chunk::Bytes(body)) => serde_json::from_slice(body).unwrap_or_default(),
+            _ => Value::Null,
+        }
+    }
+
     #[must_use]
     pub fn json(status: u16, body: &Value) -> Self {
         Self::new(status, "application/json", body.to_string())

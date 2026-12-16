@@ -82,6 +82,10 @@ pub(super) struct Served {
     pub date_from_lease: Option<&'static str>,
     pub leases_issued: u32,
     pub lease_life: std::time::Duration,
+    pub agents_can_reconnect: bool,
+    /// An Agent may sign in once an hour.
+    pub reconnect_attempted: bool,
+    pub client_document: Option<&'static str>,
 }
 
 pub(super) struct Lease {
@@ -291,6 +295,9 @@ impl FakePalladin {
             date_from_lease: None,
             leases_issued: 0,
             lease_life: std::time::Duration::from_secs(60),
+            agents_can_reconnect: true,
+            reconnect_attempted: false,
+            client_document: None,
         }));
         let (state, route_ids) = (Arc::clone(&served), ids.clone());
         let address = serve_plain(move |request| {
@@ -392,6 +399,9 @@ impl Served {
             ids.scope.vault_id, ids.scope.entry_id
         );
         match path {
+            "/api/agent/mcp-oauth-client" => {
+                Reply::json(200, &json!({ "clientMetadataUrl": self.client_document }))
+            }
             "/api/agent/vault-manifests" => Reply::json(200, &manifests(ids)),
             "/api/agent/encryption-key" => Reply::json(
                 200,
@@ -455,7 +465,20 @@ impl Served {
                 Some("token-state") if self.limit_saves => {
                     Reply::empty(429).with_header("Retry-After", "1")
                 }
-                Some("token-state") => self.save_token_state(ids, &request.body),
+                Some(route @ ("token-state" | "reconnection")) => {
+                    self.save_token_state(ids, &request.body, route == "reconnection")
+                }
+                Some("reconnect-attempts") if !self.agents_can_reconnect => {
+                    refused(403, "mcp-agent-reconnect-disabled")
+                }
+                Some("reconnect-attempts") if self.reconnect_attempted => {
+                    refused(429, "mcp-reconnect-limit").with_header("Retry-After", "3600")
+                }
+                Some("reconnect-attempts") => {
+                    self.reconnect_attempted = true;
+                    Reply::empty(204)
+                }
+                Some("reconnect-failed") if self.reconnect_attempted => Reply::empty(204),
                 Some("reconnect-required") => self.reconnect_required(&request.body),
                 Some("uses") => Reply::json(200, &json!({ "queryCount": 1, "remainingUses": 1 })),
                 _ => Reply::json(404, &Value::Null),
@@ -572,7 +595,11 @@ impl Served {
         if let Some(date) = self.date_from_lease.take() {
             self.date = Some(date);
         }
-        if self.connection_state == "reconnectRequired" {
+        if body["purpose"] == "reconnect" {
+            if !self.reconnect_attempted {
+                return refused(409, "mcp-reconnect-attempt-required");
+            }
+        } else if self.connection_state == "reconnectRequired" {
             return refused(409, "mcp-reconnect-required");
         }
         let now = std::time::Instant::now();
@@ -600,7 +627,7 @@ impl Served {
             &json!({
                 "leaseToken": token,
                 "expiresAt": self.time_in(life),
-                "stateRevision": self.state_revision.to_string(),
+                "stateRevision": (self.state_revision > 0).then(|| self.state_revision.to_string()),
                 "stateKeyVersion": self.state_sealed_version,
                 "tokenState": self.sealed_token_state(ids),
             }),
@@ -608,7 +635,7 @@ impl Served {
     }
 
     /// Accepts an expired lease nobody took over, and opens what it stores, as a reader would.
-    fn save_token_state(&mut self, ids: &Ids, body: &Value) -> Reply {
+    fn save_token_state(&mut self, ids: &Ids, body: &Value, reconnection: bool) -> Reply {
         let context = |revision| {
             McpObjectContext::token_state(ids.scope, revision, self.state_sealed_version)
         };
@@ -632,19 +659,22 @@ impl Served {
                 &json!({ "stateRevision": self.state_revision.to_string() }),
             );
         }
-        if self.connection_state == "reconnectRequired" {
+        if !reconnection && self.connection_state == "reconnectRequired" {
             return refused(409, "mcp-reconnect-required");
         }
         let held = self.lease.as_ref();
         if held.is_none_or(|lease| body["leaseToken"] != lease.token.as_str()) {
             return refused(409, "mcp-lease-lost");
         }
-        let revision = self.state_revision.to_string();
-        if body["expectedStateRevision"] != revision.as_str() {
+        let revision = (self.state_revision > 0).then(|| self.state_revision.to_string());
+        if body["expectedStateRevision"] != json!(revision) {
             return refused(409, "mcp-state-stale");
         }
         let state = open(self.state_revision + 1).expect("the next revision, correctly sealed");
         self.token_state = Some(state);
+        if reconnection {
+            self.connection_state = "connected";
+        }
         self.state_revision += 1;
         self.lease = None;
         Reply::json(

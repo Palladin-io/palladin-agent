@@ -521,6 +521,14 @@ pub enum McpCommand {
     Call(McpCallArgs),
     /// Ask the Vault members for access to an MCP server.
     Request(McpRequestArgs),
+    /// Sign in again to an MCP server whose sign-in is over. Members can switch this off.
+    Reconnect {
+        /// Entry ID or label of the MCP server, as shown by search.
+        server: String,
+        /// Vault of a server that search does not show. The server must then be an Entry ID.
+        #[arg(long, value_name = "VAULT_ID")]
+        vault: Option<String>,
+    },
     /// Add the MCP servers this Agent may use to an MCP client and keep them up to date.
     Install {
         #[arg(long)]

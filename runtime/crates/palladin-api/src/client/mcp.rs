@@ -13,8 +13,8 @@ use thiserror::Error;
 use super::{ApiClient, ApiError, encode_component, read_bounded_response_with_limit};
 
 const MAX_MCP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// The longest wait Palladin asks for is the ten minutes between two tool proposals.
-const MAX_RETRY_AFTER_SECONDS: u64 = 600;
+/// The longest wait Palladin asks for is the hour between two sign-ins of an Agent.
+const MAX_RETRY_AFTER_SECONDS: u64 = 3600;
 
 /// Why Palladin refused an MCP request.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -51,6 +51,12 @@ pub enum McpRejection {
     StateStale,
     #[error("a member must reconnect this MCP server")]
     ReconnectRequired,
+    #[error("the members do not let Agents reconnect this MCP server")]
+    AgentReconnectDisabled,
+    #[error("this Agent tried to reconnect a short time ago; try again in {retry_after_seconds} s")]
+    ReconnectLimit { retry_after_seconds: u64 },
+    #[error("the time for this sign-in is over")]
+    ReconnectAttemptRequired,
     #[error("Palladin limits how often this Agent may ask; try again in {retry_after_seconds} s")]
     RateLimited { retry_after_seconds: u64 },
 }
@@ -76,6 +82,11 @@ impl McpRejection {
             (_, Some("mcp-lease-lost")) => Self::LeaseLost,
             (_, Some("mcp-state-stale")) => Self::StateStale,
             (_, Some("mcp-reconnect-required")) => Self::ReconnectRequired,
+            (_, Some("mcp-agent-reconnect-disabled")) => Self::AgentReconnectDisabled,
+            (_, Some("mcp-reconnect-limit")) => Self::ReconnectLimit {
+                retry_after_seconds,
+            },
+            (_, Some("mcp-reconnect-attempt-required")) => Self::ReconnectAttemptRequired,
             (_, Some("not-granted")) => Self::NotGranted,
             (_, Some("method-not-allowed")) => Self::MethodNotAllowed,
             (_, Some("expired")) => Self::Expired,
@@ -173,6 +184,14 @@ pub struct McpRefreshLease {
     pub state_revision: Option<String>,
     pub state_key_version: u32,
     pub token_state: Option<McpObjectEnvelope>,
+}
+
+/// What a lease is for. Palladin gives one to reconnect only after this Agent registered a
+/// sign-in.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpLeasePurpose {
+    Refresh,
+    Reconnect,
 }
 
 /// Why a server needs a new sign-in or key.
@@ -338,21 +357,26 @@ impl ApiClient {
         &self,
         vault_id: &str,
         entry_id: &str,
+        purpose: McpLeasePurpose,
         lease_token: Option<&str>,
     ) -> Result<McpRefreshLease, ApiError> {
-        let body = match lease_token {
+        let mut body = match lease_token {
             Some(token) => serde_json::json!({ "leaseToken": token }),
             None => serde_json::json!({}),
         };
+        if purpose == McpLeasePurpose::Reconnect {
+            body["purpose"] = "reconnect".into();
+        }
         self.mcp_post(vault_id, entry_id, "refresh-lease", &body)
             .await
     }
 
-    /// Saves renewed tokens. Repeating the same bytes is safe.
+    /// Saves renewed tokens, or those of a new sign-in. Repeating the same bytes is safe.
     pub async fn save_mcp_token_state(
         &self,
         vault_id: &str,
         entry_id: &str,
+        purpose: McpLeasePurpose,
         lease_token: &str,
         expected_state_revision: Option<&str>,
         token_state: &McpObjectEnvelope,
@@ -362,9 +386,60 @@ impl ApiClient {
             "expectedStateRevision": expected_state_revision,
             "tokenState": token_state,
         });
-        self.mcp_send(Method::PUT, vault_id, entry_id, "token-state", Some(&body))
+        let action = match purpose {
+            McpLeasePurpose::Refresh => "token-state",
+            McpLeasePurpose::Reconnect => "reconnection",
+        };
+        self.mcp_send(Method::PUT, vault_id, entry_id, action, Some(&body))
             .await
             .map(|_| ())
+    }
+
+    /// Registers that this Agent signs in now. Palladin allows it once an hour.
+    pub async fn start_mcp_reconnect(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({});
+        let action = "reconnect-attempts";
+        self.mcp_send(Method::POST, vault_id, entry_id, action, Some(&body))
+            .await
+            .map(|_| ())
+    }
+
+    /// Tells the members why a registered sign-in failed. `code` is from the closed list of the
+    /// contract.
+    pub async fn report_mcp_reconnect_failed(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        code: &str,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({ "code": code });
+        let action = "reconnect-failed";
+        self.mcp_send(Method::POST, vault_id, entry_id, action, Some(&body))
+            .await
+            .map(|_| ())
+    }
+
+    /// The address of Palladin's public OAuth client document, where the deployment has one.
+    pub async fn get_mcp_client_document(&self) -> Result<Option<String>, ApiError> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Configured {
+            client_metadata_url: Option<String>,
+        }
+        let path = "/api/agent/mcp-oauth-client";
+        let response = self.send(Method::GET, path, None, &[]).await?;
+        let (status, body) =
+            read_bounded_response_with_limit(response, MAX_MCP_RESPONSE_BYTES).await?;
+        if !status.is_success() {
+            return Err(ApiError::Http(status.as_u16()));
+        }
+        serde_json::from_slice::<Configured>(&body)
+            .map(|configured| configured.client_metadata_url)
+            .map_err(|_| ApiError::InvalidResponse)
     }
 
     pub async fn report_mcp_reconnect_required(
@@ -523,13 +598,12 @@ mod tests {
             "agent-token-state",
             "agent-publish-catalog",
             "agent-propose-catalog",
+            "agent-reconnect-attempt",
+            "agent-reconnection",
+            "agent-reconnect-failed",
         ] {
             let errors = route(id)["errors"].clone();
             for error in errors.as_array().expect("errors") {
-                // The runtime does not sign in again yet.
-                if error["onlyForPurpose"] == "reconnect" {
-                    continue;
-                }
                 let status = error["status"].as_u64().expect("status");
                 let status = StatusCode::from_u16(status as u16).expect("status");
                 let code = error["code"].as_str();

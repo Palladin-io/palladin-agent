@@ -78,6 +78,11 @@
       "secretOutput": false
     },
     {
+      "argv": ["--id", "codex", "mcp", "reconnect", "analytics"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
       "argv": ["--id", "codex", "mcp", "uninstall", "--client", "vscode"],
       "name": "mcp",
       "secretOutput": false

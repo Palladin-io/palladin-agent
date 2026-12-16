@@ -1,6 +1,7 @@
 //! Renewing an access token at the authorization server of an MCP server. A refresh token may
 //! work only once, so every failure says whether the server can have used it.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -25,7 +26,7 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 /// Where one authorization server takes refresh tokens, and where it ends a sign-in.
 #[derive(Clone, Debug)]
 pub struct TokenEndpoint {
-    url: Url,
+    pub(crate) url: Url,
     /// Only at the origin of the issuer; another server must not get a token.
     revocation: Option<Url>,
     secret_in_body: bool,
@@ -46,6 +47,9 @@ pub struct TokenGrant {
     /// `None` when the previous one stays valid.
     pub refresh_token: Option<SecretString>,
     pub refresh_expires_in: Option<u64>,
+    /// `None` when the server granted what was asked for.
+    pub scopes: Option<Vec<String>>,
+    pub id_token: Option<SecretString>,
 }
 
 #[derive(Debug)]
@@ -63,18 +67,51 @@ pub enum RefreshFailure {
     Unknown,
 }
 
+/// The metadata of an authorization server (RFC 8414, OpenID Connect Discovery).
+#[derive(Deserialize)]
+pub(crate) struct Metadata {
+    issuer: String,
+    pub(crate) authorization_endpoint: Option<String>,
+    token_endpoint: String,
+    revocation_endpoint: Option<String>,
+    pub(crate) registration_endpoint: Option<String>,
+    token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    pub(crate) code_challenge_methods_supported: Option<Vec<String>>,
+    pub(crate) scopes_supported: Option<Vec<String>>,
+    #[serde(default)]
+    pub(crate) client_id_metadata_document_supported: bool,
+    #[serde(default)]
+    pub(crate) authorization_response_iss_parameter_supported: bool,
+}
+
+pub(crate) enum MetadataError {
+    /// The document is about another issuer, which would get the tokens of this one.
+    OtherIssuer,
+    Failed(UpstreamError),
+}
+
+impl From<UpstreamError> for MetadataError {
+    fn from(error: UpstreamError) -> Self {
+        Self::Failed(error)
+    }
+}
+
 /// Finds the token endpoint in the metadata of `issuer`. No credential is sent.
 pub async fn discover_token_endpoint(
     network: &Network,
     issuer: &str,
 ) -> Result<TokenEndpoint, UpstreamError> {
-    #[derive(Deserialize)]
-    struct Metadata {
-        issuer: String,
-        token_endpoint: String,
-        revocation_endpoint: Option<String>,
-        token_endpoint_auth_methods_supported: Option<Vec<String>>,
+    match fetch_metadata(network, issuer).await {
+        Ok(metadata) => metadata.token_endpoint(),
+        Err(MetadataError::OtherIssuer) => Err(UpstreamError::InvalidResponse),
+        Err(MetadataError::Failed(error)) => Err(error),
     }
+}
+
+pub(crate) async fn fetch_metadata(
+    network: &Network,
+    issuer: &str,
+) -> Result<Metadata, MetadataError> {
     let http = network.http_client()?;
     let find = async {
         for url in metadata_urls(issuer)? {
@@ -85,32 +122,40 @@ pub async fn discover_token_endpoint(
             let mut allowance = Allowance::of(MAX_METADATA_BYTES);
             let body = read_body(response, &mut allowance).await?;
             let metadata = serde_json::from_slice::<Metadata>(&body)
-                .ok()
-                // Another issuer would get the tokens of this one.
-                .filter(|metadata| metadata.issuer == issuer)
-                .ok_or(UpstreamError::InvalidResponse)?;
-            let methods = metadata.token_endpoint_auth_methods_supported;
-            let own_origin = transport::endpoint(issuer)?.origin();
-            let revocation = metadata
-                .revocation_endpoint
-                .and_then(|url| transport::endpoint(&url).ok())
-                .filter(|url| url.origin() == own_origin);
-            return Ok(TokenEndpoint {
-                revocation,
-                url: transport::endpoint(&metadata.token_endpoint)
-                    .map_err(|_| UpstreamError::InvalidResponse)?,
-                // RFC 8414: without the list only HTTP Basic is sure to work.
-                secret_in_body: methods.is_some_and(|methods| {
-                    !methods.iter().any(|method| method == "client_secret_basic")
-                        && methods.iter().any(|method| method == "client_secret_post")
-                }),
-            });
+                .map_err(|_| UpstreamError::InvalidResponse)?;
+            return if metadata.issuer == issuer {
+                Ok(metadata)
+            } else {
+                Err(MetadataError::OtherIssuer)
+            };
         }
-        Err(UpstreamError::InvalidResponse)
+        Err(UpstreamError::InvalidResponse.into())
     };
     tokio::time::timeout(METADATA_TIMEOUT, find)
         .await
         .map_err(|_| UpstreamError::Timeout)?
+}
+
+impl Metadata {
+    pub(crate) fn token_endpoint(&self) -> Result<TokenEndpoint, UpstreamError> {
+        let own_origin = transport::endpoint(&self.issuer)?.origin();
+        let revocation = self
+            .revocation_endpoint
+            .as_deref()
+            .and_then(|url| transport::endpoint(url).ok())
+            .filter(|url| url.origin() == own_origin);
+        let methods = self.token_endpoint_auth_methods_supported.as_ref();
+        Ok(TokenEndpoint {
+            revocation,
+            url: transport::endpoint(&self.token_endpoint)
+                .map_err(|_| UpstreamError::InvalidResponse)?,
+            // RFC 8414: without the list only HTTP Basic is sure to work.
+            secret_in_body: methods.is_some_and(|methods| {
+                !methods.iter().any(|method| method == "client_secret_basic")
+                    && methods.iter().any(|method| method == "client_secret_post")
+            }),
+        })
+    }
 }
 
 /// RFC 8414 first, then OpenID Connect, as the MCP specification orders them.
@@ -134,7 +179,7 @@ fn metadata_urls(issuer: &str) -> Result<Vec<Url>, UpstreamError> {
         .collect()
 }
 
-async fn get(http: &reqwest::Client, mut url: Url) -> Result<Response, UpstreamError> {
+pub(crate) async fn get(http: &reqwest::Client, mut url: Url) -> Result<Response, UpstreamError> {
     for _ in 0..=MAX_METADATA_REDIRECTS {
         let response = http
             .get(url.clone())
@@ -164,13 +209,23 @@ pub async fn refresh(
     refresh_token: &str,
     resource: &str,
 ) -> Result<TokenGrant, RefreshFailure> {
-    let http = network.http_client().map_err(RefreshFailure::NotSent)?;
     let form = [
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
         ("resource", resource),
     ];
-    let (headers, body) = encode(endpoint, client, &form).map_err(RefreshFailure::NotSent)?;
+    ask_for_tokens(network, endpoint, client, &form).await
+}
+
+/// Posts the form exactly once.
+pub(crate) async fn ask_for_tokens(
+    network: &Network,
+    endpoint: &TokenEndpoint,
+    client: OAuthClient<'_>,
+    form: &[(&str, &str)],
+) -> Result<TokenGrant, RefreshFailure> {
+    let http = network.http_client().map_err(RefreshFailure::NotSent)?;
+    let (headers, body) = encode(endpoint, client, form).map_err(RefreshFailure::NotSent)?;
     let exchange = async {
         let response = http
             .post(endpoint.url.clone())
@@ -225,6 +280,12 @@ pub async fn revoke(
     (response.status() == StatusCode::OK)
         .then_some(())
         .ok_or(UpstreamError::InvalidResponse)
+}
+
+/// Sorted and without repetitions, as the stored documents want them.
+pub(crate) fn sorted_scopes(text: &str) -> Vec<String> {
+    let scopes = text.split_ascii_whitespace().map(str::to_owned);
+    scopes.collect::<BTreeSet<_>>().into_iter().collect()
 }
 
 fn encode(
@@ -305,6 +366,8 @@ fn answer(status: StatusCode, body: &[u8]) -> Result<TokenGrant, RefreshFailure>
             expires_in: body["expires_in"].as_u64(),
             refresh_token: token("refresh_token"),
             refresh_expires_in: body["refresh_token_expires_in"].as_u64(),
+            scopes: body["scope"].as_str().map(sorted_scopes),
+            id_token: token("id_token"),
         })
         .ok_or(RefreshFailure::Unknown)
 }

@@ -62,9 +62,10 @@ use palladin_platform::secure_store::{
 };
 use palladin_runtime::{
     BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpAccessDecision,
-    McpAccessRequest, McpCallOutcome, McpCallRequest, McpServers, OperationConnection,
-    OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
-    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, open_system_browser,
+    McpAccessRequest, McpCallOutcome, McpCallRequest, McpReconnectOutcome, McpServers, McpSignIn,
+    OperationConnection, OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved,
+    SubmissionRequest, SubmissionRequestTarget, SubmissionResult, SubmissionSecret,
+    open_system_browser,
 };
 #[cfg(windows)]
 use palladin_windows_broker::BrokerSecretStore;
@@ -858,6 +859,9 @@ async fn mcp(
     match command {
         McpCommand::Call(args) => mcp_call(&service, profile.as_deref(), args).await,
         McpCommand::Request(args) => mcp_request(&service, profile.as_deref(), args).await,
+        McpCommand::Reconnect { server, vault } => {
+            mcp_reconnect(&service, profile.as_deref(), &server, vault.as_deref()).await
+        }
         McpCommand::Install { client, yes } => {
             mcp_install(&service, profile.as_deref(), client, yes).await
         }
@@ -950,6 +954,82 @@ async fn mcp_serve_entry(
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => fail(&error.to_string()),
     }
+}
+
+async fn mcp_reconnect(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    server: &str,
+    vault: Option<&str>,
+) -> ExitCode {
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let descriptor = OperationDescriptor::McpReconnect {
+        surface: InvocationSurface::Cli,
+        server: server.to_owned(),
+        vault: vault.map(str::to_owned),
+    };
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let servers = McpServers::default();
+    let outcome = session
+        .reconnect_mcp_server(
+            &servers,
+            server,
+            vault,
+            &signal_cancellation_token(),
+            |sign_in| {
+                for line in sign_in_lines(sign_in) {
+                    println!("{}", safe_terminal_text(&line));
+                }
+                let _ = io::stdout().flush();
+            },
+        )
+        .await;
+    match outcome {
+        Ok(McpReconnectOutcome::Connected {
+            previous_session_may_be_active,
+        }) => {
+            if previous_session_may_be_active {
+                eprintln!(
+                    "Warning: the earlier sign-in may still be active. Ask a member to end it at the provider."
+                );
+            }
+            println!("The MCP server is connected again.");
+            ExitCode::SUCCESS
+        }
+        Ok(McpReconnectOutcome::Failed(failure)) => emit_output(render_mcp_failure(&failure)),
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+/// An Agent can follow them with its own browser.
+fn sign_in_lines(sign_in: &McpSignIn) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "Open this address in a browser on this computer and sign in at {} within {} minutes:",
+            sign_in.host,
+            sign_in.time_limit.as_secs() / 60
+        ),
+        sign_in.url.clone(),
+    ];
+    if let Some((vault_id, entry_id)) = &sign_in.credential {
+        lines.push(format!(
+            "For the sign-in form use palladin inject with Entry {entry_id} in Vault {vault_id}."
+        ));
+    }
+    lines
 }
 
 async fn mcp_install(

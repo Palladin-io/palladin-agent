@@ -84,9 +84,30 @@ pub(super) struct McpAccess {
     pub(super) key_revision: Option<String>,
     /// For a server with OAuth.
     pub(super) state_keys: Option<Arc<StateKeys>>,
+    pub(super) account: ConfiguredAccount,
     extra_headers: Vec<(String, SecretString)>,
     pub(super) protected: ProtectedLiterals,
     pub(super) references: McpReferences,
+}
+
+/// What the members configured for the sign-in. A new one must stay within it.
+pub(super) struct ConfiguredAccount {
+    pub(super) scopes: Vec<String>,
+    pub(super) subject: Option<String>,
+    pub(super) sign_in_entry_id: Option<String>,
+}
+
+impl ConfiguredAccount {
+    fn of(content: &Value) -> Self {
+        let text = |value: &Value| value.as_str().map(str::to_owned);
+        let auth = &content["auth"];
+        let scopes = auth["scopes"].as_array().into_iter().flatten();
+        Self {
+            scopes: scopes.filter_map(text).collect(),
+            subject: text(&auth["subject"]),
+            sign_in_entry_id: text(&content["signInEntryId"]),
+        }
+    }
 }
 
 /// The common shape of a package payload and a MemberSecret.
@@ -422,6 +443,11 @@ impl McpTarget {
 }
 
 impl McpAccess {
+    /// Whether Palladin still has the configuration this was opened from.
+    pub(super) fn is_configured_as(&self, response: &McpAccessResponse) -> bool {
+        response.mcp_revision == self.revisions.mcp.to_string()
+    }
+
     /// `None` when the token state or the policy does not belong to the configured connection: it
     /// is sealed under another state key version, or the tokens are for another server.
     fn open(
@@ -529,6 +555,7 @@ impl McpAccess {
             api_key,
             key_revision: connection.key_revision.map(str::to_owned),
             state_keys,
+            account: ConfiguredAccount::of(connection.content),
             extra_headers,
             protected,
             references: McpReferences::new(

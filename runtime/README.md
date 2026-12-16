@@ -251,6 +251,20 @@ foreign tools have no `profile` argument. Without access the process keeps runni
 list and sends `tools/list_changed` when that changes. Plain `palladin mcp serve` offers the same
 servers through `mcp_servers`, `mcp_tools` and `mcp_call`.
 
+`palladin mcp reconnect <server>` signs in again after the provider ended the sign-in, where the
+members allow it, at most once an hour. It prints an address for a browser on the same computer and
+waits five minutes for the answer on `127.0.0.1`, or ten when the members chose a Credential for the
+sign-in form, which the Agent fills in with `palladin inject`.
+
+- The sign-in server is the configured one. Without an advertised `iss` its sign-in and token
+  endpoints must be at the origin of the issuer. PKCE with S256 is required.
+- The client is Palladin's public document where the provider supports it and names itself with
+  `iss`; otherwise one that is registered for this sign-in only. It never has a secret.
+- The earlier session is ended before the code is exchanged, under the lease that keeps every other
+  process from using it. A warning says when the provider did not confirm it.
+- Tokens for another account, or with scopes the members did not configure, are dropped and ended.
+  Where the account is unknown, only a member can reconnect.
+
 `palladin --id <profile> mcp install --client claude|cursor|vscode|codex` adds one server to the
 client for each server the Agent has access to, and `uninstall` removes them. It asks first, or
 takes `--yes`. After that agreement, which counts for one client and one profile, the entries follow

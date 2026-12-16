@@ -15,9 +15,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
+use url::Url;
 
 pub use http::{Chunk, Reply, Request, serve_plain};
 use oauth::TokenIssuer;
+pub use oauth::id_token;
 
 pub const MCP_HOST: &str = "mcp.example.com";
 pub const MCP_URL: &str = "https://mcp.example.com/mcp";
@@ -153,6 +155,22 @@ impl FakeUpstream {
         self.state().issuer.sign_in()
     }
 
+    /// The user signs in at the address the runtime shows. Returns where the browser goes next.
+    #[must_use]
+    pub fn authorize(&self, url: &Url) -> Url {
+        let asked = |name: &str| {
+            let mut pairs = url.query_pairs();
+            let found = pairs.find(|(found, _)| found == name).expect(name);
+            found.1.into_owned()
+        };
+        let mut callback = Url::parse(&asked("redirect_uri")).expect("redirect URI");
+        callback
+            .query_pairs_mut()
+            .append_pair("code", &self.state().issuer.authorize(url))
+            .append_pair("state", &asked("state"));
+        callback
+    }
+
     /// What the token endpoint answers to a refresh: the new pair or the OAuth error.
     pub fn refresh(&self, refresh_token: &str) -> Result<(String, String), &'static str> {
         self.state().issuer.refresh(refresh_token)
@@ -270,12 +288,15 @@ impl State {
                 200,
                 &json!({
                     "issuer": format!("https://{AUTH_HOST}"),
+                    "authorization_endpoint": format!("https://{AUTH_HOST}/authorize"),
                     "token_endpoint": format!("https://{AUTH_HOST}/token"),
                     "revocation_endpoint": format!("https://{AUTH_HOST}/revoke"),
+                    "registration_endpoint": format!("https://{AUTH_HOST}/register"),
                     "code_challenge_methods_supported": ["S256"],
                 }),
             ),
-            (AUTH_HOST, "/revoke") => Reply::empty(200),
+            (AUTH_HOST, "/revoke") => self.issuer.revoke(request),
+            (AUTH_HOST, "/register") => self.issuer.register(request),
             (AUTH_HOST, "/token") => self.issuer.token_endpoint(request),
             (MCP_HOST, "/mcp") if self.authorized(request) => self.mcp(request),
             (MCP_HOST, "/mcp") => Reply::json(401, &json!({ "error": "invalid_token" })),

@@ -9,6 +9,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+base64.workspace = true
+sha2.workspace = true
 palladin-mcp-upstream = { path = "../palladin-mcp-upstream", features = ["test-support"] }
 rcgen.workspace = true
 rustls.workspace = true

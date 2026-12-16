@@ -6,7 +6,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use palladin_api::{ApiClient, ApiError, McpReconnectReason, McpRefreshLease, McpRejection};
+use palladin_api::{
+    ApiClient, ApiError, McpLeasePurpose, McpReconnectReason, McpRefreshLease, McpRejection,
+};
 use palladin_crypto::CryptoError;
 use palladin_crypto::mcp_objects::{
     self, ExpectedTokenState, McpDocument, McpEntryScope, McpObjectContext, McpObjectEnvelope,
@@ -58,7 +60,7 @@ impl Tokens {
         }
     }
 
-    fn text(&self, field: &str) -> Option<&str> {
+    pub(super) fn text(&self, field: &str) -> Option<&str> {
         self.document.as_value()[field].as_str()
     }
 
@@ -163,11 +165,7 @@ impl StateKeys {
         grant: &TokenGrant,
         now: OffsetDateTime,
     ) -> Result<(McpObjectEnvelope, Tokens), CryptoError> {
-        let instant = |seconds: u64| {
-            let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
-            now.checked_add(time::Duration::seconds(seconds))
-                .and_then(|at| at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok())
-        };
+        let instant = |seconds| instant(now, seconds);
         let mut state = old.document.as_value().clone();
         state["accessToken"] = json!(grant.access_token.expose_secret());
         state["accessTokenExpiresAt"] = json!(grant.expires_in.and_then(instant));
@@ -179,7 +177,44 @@ impl StateKeys {
         if let Some(expires_in) = grant.refresh_expires_in {
             state["refreshTokenExpiresAt"] = json!(instant(expires_in));
         }
-        let revision = old.revision + 1;
+        self.seal(state, old.revision + 1)
+    }
+
+    /// The first state of a new sign-in of the public client `client_id`.
+    pub(super) fn signed_in(
+        &self,
+        grant: &TokenGrant,
+        client_id: &str,
+        scopes: &[String],
+        subject: &str,
+        revision: u64,
+        now: OffsetDateTime,
+    ) -> Result<(McpObjectEnvelope, Tokens), CryptoError> {
+        let instant = |seconds| instant(now, seconds);
+        let refresh_token = grant.refresh_token.as_ref();
+        let refresh_expires_in = refresh_token.and(grant.refresh_expires_in);
+        let state = json!({
+            "schema": "palladin.mcp-token-state.v1",
+            "issuer": self.issuer,
+            "serverOrigin": self.server_origin,
+            "clientId": client_id,
+            "clientSecret": null,
+            "accessToken": grant.access_token.expose_secret(),
+            "accessTokenExpiresAt": grant.expires_in.and_then(instant),
+            "refreshToken": refresh_token.map(ExposeSecret::expose_secret),
+            "refreshTokenExpiresAt": refresh_expires_in.and_then(instant),
+            "obtainedAt": instant(0),
+            "scopes": scopes,
+            "subject": subject,
+        });
+        self.seal(state, revision)
+    }
+
+    fn seal(
+        &self,
+        state: Value,
+        revision: u64,
+    ) -> Result<(McpObjectEnvelope, Tokens), CryptoError> {
         let context = McpObjectContext::token_state(self.scope, revision, self.version);
         let envelope = mcp_objects::seal_object(&self.key, &context, state)?;
         let tokens = self
@@ -187,6 +222,13 @@ impl StateKeys {
             .ok_or(CryptoError::InvalidProfile)?;
         Ok((envelope, tokens))
     }
+}
+
+/// Whole seconds in UTC, the only form the stored documents know.
+fn instant(now: OffsetDateTime, seconds: u64) -> Option<String> {
+    let seconds = i64::try_from(seconds).unwrap_or(i64::MAX);
+    let at = now.checked_add(time::Duration::seconds(seconds))?;
+    at.replace_nanosecond(0).ok()?.format(&Rfc3339).ok()
 }
 
 /// What this process knows about renewing one server.
@@ -367,6 +409,7 @@ impl RuntimeSession<'_> {
             .lease_mcp_refresh(
                 &vault_id,
                 &entry_id,
+                McpLeasePurpose::Refresh,
                 own.as_ref().map(|(token, _)| &**token),
             )
             .await;
@@ -447,6 +490,7 @@ impl RuntimeSession<'_> {
             api: Arc::clone(&self.api),
             connection: Arc::clone(connection),
             scope: keys.scope,
+            purpose: McpLeasePurpose::Refresh,
             revision: stored_revision,
             token,
             expires: Deadline::at(&expires_at, now),
@@ -718,47 +762,15 @@ impl Renewal {
         });
     }
 
-    /// Repeats the save until Palladin has the tokens, refuses them for good, or the lease
-    /// cannot be kept any longer.
     async fn save(&self, unsaved: Unsaved) {
-        let (vault_id, entry_id) = ids(&self.keys.scope);
-        let expected = (self.tokens.revision > 0).then(|| self.tokens.revision.to_string());
         let mut lease = self.lease.clone();
-        let mut backoff = self.timing.first_backoff;
-        loop {
-            let saved = self
-                .api
-                .save_mcp_token_state(
-                    &vault_id,
-                    &entry_id,
-                    &lease.token,
-                    expected.as_deref(),
-                    &unsaved.envelope,
-                )
-                .await;
-            let wait = match saved {
-                Ok(()) => return self.connection.saved(&unsaved),
-                Err(ApiError::McpRejected(McpRejection::RateLimited {
-                    retry_after_seconds,
-                })) => Duration::from_secs(retry_after_seconds),
-                // Somebody else has the sign-in now, or this Agent has no access any more.
-                Err(ApiError::McpRejected(rejection)) if ends_a_save(rejection) => {
-                    return self.abandon(&unsaved).await;
-                }
-                // Anything else may come from a proxy or pass by itself, and these tokens exist
-                // nowhere else.
-                Err(_) => {
-                    backoff = (backoff * 2).min(Duration::from_secs(30));
-                    backoff
-                }
-            };
-            if wait >= lease.end.remaining() {
-                return self.abandon(&unsaved).await;
-            }
-            tokio::select! {
-                () = tokio::time::sleep(wait) => {}
-                () = async { while lease.extend_in_time().await {} std::future::pending().await } => {}
-            }
+        if lease
+            .save(&unsaved.envelope, self.timing.first_backoff)
+            .await
+        {
+            self.connection.saved(&unsaved);
+        } else {
+            self.abandon(&unsaved).await;
         }
     }
 }
@@ -776,15 +788,18 @@ const fn ends_a_save(rejection: McpRejection) -> bool {
             | McpRejection::GrantExhausted
             | McpRejection::OverlappingGrants
             | McpRejection::InvalidPackage
+            | McpRejection::AgentReconnectDisabled
+            | McpRejection::ReconnectAttemptRequired
     )
 }
 
 /// The right to renew one stored state, and what it takes to keep it.
 #[derive(Clone)]
-struct Lease {
+pub(super) struct Lease {
     api: Arc<ApiClient>,
     connection: Arc<Connection>,
     scope: McpEntryScope,
+    purpose: McpLeasePurpose,
     /// The stored state that the lease is about.
     revision: u64,
     token: Arc<str>,
@@ -802,6 +817,73 @@ enum Extended {
 }
 
 impl Lease {
+    pub(super) fn new(
+        api: &Arc<ApiClient>,
+        connection: &Arc<Connection>,
+        scope: McpEntryScope,
+        purpose: McpLeasePurpose,
+        (token, revision, expires): (&str, u64, Deadline),
+        timing: &Timing,
+    ) -> Self {
+        Self {
+            api: Arc::clone(api),
+            connection: Arc::clone(connection),
+            scope,
+            purpose,
+            revision,
+            token: token.into(),
+            expires,
+            end: Deadline::after(timing.save_limit),
+            extend_before_expiry: timing.extend_before_expiry,
+        }
+    }
+
+    /// Repeats the save until Palladin has the tokens, refuses them for good, or the lease
+    /// cannot be kept any longer. `false` when they are not saved.
+    pub(super) async fn save(
+        &mut self,
+        envelope: &McpObjectEnvelope,
+        first_backoff: Duration,
+    ) -> bool {
+        let (vault_id, entry_id) = ids(&self.scope);
+        let expected = (self.revision > 0).then(|| self.revision.to_string());
+        let mut backoff = first_backoff;
+        loop {
+            let saved = self
+                .api
+                .save_mcp_token_state(
+                    &vault_id,
+                    &entry_id,
+                    self.purpose,
+                    &self.token,
+                    expected.as_deref(),
+                    envelope,
+                )
+                .await;
+            let wait = match saved {
+                Ok(()) => return true,
+                Err(ApiError::McpRejected(McpRejection::RateLimited {
+                    retry_after_seconds,
+                })) => Duration::from_secs(retry_after_seconds),
+                // Somebody else has the sign-in now, or this Agent has no access any more.
+                Err(ApiError::McpRejected(rejection)) if ends_a_save(rejection) => return false,
+                // Anything else may come from a proxy or pass by itself, and these tokens exist
+                // nowhere else.
+                Err(_) => {
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    backoff
+                }
+            };
+            if wait >= self.end.remaining() {
+                return false;
+            }
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = async { while self.extend_in_time().await {} std::future::pending().await } => {}
+            }
+        }
+    }
+
     /// Waits until the lease ends soon and extends it. `false` when it cannot be extended.
     async fn extend_in_time(&mut self) -> bool {
         let wait = self
@@ -827,7 +909,7 @@ impl Lease {
         let (vault_id, entry_id) = ids(&self.scope);
         let extended = self
             .api
-            .lease_mcp_refresh(&vault_id, &entry_id, Some(&self.token))
+            .lease_mcp_refresh(&vault_id, &entry_id, self.purpose, Some(&self.token))
             .await;
         match extended {
             Ok(lease) => {
@@ -858,6 +940,6 @@ impl Lease {
     }
 }
 
-fn ids(scope: &McpEntryScope) -> (String, String) {
+pub(super) fn ids(scope: &McpEntryScope) -> (String, String) {
     (scope.vault_id.to_string(), scope.entry_id.to_string())
 }

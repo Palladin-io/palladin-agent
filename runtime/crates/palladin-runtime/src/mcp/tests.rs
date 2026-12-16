@@ -4,6 +4,8 @@
 mod catalog_tests;
 #[path = "fake_palladin.rs"]
 mod fake_palladin;
+#[path = "reconnect_tests.rs"]
+mod reconnect_tests;
 #[path = "renewal_tests.rs"]
 mod renewal_tests;
 

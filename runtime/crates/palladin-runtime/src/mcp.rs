@@ -5,6 +5,7 @@ mod access;
 mod catalog;
 mod foreign;
 mod publish;
+mod reconnect;
 mod renewal;
 mod serve;
 mod servers;
@@ -28,6 +29,7 @@ use uuid::Uuid;
 use self::access::release;
 use self::catalog::OfferedTool;
 pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
+pub use self::reconnect::{McpReconnectOutcome, McpSignIn};
 use self::renewal::Why;
 pub use self::serve::{McpServerAccess, McpToolsOutcome, ServedMcpServer};
 pub use self::servers::McpServers;
@@ -126,7 +128,7 @@ impl McpFailure {
     fn reconnect_required() -> Self {
         Self::new(
             "mcp-reconnect-required",
-            "this MCP server is not connected; a member must reconnect it in Palladin",
+            "this MCP server is not connected; a member must reconnect it in Palladin. Where the members allow it, an Agent can do it with palladin mcp reconnect",
         )
     }
 }
@@ -206,6 +208,11 @@ impl From<ApiError> for Stop {
                 McpRejection::OverlappingGrants | McpRejection::InvalidPackage,
             ) => "invalid-package",
             ApiError::McpRejected(McpRejection::RateLimited { .. }) => "palladin-rate-limited",
+            ApiError::McpRejected(
+                McpRejection::AgentReconnectDisabled
+                | McpRejection::ReconnectLimit { .. }
+                | McpRejection::ReconnectAttemptRequired,
+            ) => "sign-in-failed",
             ApiError::Transport | ApiError::Http(500..=599) => "palladin-unreachable",
             _ => return Self::Runtime(RuntimeError::Api(error)),
         };

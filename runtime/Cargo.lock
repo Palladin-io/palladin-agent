@@ -2195,10 +2195,12 @@ dependencies = [
 name = "palladin-mcp-fake"
 version = "0.0.24"
 dependencies = [
+ "base64",
  "palladin-mcp-upstream",
  "rcgen",
  "rustls",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
  "url",
@@ -2209,12 +2211,15 @@ name = "palladin-mcp-upstream"
 version = "0.0.24"
 dependencies = [
  "base64",
+ "getrandom 0.4.3",
  "palladin-mcp-fake",
  "reqwest",
  "rustls",
  "secrecy",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "subtle",
  "thiserror",
  "tokio",
  "url",
