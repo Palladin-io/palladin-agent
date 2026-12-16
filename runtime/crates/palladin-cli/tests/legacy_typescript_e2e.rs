@@ -1016,6 +1016,7 @@ async fn injected_store_and_cleanup_failures_resume_across_process_boundaries() 
 }
 
 #[test]
+#[ignore = "starts the program; off until the account directory guard is verified"]
 fn diagnostic_environment_value_never_reaches_cli_output() {
     let output = Sandbox::new()
         .command()

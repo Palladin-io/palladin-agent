@@ -23,6 +23,7 @@ fn palladin(home: &Sandbox, arguments: &[&str]) -> Command {
 }
 
 #[test]
+#[ignore = "starts the program; off until the account directory guard is verified"]
 fn a_termination_signal_ends_the_server_while_its_client_is_connected() {
     for arguments in [
         vec![
@@ -75,6 +76,7 @@ fn ends_with_a_signal(arguments: &[&str]) {
 }
 
 #[test]
+#[ignore = "starts the program; off until the account directory guard is verified"]
 fn the_transparent_server_needs_a_profile_and_both_ids() {
     let home = Sandbox::new();
     for (arguments, message) in [

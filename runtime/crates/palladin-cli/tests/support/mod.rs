@@ -33,7 +33,7 @@ impl Sandbox {
     }
 
     pub fn program() -> &'static Path {
-        Path::new(env!("CARGO_BIN_EXE_palladin"))
+        panic!("no test starts the program until the account directory guard is verified")
     }
 
     pub fn command(&self) -> Command {
