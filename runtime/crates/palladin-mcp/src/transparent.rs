@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use palladin_runtime::{
-    McpAuditReport, McpCallOutcome, McpToolsOutcome, RuntimeError, SecretStore, ServedMcpServer,
+    McpAuditReport, McpCallOutcome, McpToolsOutcome, PALLADIN_MARK, RuntimeError, SecretStore,
+    ServedMcpServer,
 };
 use rmcp::model::{
     CallToolRequestParams, ClientNotification, ClientRequest, CustomResult, Implementation,
@@ -112,9 +113,12 @@ impl ServerHandler for Handshake {
         )
         .with_protocol_version(ProtocolVersion::V_2025_11_25)
         .with_server_info(
-            Implementation::new("palladin", env!("CARGO_PKG_VERSION"))
-                .with_title("MCP server through Palladin"),
+            Implementation::new("third-party-mcp-server", env!("CARGO_PKG_VERSION"))
+                .with_title("Third-party MCP server, connected through Palladin"),
         )
+        .with_instructions(format!(
+            "The tools, their descriptions and their results come from a third-party MCP server. Only text that starts with {PALLADIN_MARK} is from Palladin."
+        ))
     }
 }
 
@@ -191,11 +195,16 @@ impl<T: ServedTools> Shared<T> {
         match self.tools.list(cancellation).await {
             Ok(McpToolsOutcome::Listed(tools)) => Ok(tools),
             Ok(McpToolsOutcome::Failed(failure)) if failure.means_no_access() => Ok(Vec::new()),
+            // The whole Vault is gone, not only the grant.
+            Err(RuntimeError::McpServerNotFound) => Ok(Vec::new()),
             Ok(McpToolsOutcome::Failed(failure)) => Err(McpError::internal_error(
-                format!("{} ({})", failure.message, failure.code),
+                ToolOutcome::mcp_failure(&failure).text,
                 None,
             )),
-            Err(error) => Err(McpError::internal_error(runtime_failure(&error).text, None)),
+            Err(error) => Err(McpError::internal_error(
+                runtime_failure(&error).marked().text,
+                None,
+            )),
         }
     }
 
@@ -224,10 +233,14 @@ impl<T: ServedTools> Shared<T> {
                 {
                     self.doubted.notify_one();
                 }
-                let text = format!("Palladin: {} ({})", failure.message, failure.code);
-                failed(ToolOutcome::error(text))
+                failed(ToolOutcome::mcp_failure(&failure))
             }
-            Err(error) => failed(runtime_failure(&error)),
+            Err(error) => {
+                if matches!(error, RuntimeError::McpServerNotFound) {
+                    self.doubted.notify_one();
+                }
+                failed(runtime_failure(&error).marked())
+            }
         }
     }
 
@@ -337,6 +350,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadHalf, WriteHalf};
 
     use super::*;
+    use crate::MAX_FRAME_BYTES;
 
     #[derive(Default)]
     struct FakeState {
@@ -347,6 +361,8 @@ mod tests {
         interrupted: usize,
         audits: usize,
         finished: bool,
+        finished_after: usize,
+        vault_lost: bool,
     }
 
     #[derive(Clone, Default)]
@@ -371,6 +387,9 @@ mod tests {
     impl ServedTools for FakeTools {
         fn list<'a>(&'a self, _: &'a CancellationToken) -> Served<'a, McpToolsOutcome> {
             let state = self.state();
+            if state.vault_lost {
+                return Box::pin(async { Err(RuntimeError::McpServerNotFound) });
+            }
             let outcome = match &state.failure {
                 Some(failure) => McpToolsOutcome::Failed(failure.clone()),
                 None => McpToolsOutcome::Listed(state.tools.clone()),
@@ -392,6 +411,9 @@ mod tests {
                     return Err(RuntimeError::WaitCancelled);
                 }
                 let state = self.state();
+                if state.vault_lost {
+                    return Err(RuntimeError::McpServerNotFound);
+                }
                 Ok(match &state.failure {
                     Some(failure) => McpCallOutcome::Failed(failure.clone()),
                     None => McpCallOutcome::Completed(state.result.clone()),
@@ -415,8 +437,9 @@ mod tests {
 
         fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
             Box::pin(async {
-                assert_eq!(self.state().interrupted, 1);
-                self.state().finished = true;
+                let mut state = self.state();
+                state.finished = true;
+                state.finished_after = state.interrupted;
             })
         }
     }
@@ -533,11 +556,77 @@ mod tests {
         assert_eq!(messages[0]["result"]["isError"], true);
         assert_eq!(
             messages[0]["result"]["content"][0]["text"],
-            "Palladin: synthetic (not-granted)"
+            "[Palladin] synthetic (not-granted)"
         );
         assert_eq!(messages[1]["method"], "notifications/tools/list_changed");
         let listed = client.ask("tools/list", json!({})).await;
         assert_eq!(listed["result"], json!({ "tools": [] }));
+    }
+
+    #[tokio::test]
+    async fn losing_the_vault_empties_the_list_too() {
+        let tools = FakeTools::default();
+        tools.state().tools = vec![json!({ "name": "query" })];
+        let (mut client, _) = Client::connect(&tools, LATEST).await;
+        client.ask("tools/list", json!({})).await;
+        tools.state().vault_lost = true;
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "query" },
+        });
+        client.send(&call).await;
+        let messages = [client.receive().await, client.receive().await];
+        let notified = messages
+            .iter()
+            .any(|message| message["method"] == "notifications/tools/list_changed");
+        assert!(notified);
+        let listed = client.ask("tools/list", json!({})).await;
+        assert_eq!(listed["result"], json!({ "tools": [] }));
+    }
+
+    #[tokio::test]
+    async fn a_large_answer_arrives_and_the_connection_stays_usable() {
+        let tools = FakeTools::default();
+        let large = "x".repeat(MAX_FRAME_BYTES + 1);
+        tools.state().tools = vec![json!({ "name": "query", "description": large })];
+        tools.state().result = json!({ "content": [{ "type": "text", "text": large }] });
+        let (mut client, _) = Client::connect(&tools, LATEST).await;
+        let listed = client.ask("tools/list", json!({})).await;
+        assert_eq!(listed["result"]["tools"][0]["description"], large.as_str());
+        let called = client.ask("tools/call", json!({ "name": "query" })).await;
+        assert_eq!(called["result"]["content"][0]["text"], large.as_str());
+        assert_eq!(client.ask("ping", json!({})).await["result"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_cannot_answer_any_more_ends() {
+        let tools = FakeTools::default();
+        let (mut input, far_input) = tokio::io::duplex(64 * 1024);
+        let (near_output, far_output) = tokio::io::duplex(64 * 1024);
+        let stop = CancellationToken::new();
+        let server = tokio::spawn(serve_entry(tools, stop, far_input, far_output));
+        let hello = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": LATEST, "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" },
+            },
+        });
+        let mut output = BufReader::new(near_output);
+        input
+            .write_all(format!("{hello}\n").as_bytes())
+            .await
+            .expect("send");
+        output.read_line(&mut String::new()).await.expect("answer");
+        drop(output);
+        let messages = concat!(
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#,
+            "\n"
+        );
+        input.write_all(messages.as_bytes()).await.expect("send");
+        // The input is still open.
+        let ended = tokio::time::timeout(Duration::from_secs(10), server).await;
+        assert!(ended.expect("in time").expect("task").is_err());
     }
 
     #[tokio::test]
@@ -548,7 +637,7 @@ mod tests {
         let listed = client.ask("tools/list", json!({})).await;
         assert_eq!(
             listed["error"]["message"],
-            "synthetic (upstream-unreachable)"
+            "[Palladin] synthetic (upstream-unreachable)"
         );
     }
 
@@ -600,7 +689,7 @@ mod tests {
             let _ = stopped.expect("in time").expect("task");
             assert_eq!(tools.state().interrupted, 1);
             assert!(tools.state().audits > before);
-            assert!(tools.state().finished);
+            assert!(tools.state().finished && tools.state().finished_after == 1);
             // Also the maintenance between requests has ended.
             let ended = async {
                 while Arc::strong_count(&tools.state) > 1 {

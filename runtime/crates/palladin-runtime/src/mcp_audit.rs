@@ -182,12 +182,20 @@ impl QueuedCall {
                 &event.grant_id,
             ]
             .iter()
-            .all(|id| Uuid::try_parse(id).is_ok_and(|uuid| !uuid.is_nil()))
+            .all(|id| {
+                // Only the hyphenated form; the parser takes others too.
+                Uuid::try_parse(id)
+                    .is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string().eq_ignore_ascii_case(id))
+            })
             && event.tool_ref.len() == 22
             && URL_SAFE_NO_PAD
                 .decode(&event.tool_ref)
                 .is_ok_and(|reference| reference.len() == 16)
             && event.runtime == "cli"
+            && event
+                .duration_ms
+                .is_none_or(|duration| i32::try_from(duration).is_ok())
+            && event.occurred_at.ends_with('Z')
             && OffsetDateTime::parse(&event.occurred_at, &Rfc3339).is_ok()
     }
 }
@@ -301,9 +309,10 @@ impl McpAuditQueue {
             self.store(calls)?;
         }
         for instance_id in ended {
-            self.repository
-                .remove_mcp_call_lock(&self.identity_id, &instance_id)
-                .map_err(unusable)?;
+            // A file that cannot be removed is judged again next time.
+            let _ = self
+                .repository
+                .remove_mcp_call_lock(&self.identity_id, &instance_id);
         }
         Ok(())
     }
@@ -540,6 +549,7 @@ impl RuntimeSession<'_> {
                 Err(ApiError::McpRejected(McpRejection::RateLimited {
                     retry_after_seconds,
                 })) => {
+                    report.refused |= !unacceptable.is_empty();
                     queue.postpone_for_limiter(retry_after_seconds).await?;
                     return Ok(false);
                 }

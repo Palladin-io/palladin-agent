@@ -103,6 +103,9 @@ struct Memory {
     /// Outlives the material, so that Palladin cannot go back to older one in between.
     newest: Option<Newest>,
     renewal: RenewalMemory,
+    /// The secrets of this and of earlier material. A server may know an old token and return it
+    /// long after it was renewed.
+    protected: ProtectedLiterals,
 }
 
 impl Memory {
@@ -115,6 +118,10 @@ impl Memory {
             opened.tokens = Some(Arc::clone(&unsaved.tokens));
         }
         opened
+    }
+
+    fn protect(&mut self, literals: &ProtectedLiterals) {
+        self.protected.add(literals);
     }
 
     fn advance_to(&mut self, tokens: &Tokens) {
@@ -184,6 +191,9 @@ type ServerKey = (String, String, Option<String>);
 pub struct McpServers {
     connections: Mutex<HashMap<ServerKey, Arc<Connection>>>,
     released: Mutex<ProtectedLiterals>,
+    /// The clock of each Palladin server minus the local one. A call served from memory asks
+    /// Palladin nothing and would otherwise not know it.
+    clocks: Mutex<HashMap<String, i64>>,
     /// Renewals that must not end with the process.
     renewals: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub(super) timing: Timing,
@@ -212,6 +222,7 @@ impl McpServers {
         Self {
             connections: Mutex::default(),
             released: Mutex::default(),
+            clocks: Mutex::default(),
             renewals: Mutex::default(),
             timing,
             jitter: 0.9 + 0.2 * spread,
@@ -305,6 +316,9 @@ impl Connection {
         }
         memory.newest = Some((access.grant_id.clone(), access.revisions));
         let opened = memory.with_unsaved(opened);
+        for literals in opened.protected() {
+            memory.protect(literals);
+        }
         memory.opened = Some(opened.clone());
         Ok(Some(opened))
     }
@@ -327,6 +341,7 @@ impl Connection {
         let mut memory = locked(&self.memory);
         memory.renewal.start_again();
         memory.advance_to(stored);
+        memory.protect(&stored.protected);
         if let Some(opened) = &mut memory.opened {
             opened.tokens = Some(Arc::clone(stored));
         }
@@ -339,6 +354,7 @@ impl Connection {
         if let Some(opened) = &mut memory.opened {
             opened.tokens = Some(Arc::clone(&unsaved.tokens));
         }
+        memory.protect(&unsaved.tokens.protected);
         memory.renewal.unsaved = Some(unsaved);
     }
 
@@ -355,12 +371,39 @@ impl Connection {
         memory.opened = None;
     }
 
+    /// The access ended, so nothing of it stays in memory.
     pub(super) fn forget(&self) {
-        locked(&self.memory).opened = None;
+        let mut memory = locked(&self.memory);
+        memory.opened = None;
+        memory.protected = ProtectedLiterals::default();
+    }
+
+    /// All secrets this process had for the server, with those of `opened`.
+    pub(super) fn protected(&self, opened: &Opened) -> ProtectedLiterals {
+        let mut protected = locked(&self.memory).protected.clone();
+        for literals in opened.protected() {
+            protected.add(literals);
+        }
+        protected
     }
 }
 
 impl RuntimeSession<'_> {
+    /// Shares Palladin's time between this session and the others of the process.
+    pub(super) fn share_clock(&self, servers: &McpServers) {
+        let mut clocks = locked(&servers.clocks);
+        match self.api.clock_offset() {
+            Some(offset) => {
+                clocks.insert(self.config.host.clone(), offset);
+            }
+            None => {
+                if let Some(offset) = clocks.get(&self.config.host) {
+                    self.api.assume_clock_offset(*offset);
+                }
+            }
+        }
+    }
+
     /// The current access: from memory while it is fresh, otherwise from Palladin. While
     /// Palladin is away the last answer stays valid for as long as Palladin allowed.
     pub(super) async fn current_mcp_access(

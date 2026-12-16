@@ -3,6 +3,7 @@
 
 mod access;
 mod catalog;
+mod foreign;
 mod renewal;
 mod serve;
 mod servers;
@@ -23,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::access::release;
+pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
 use self::renewal::Why;
 pub use self::serve::{McpToolsOutcome, ServedMcpServer};
 pub use self::servers::McpServers;
@@ -302,6 +304,7 @@ impl RuntimeSession<'_> {
     ) -> Result<Value, Stop> {
         let audit = self.mcp_audit_queue()?;
         audit.ensure_capacity().await?;
+        self.share_clock(servers);
         let connection =
             servers.connection(&self.profile.identity_id, request.server, request.vault);
         let (opened, just_renewed) = tokio::select! {
@@ -311,6 +314,7 @@ impl RuntimeSession<'_> {
                 let read = self
                     .current_mcp_access(&connection, request.server, request.vault)
                     .await?;
+                self.share_clock(servers);
                 let opened = self
                     .with_fresh_tokens(servers, &connection, read.clone(), Why::EndsSoon)
                     .await?;
@@ -343,7 +347,8 @@ impl RuntimeSession<'_> {
         };
         let unanswered = in_flight.into_inner();
         if let Some((outcome, code)) = audited_outcome(&result, record.has_intent(), unanswered) {
-            let duration = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let duration = u32::try_from(started.elapsed().as_millis().min(i32::MAX as u128))
+                .unwrap_or_default();
             let known = outcome != McpToolCallOutcome::Denied && code != Some(INTERRUPTED);
             audit
                 .finish(&record, outcome, code, known.then_some(duration))
@@ -388,7 +393,7 @@ impl RuntimeSession<'_> {
         request: &McpCallRequest<'_>,
         call: &AuditedCall<'_>,
     ) -> Result<Value, Stop> {
-        let first = self.call_upstream(opened, request, call, None).await;
+        let first = self.call_upstream(opened, request, call).await;
         if !matches!(first, Err(CallError::Unauthorized)) {
             return Ok(first?);
         }
@@ -422,28 +427,19 @@ impl RuntimeSession<'_> {
         {
             return Err(Stop::Unauthorized);
         }
-        Ok(self
-            .call_upstream(renewed, request, call, Some(rejected))
-            .await?)
+        Ok(self.call_upstream(renewed, request, call).await?)
     }
 
-    /// `previous` is the attempt with an older credential: the server knows that one too and could
-    /// return it now.
     async fn call_upstream(
         &self,
         opened: &Opened,
         request: &McpCallRequest<'_>,
         call: &AuditedCall<'_>,
-        previous: Option<&Opened>,
     ) -> Result<Value, CallError> {
         let access = &opened.access;
-        let secret_in = |text: &Value| {
-            opened
-                .protected()
-                .iter()
-                .any(|literals| literals.occur_in(text))
-                || call.servers.released().occur_in(text)
-        };
+        let mut protected = call.connection.protected(opened);
+        let secret_in =
+            |text: &Value| protected.occur_in(text) || call.servers.released().occur_in(text);
         if secret_in(request.arguments) || secret_in(&Value::from(request.tool)) {
             return Err(McpFailure::new(
                 "secret-in-arguments",
@@ -454,7 +450,7 @@ impl RuntimeSession<'_> {
         let UpstreamTools {
             mut upstream,
             tools,
-        } = self.upstream_tools(opened).await?;
+        } = self.upstream_tools(opened, &protected).await?;
         let tool = tools
             .iter()
             .find(|tool| tool["name"] == request.tool)
@@ -493,11 +489,8 @@ impl RuntimeSession<'_> {
             .call_tool(request.tool, &tool["inputSchema"], request.arguments)
             .await;
         call.in_flight.store(false, Ordering::Relaxed);
-        let released = call.servers.released();
-        let mut protected = opened.protected();
-        protected.extend(previous.into_iter().flat_map(Opened::protected));
-        protected.push(&released);
-        release(result, &protected)
+        protected = call.connection.protected(opened);
+        release(result, &[&protected, &call.servers.released()])
     }
 }
 

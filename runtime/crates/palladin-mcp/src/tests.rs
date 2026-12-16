@@ -105,7 +105,11 @@ struct FakeApplication {
 }
 
 impl McpApplication for FakeApplication {
-    fn mcp_servers<'a>(&'a self, input: McpServersInput) -> ApplicationFuture<'a> {
+    fn mcp_servers<'a>(
+        &'a self,
+        input: McpServersInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             self.profiles.lock().await.push(input.profile);
             ToolOutcome::success("synthetic-servers")
@@ -131,6 +135,11 @@ impl McpApplication for FakeApplication {
         Box::pin(async move {
             self.profiles.lock().await.push(input.profile);
             assert!(input.arguments.is_empty());
+            if input.tool == "large" {
+                // Unknown content becomes text, whose quotes are escaped once more.
+                let content = json!([{ "type": "hologram", "data": "\"".repeat(1024 * 1024) }]);
+                return ToolOutcome::foreign(json!({ "content": content }));
+            }
             ToolOutcome::success("synthetic-call")
         })
     }
@@ -1700,4 +1709,59 @@ fn released_secrets_are_values_and_not_account_names() {
     for value in ["person@example.com", "https://service.example.com"] {
         assert!(!released.contains(&value), "{value}");
     }
+}
+
+#[tokio::test]
+async fn a_large_foreign_answer_does_not_silence_the_other_tools() {
+    let application = FakeApplication::default();
+    let server = PalladinMcpServer::new(application).expect("server");
+    let (client, transport) = tokio::io::duplex(128 * 1024);
+    let (read, write) = tokio::io::split(transport);
+    let task = tokio::spawn(serve_io(server, read, write));
+    let (read, mut write) = tokio::io::split(client);
+    let mut read = BufReader::new(read);
+    let hello = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" },
+        },
+    });
+    send(&mut write, &hello).await;
+    receive(&mut read).await;
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    send(&mut write, &initialized).await;
+    let arguments = json!({ "profile": "first", "server": "analytics", "tool": "large" });
+    for (id, name, arguments) in [
+        (2, "mcp_call", arguments),
+        (
+            3,
+            "search_entries",
+            json!({ "profile": "first", "query": "fixture" }),
+        ),
+    ] {
+        let call = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        send(&mut write, &call).await;
+        let answer = receive(&mut read).await;
+        assert_eq!(answer["id"], id);
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert_eq!(text.len() > MAX_FRAME_BYTES, name == "mcp_call");
+    }
+    write.shutdown().await.expect("shutdown");
+    drop(write);
+    task.await.expect("server task").expect("server result");
+}
+
+#[test]
+fn only_palladin_writes_its_mark() {
+    let failure = palladin_runtime::McpFailure {
+        code: "not-granted",
+        message: "synthetic".to_owned(),
+    };
+    let text = ToolOutcome::mcp_failure(&failure).text;
+    assert_eq!(text, "[Palladin] synthetic (not-granted)");
 }

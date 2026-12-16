@@ -463,7 +463,9 @@ impl ProfileRepository {
         Ok(McpCallLock { _file: file, path })
     }
 
-    /// Instances whose process still runs, and those whose process ended without cleaning up.
+    /// Instances whose process still runs, and those whose process ended without cleaning up. Only
+    /// a process that holds its own lock runs: an unusable file of that name proves nothing and
+    /// must not stop the audit log.
     pub fn mcp_call_instances(
         &self,
         identity_id: &str,
@@ -479,14 +481,16 @@ impl ProfileRepository {
                 Ok(file) => file,
                 // Its process ended properly since the directory was read.
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
+                Err(_) => {
+                    ended.push(instance_id.to_owned());
+                    continue;
+                }
             };
             match fs2::FileExt::try_lock_exclusive(&file) {
-                Ok(()) => ended.push(instance_id.to_owned()),
                 Err(error) if is_lock_contention(&error) => {
                     running.insert(instance_id.to_owned());
                 }
-                Err(error) => return Err(error.into()),
+                _ => ended.push(instance_id.to_owned()),
             }
         }
         Ok((running, ended))

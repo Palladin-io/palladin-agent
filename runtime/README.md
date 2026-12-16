@@ -247,7 +247,14 @@ servers through `mcp_servers`, `mcp_tools` and `mcp_call`.
 A serving process keeps the opened access material, also the credential, in memory only. It asks
 Palladin again after `recheckAfter` and, while Palladin cannot be reached, works until
 `offlineUntil`, at most 60 minutes. A refusal clears the material at once. Grants with a use
-limit do not work offline. The process sends audit events every 30 seconds or after 50 calls.
+limit do not work offline. The process sends audit events every 30 seconds or after 50 calls,
+and says once on standard error when that does not work for two minutes.
+
+Palladin's own messages between foreign texts start with `[Palladin]`; the runtime replaces that
+mark in everything an MCP server sends. Letters that only look alike are not recognised. A result
+or tool list is passed on up to 8 MiB and 100 levels, otherwise that one request fails with
+`upstream-response-too-large`; outgoing frames may therefore have 16 MiB. Eight requests run at
+once: eight results of 4 MiB took 0.1 GB of memory as text and 0.6 GB as the densest JSON.
 
 Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` in the profile
 directory before its result is shown. An intent is written and synced before the call is sent; if

@@ -84,8 +84,23 @@ const LINUX_BROWSER_HOST_NOTICE: &str = "Linux launch check: Chrome or Chromium 
 #[cfg(target_os = "linux")]
 const LINUX_HARDENED_TIER: &str = "Hardened - dedicated Agent UID, authenticated Unix broker, encrypted broker-owned store, and separate executor UID";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Opening a session blocks a thread on the profile lock. With one thread, as on a single-core
+/// machine, its holder could then never finish.
+const MIN_WORKER_THREADS: usize = 2;
+
+fn main() -> ExitCode {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cores.max(MIN_WORKER_THREADS))
+        .enable_all()
+        .build();
+    match runtime {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(_) => fail("the runtime could not start its threads"),
+    }
+}
+
+async fn run() -> ExitCode {
     install_redacted_panic_hook();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(origin) = palladin_cli::browser::ChromeExtensionOrigin::from_native_arguments(

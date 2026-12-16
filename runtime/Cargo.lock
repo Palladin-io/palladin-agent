@@ -2019,7 +2019,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-crypto"
-version = "0.20.0-rc.3"
+version = "0.20.0-rc.4"
 dependencies = [
  "base64",
  "bip39",
@@ -2054,7 +2054,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-crypto-primitives"
-version = "0.20.0-rc.3"
+version = "0.20.0-rc.4"
 dependencies = [
  "argon2",
  "bip39",
@@ -2224,7 +2224,7 @@ dependencies = [
 
 [[package]]
 name = "palladin-mldsa"
-version = "0.20.0-rc.3"
+version = "0.20.0-rc.4"
 dependencies = [
  "cc",
  "getrandom 0.4.3",

@@ -25,6 +25,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::catalog::ToolList;
+use super::foreign::{passed_on, text_without_mark};
 use super::renewal::{StateKeys, Tokens};
 use super::servers::Opened;
 use super::{CallError, McpFailure, Stop};
@@ -34,6 +35,8 @@ use crate::{RuntimeError, RuntimeSession, vault_signing_key};
 const MIN_PROTECTED_LITERAL_BYTES: usize = 8;
 /// Higher for the server URL, whose ordinary parameters also appear in good results.
 const MIN_PROTECTED_QUERY_BYTES: usize = 16;
+/// Two tokens an hour for more than ten days.
+const MAX_PROTECTED_LITERALS: usize = 512;
 const MAX_RATE_LIMIT_WAIT_SECONDS: u64 = 5;
 
 /// The Vault and Entry from Discovery, with the trust this Agent has in that Vault.
@@ -95,7 +98,7 @@ struct Connection<'a> {
     policy_key: &'a [u8],
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ProtectedLiterals(Vec<SecretString>);
 
 impl ProtectedLiterals {
@@ -109,8 +112,16 @@ impl ProtectedLiterals {
         )
     }
 
+    /// Keeps the newest values when there are too many.
     pub(super) fn add(&mut self, others: &Self) {
-        self.0.extend(others.0.iter().cloned());
+        for literal in &others.0 {
+            let known = |own: &SecretString| own.expose_secret() == literal.expose_secret();
+            if !self.0.iter().any(known) {
+                self.0.push(literal.clone());
+            }
+        }
+        let excess = self.0.len().saturating_sub(MAX_PROTECTED_LITERALS);
+        self.0.drain(..excess);
     }
 
     /// Looks at decoded strings, which JSON escapes cannot hide, and at the serialized form,
@@ -590,7 +601,7 @@ impl Opened {
             .is_some_and(|own| own.access_token() != tokens.access_token())
     }
 
-    /// Every value of this server that must not leave the process.
+    /// Every value of the current material that must not leave the process.
     pub(super) fn protected(&self) -> Vec<&ProtectedLiterals> {
         let tokens = self.tokens.as_ref().map(|tokens| &tokens.protected);
         std::iter::once(&self.access.protected)
@@ -622,22 +633,23 @@ impl Opened {
         )?)
     }
 
-    /// The server's current tools that the grant covers and that a client may use.
+    /// The server's current tools that the grant covers and that a client may use. `protected` are
+    /// all secrets this process had for the server, which may know the earlier ones too.
     pub(super) async fn offered_tools(
         &self,
         upstream: &mut UpstreamClient,
+        protected: &ProtectedLiterals,
     ) -> Result<Vec<Value>, CallError> {
-        let protected = self.protected();
         let pages = upstream
             .list_tools()
             .await
-            .map_err(|error| upstream_failure(error, &protected))?;
+            .map_err(|error| upstream_failure(error, &[protected]))?;
         let mut list = ToolList::read(&pages)?;
         list.retain(|tool| {
             // A tool that shows a secret must not reach the model either.
             has_valid_param_headers(&tool["inputSchema"])
                 && self.access.covers(tool)
-                && !protected.iter().any(|literals| literals.occur_in(tool))
+                && !protected.occur_in(tool)
         });
         Ok(list.into_tools())
     }
@@ -652,7 +664,7 @@ pub(super) fn release(
         Ok(result) if protected.iter().any(|literals| literals.occur_in(&result)) => {
             Err(withheld().into())
         }
-        Ok(result) => Ok(result),
+        Ok(result) => Ok(passed_on(result)?),
         Err(error) => Err(upstream_failure(error, protected)),
     }
 }
@@ -676,7 +688,7 @@ fn upstream_failure(error: UpstreamError, protected: &[&ProtectedLiterals]) -> C
     {
         withheld().into()
     } else {
-        McpFailure::new("upstream-error", shown).into()
+        McpFailure::new("upstream-error", text_without_mark(&shown)).into()
     }
 }
 

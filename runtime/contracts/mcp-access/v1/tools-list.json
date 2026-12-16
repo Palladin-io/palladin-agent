@@ -860,6 +860,13 @@
       "error": "list"
     },
     {
+      "name": "result-type-unknown",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"resultType\":\"partial\"}}"
+      ],
+      "error": "list"
+    },
+    {
       "name": "result-type-is-null",
       "messages": [
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}],\"resultType\":null}}"

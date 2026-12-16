@@ -12,10 +12,28 @@ const INTERVAL: Duration = Duration::from_secs(30);
 const MANY: usize = 50;
 
 /// Calls per Agent profile since its queue was last sent.
+/// Two minutes of the regular interval.
+const STUCK_AFTER: u32 = 4;
+
+/// Attempts in a row that left calls behind.
+#[derive(Default)]
+struct Trouble(u32);
+
+impl Trouble {
+    /// Speaks up once, not every 30 seconds.
+    fn note(&mut self, sent: bool) -> Option<&'static str> {
+        self.0 = if sent { 0 } else { self.0.saturating_add(1) };
+        (self.0 == STUCK_AFTER).then_some(
+            "Note: audit records of MCP tool calls cannot be sent to Palladin; they stay queued, and calls stop when the queue is full.",
+        )
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct UnsentCalls {
     calls: Mutex<BTreeMap<String, usize>>,
     many: Notify,
+    trouble: Mutex<Trouble>,
     /// Every profile that made a call.
     profiles: Mutex<BTreeSet<String>>,
 }
@@ -73,7 +91,17 @@ impl UnsentCalls {
     {
         let waiting = self.calls().clone();
         for (profile, count) in waiting {
-            let Ok(report) = send(profile.clone()).await else {
+            let report = send(profile.clone()).await;
+            let sent = report.as_ref().is_ok_and(|report| report.complete);
+            let note = self
+                .trouble
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .note(sent);
+            if let Some(note) = note {
+                eprintln!("{note}");
+            }
+            let Ok(report) = report else {
                 continue;
             };
             for note in report.notes() {
@@ -95,6 +123,17 @@ impl UnsentCalls {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stuck_queue_is_mentioned_once_until_it_moves_again() {
+        let mut trouble = Trouble::default();
+        let notes =
+            |trouble: &mut Trouble, sent: [bool; 6]| sent.map(|sent| trouble.note(sent).is_some());
+        let first = [false, false, false, true, false, false];
+        assert_eq!(notes(&mut trouble, [false; 6]), first);
+        assert!(trouble.note(true).is_none());
+        assert_eq!(notes(&mut trouble, [false; 6]), first);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn calls_are_sent_every_30_seconds_or_after_50_and_kept_until_accepted() {

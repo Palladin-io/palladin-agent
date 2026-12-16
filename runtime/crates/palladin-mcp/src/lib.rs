@@ -30,10 +30,10 @@ use palladin_crypto::ScriptExecutionParameters;
 use palladin_inject::{BrowserTarget, InjectExecution, InjectOperation, InjectServiceError};
 use palladin_runtime::{
     BrowserPairingMetadata, CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome,
-    CredentialExecRequest, CredentialOutputPolicy, InvocationSurface, McpAuditReport,
-    McpCallOutcome, McpCallRequest, McpFailure, McpServers, McpToolsOutcome, OperationConnection,
-    OperationDescriptor, OperatorOutput, RuntimeError, RuntimeService, RuntimeSession, SecretStore,
-    open_system_browser,
+    CredentialExecRequest, CredentialOutputPolicy, InvocationSurface, MAX_FOREIGN_BYTES,
+    McpAuditReport, McpCallOutcome, McpCallRequest, McpFailure, McpServers, McpToolsOutcome,
+    OperationConnection, OperationDescriptor, OperatorOutput, PALLADIN_MARK, RuntimeError,
+    RuntimeService, RuntimeSession, SecretStore, open_system_browser,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -56,6 +56,8 @@ pub use transparent::{ServedTools, serve_entry_stdio};
 use crate::unsent::UnsentCalls;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// An answer of an MCP server may become text inside this server's JSON, which at most doubles it.
+const MAX_OUTGOING_FRAME_BYTES: usize = 2 * MAX_FOREIGN_BYTES + 64 * 1024;
 const MAX_PARALLEL_REQUESTS: usize = 8;
 /// How long calls in progress may take to leave their audit event when the client is gone.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -166,7 +168,11 @@ pub trait McpApplication: Send + Sync + 'static {
         cancellation: CancellationToken,
     ) -> ApplicationFuture<'a>;
 
-    fn mcp_servers<'a>(&'a self, _input: McpServersInput) -> ApplicationFuture<'a> {
+    fn mcp_servers<'a>(
+        &'a self,
+        _input: McpServersInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
         Box::pin(async { ToolOutcome::error("MCP servers are unavailable in this runtime.") })
     }
 
@@ -204,7 +210,8 @@ pub struct NativeApplication<S> {
     pairing_host: ApiHost,
     mcp_servers: McpServers,
     unsent_mcp_calls: UnsentCalls,
-    /// Opening a session blocks on the profile lock, so two at once could block each other.
+    /// Opening a session blocks a thread on the profile lock. MCP operations run in parallel, so
+    /// they take turns; the other tools already exclude each other.
     opening: tokio::sync::Mutex<()>,
 }
 
@@ -229,12 +236,17 @@ impl<S> NativeApplication<S> {
 }
 
 impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
-    async fn open(
+    async fn open_mcp_session(
         &self,
         profile: &str,
         descriptor: OperationDescriptor,
+        cancellation: &CancellationToken,
     ) -> Result<RuntimeSession<'_>, RuntimeError> {
-        let _opening = self.opening.lock().await;
+        let _opening = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled),
+            opening = self.opening.lock() => opening,
+        };
         self.service
             .open_session(
                 Some(profile.trim()),
@@ -253,7 +265,10 @@ impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
                 vault: None,
             };
             // The next hour tries again.
-            if let Ok(session) = self.open(&profile, descriptor).await {
+            if let Ok(session) = self
+                .open_mcp_session(&profile, descriptor, &CancellationToken::new())
+                .await
+            {
                 let _ = session.keep_mcp_servers_alive(&self.mcp_servers).await;
             }
         }
@@ -265,7 +280,7 @@ impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
             server: None,
             vault: None,
         };
-        self.open(&profile, descriptor)
+        self.open_mcp_session(&profile, descriptor, &CancellationToken::new())
             .await?
             .send_mcp_audit()
             .await
@@ -276,20 +291,27 @@ impl<S> McpApplication for NativeApplication<S>
 where
     S: SecretStore + Send + Sync + 'static,
 {
-    fn mcp_servers<'a>(&'a self, input: McpServersInput) -> ApplicationFuture<'a> {
+    fn mcp_servers<'a>(
+        &'a self,
+        input: McpServersInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
         Box::pin(async move {
             let descriptor = OperationDescriptor::McpTools {
                 surface: InvocationSurface::Mcp,
                 server: None,
                 vault: None,
             };
-            let servers = match self.open(&input.profile, descriptor).await {
+            let servers = match self
+                .open_mcp_session(&input.profile, descriptor, &cancellation)
+                .await
+            {
                 Ok(session) => session.list_mcp_servers().await,
                 Err(error) => Err(error),
             };
             match servers {
                 Ok(servers) => pretty_result(&serde_json::json!({ "servers": servers })),
-                Err(error) => runtime_failure(&error),
+                Err(error) => runtime_failure(&error).marked(),
             }
         })
     }
@@ -306,7 +328,10 @@ where
                 vault: input.vault_id.clone(),
             };
             let (server, vault) = (&input.server, input.vault_id.as_deref());
-            let tools = match self.open(&input.profile, descriptor).await {
+            let tools = match self
+                .open_mcp_session(&input.profile, descriptor, &cancellation)
+                .await
+            {
                 Ok(session) => {
                     session
                         .list_mcp_tools(&self.mcp_servers, server, vault, &cancellation)
@@ -315,11 +340,12 @@ where
                 Err(error) => Err(error),
             };
             match tools {
+                // Compact: indentation could make a nested schema many times larger.
                 Ok(McpToolsOutcome::Listed(tools)) => {
-                    pretty_result(&serde_json::json!({ "tools": tools }))
+                    ToolOutcome::success(serde_json::json!({ "tools": tools }).to_string())
                 }
                 Ok(McpToolsOutcome::Failed(failure)) => ToolOutcome::mcp_failure(&failure),
-                Err(error) => runtime_failure(&error),
+                Err(error) => runtime_failure(&error).marked(),
             }
         })
     }
@@ -338,7 +364,10 @@ where
                 arguments: &arguments,
             };
             let descriptor = request.descriptor(InvocationSurface::Mcp);
-            let called = match self.open(&input.profile, descriptor).await {
+            let called = match self
+                .open_mcp_session(&input.profile, descriptor, &cancellation)
+                .await
+            {
                 Ok(session) => {
                     session
                         .call_mcp_tool(&self.mcp_servers, request, &cancellation)
@@ -350,7 +379,7 @@ where
             match called {
                 Ok(McpCallOutcome::Completed(result)) => ToolOutcome::foreign(result),
                 Ok(McpCallOutcome::Failed(failure)) => ToolOutcome::mcp_failure(&failure),
-                Err(error) => runtime_failure(&error),
+                Err(error) => runtime_failure(&error).marked(),
             }
         })
     }
@@ -401,7 +430,6 @@ where
                 Ok(metadata) => metadata,
                 Err(error) => return ToolOutcome::error(error.to_string()),
             };
-            let _opening = self.opening.lock().await;
             match self
                 .service
                 .browser_pair(
@@ -440,7 +468,16 @@ where
                 cursor: input.cursor.clone(),
                 page_size: input.page_size,
             };
-            let session = match self.open(&input.profile, descriptor).await {
+            let session = match self
+                .service
+                .open_session(
+                    Some(input.profile.trim()),
+                    &self.hostname,
+                    &self.connection,
+                    descriptor,
+                )
+                .await
+            {
                 Ok(session) => session,
                 Err(error) => return runtime_failure(&error),
             };
@@ -479,7 +516,16 @@ where
                 field_id: input.field_id.clone(),
                 output: CredentialOutputPolicy::McpSecretResponse,
             };
-            let session = match self.open(&input.profile, descriptor).await {
+            let session = match self
+                .service
+                .open_session(
+                    Some(input.profile.trim()),
+                    &self.hostname,
+                    &self.connection,
+                    descriptor,
+                )
+                .await
+            {
                 Ok(session) => session,
                 Err(error) => return runtime_failure(&error),
             };
@@ -621,7 +667,16 @@ where
                 parameters_digest,
                 output: CredentialOutputPolicy::McpChildProcessWithheld,
             };
-            let session = match self.open(&input.profile, descriptor).await {
+            let session = match self
+                .service
+                .open_session(
+                    Some(input.profile.trim()),
+                    &self.hostname,
+                    &self.connection,
+                    descriptor,
+                )
+                .await
+            {
                 Ok(session) => session,
                 Err(error) => return exec_failure(&error),
             };
@@ -698,7 +753,6 @@ where
                 Err(_) => return ToolOutcome::error("The Inject provider is invalid."),
             };
             let progress = wait.progress.unwrap_or(ProgressMode::Plain);
-            let _opening = self.opening.lock().await;
             let execution = palladin_inject::inject(
                 &self.service,
                 InjectOperation {
@@ -784,7 +838,16 @@ where
                 entry_id: request.entry_id.clone(),
                 code: stale_reason_code_name(request.code).to_owned(),
             };
-            let session = match self.open(&input.profile, descriptor).await {
+            let session = match self
+                .service
+                .open_session(
+                    Some(input.profile.trim()),
+                    &self.hostname,
+                    &self.connection,
+                    descriptor,
+                )
+                .await
+            {
                 Ok(session) => session,
                 Err(error) => return runtime_failure(&error),
             };
@@ -940,7 +1003,7 @@ impl<A: McpApplication> PalladinMcpServer<A> {
             "mcp_servers" => {
                 let input = parse_input::<McpServersInput>(arguments)?;
                 validate_profile(&input.profile)?;
-                self.application.mcp_servers(input).await
+                self.application.mcp_servers(input, cancellation).await
             }
             "mcp_tools" => {
                 let input = parse_input::<McpToolsInput>(arguments)?;
@@ -1090,12 +1153,29 @@ where
         }
     };
     ready(service.peer().clone());
-    service
-        .waiting()
-        .await
-        .map_err(|_| McpServeError::Transport)?;
+    let closed = service.waiting();
+    tokio::pin!(closed);
+    let mut written = None;
+    tokio::select! {
+        served = &mut closed => {
+            served.map_err(|_| McpServeError::Transport)?;
+        }
+        // `rmcp` would go on without a way to answer. The client has to see the end instead.
+        ended = &mut output_bridge => {
+            let ended = matches!(ended, Ok(Ok(())));
+            if !ended {
+                input_bridge.abort();
+                return Err(McpServeError::Transport);
+            }
+            written = Some(());
+            closed.await.map_err(|_| McpServeError::Transport)?;
+        }
+    }
     finish_bridge(&mut input_bridge).await?;
-    finish_bridge(&mut output_bridge).await
+    match written {
+        Some(()) => Ok(()),
+        None => finish_bridge(&mut output_bridge).await,
+    }
 }
 
 async fn finish_bridge(
@@ -1167,7 +1247,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(BoundedLineReader::new(reader, MAX_FRAME_BYTES));
+    let mut reader = BufReader::new(BoundedLineReader::new(reader, MAX_OUTGOING_FRAME_BYTES));
     let mut line = Vec::new();
     let mut server_output_closed = false;
     let mut ready_batches_closed = false;
@@ -2169,7 +2249,7 @@ impl ToolOutcome {
     /// Passes the result on, as text when it holds content that this server cannot represent.
     fn foreign(result: Value) -> Self {
         let is_error = result["isError"] == true;
-        let text = serde_json::to_string_pretty(&result).unwrap_or_default();
+        let text = result.to_string();
         let foreign = serde_json::from_value::<CallToolResult>(result).ok();
         Self {
             text,
@@ -2178,8 +2258,14 @@ impl ToolOutcome {
         }
     }
 
+    /// Shows that Palladin wrote this. The runtime removes the mark from foreign text.
+    fn marked(mut self) -> Self {
+        self.text = format!("{PALLADIN_MARK} {}", self.text);
+        self
+    }
+
     fn mcp_failure(failure: &McpFailure) -> Self {
-        Self::error(format!("{} ({})", failure.message, failure.code))
+        Self::error(format!("{} ({})", failure.message, failure.code)).marked()
     }
 
     fn into_mcp(self) -> CallToolResult {

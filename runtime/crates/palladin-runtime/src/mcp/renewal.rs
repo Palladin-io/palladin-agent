@@ -449,6 +449,7 @@ impl RuntimeSession<'_> {
     /// Renews sign-ins of this process that would otherwise end unused.
     pub async fn keep_mcp_servers_alive(&self, servers: &McpServers) -> Result<(), RuntimeError> {
         self.begin_operation(RuntimeOperation::McpTools)?;
+        self.share_clock(servers);
         for (server, vault, connection) in servers.connections_of(&self.profile.identity_id) {
             // One server that cannot be renewed now must not stop the others.
             if let Ok(opened) = self

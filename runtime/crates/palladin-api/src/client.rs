@@ -309,14 +309,27 @@ pub struct ApiClient {
 }
 
 impl ApiClient {
+    /// Palladin's clock minus the local one in seconds, once a response told it.
+    #[must_use]
+    pub fn clock_offset(&self) -> Option<i64> {
+        *self
+            .clock_offset_seconds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Uses what an earlier client of the same server learned, until a response says better.
+    pub fn assume_clock_offset(&self, seconds: i64) {
+        self.clock_offset_seconds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(seconds);
+    }
+
     /// The current time by Palladin's clock, once a response told it.
     #[must_use]
     pub fn palladin_time(&self) -> Option<OffsetDateTime> {
-        let offset = *self
-            .clock_offset_seconds
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let offset = time::Duration::seconds(offset?);
+        let offset = time::Duration::seconds(self.clock_offset()?);
         Some(OffsetDateTime::now_utc().saturating_add(offset))
     }
 

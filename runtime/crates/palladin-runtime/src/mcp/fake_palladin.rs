@@ -53,6 +53,7 @@ pub(super) struct Served {
     /// State key version the token state is sealed under; the package keeps version 1.
     pub state_sealed_version: u32,
     pub package_revision: u64,
+    pub mcp_revision: u64,
     pub query_limit: Option<u32>,
     pub full: bool,
     /// Applied to the finished access response.
@@ -261,6 +262,7 @@ impl FakePalladin {
             policy_revision: 2,
             state_sealed_version: 1,
             package_revision: 1,
+            mcp_revision: 3,
             query_limit: None,
             full: false,
             tamper: None,
@@ -450,7 +452,7 @@ impl Served {
             "expiresAt": null,
             "queryLimit": self.query_limit,
             "queryCount": 0,
-            "mcpRevision": "3",
+            "mcpRevision": self.mcp_revision.to_string(),
             "packageRevision": package.as_ref().map(|package| package.package_revision.clone()),
             "recheckAfter": self.time_in(self.recheck_seconds),
             "offlineUntil": self.time_in(self.offline_seconds),
@@ -615,7 +617,7 @@ impl Served {
         let encoded = encode_member_secret(&self.member_secret).expect("member secret");
         let grant = McpAccessGrant {
             entry: ids.scope,
-            mcp_revision: 3,
+            mcp_revision: self.mcp_revision,
             grant_id: self.grant,
             agent_id: ids.agent,
             agent_access_epoch: EPOCH,
@@ -635,7 +637,7 @@ impl Served {
         let mut entries = vec![sealed_entry(
             ids,
             ids.scope.entry_id,
-            3,
+            self.mcp_revision,
             "callOnly",
             &self.member_secret,
         )];
