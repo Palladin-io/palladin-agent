@@ -78,6 +78,8 @@ pub(super) struct Served {
     /// Every save is answered with the limiter until this is turned off.
     pub limit_saves: bool,
     pub lease: Option<Lease>,
+    /// The `Date` that this server sends from the next lease on.
+    pub date_from_lease: Option<&'static str>,
     pub leases_issued: u32,
     pub lease_life: std::time::Duration,
 }
@@ -286,6 +288,7 @@ impl FakePalladin {
             grant: ids.grant,
             limit_saves: false,
             lease: None,
+            date_from_lease: None,
             leases_issued: 0,
             lease_life: std::time::Duration::from_secs(60),
         }));
@@ -566,6 +569,9 @@ impl Served {
 
     /// Section 2.6: one holder, extended only with its own token.
     fn refresh_lease(&mut self, ids: &Ids, body: &Value) -> Reply {
+        if let Some(date) = self.date_from_lease.take() {
+            self.date = Some(date);
+        }
         if self.connection_state == "reconnectRequired" {
             return refused(409, "mcp-reconnect-required");
         }

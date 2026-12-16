@@ -12,29 +12,32 @@ use serde_json::Value;
 use url::Url;
 use zeroize::Zeroizing;
 
+use crate::allowance::Allowance;
 use crate::transport::{self, read_body};
 use crate::{Network, UpstreamError};
 
 const MAX_METADATA_BYTES: usize = 256 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_METADATA_REDIRECTS: usize = 3;
+const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
 const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Where one authorization server takes refresh tokens.
+/// Where one authorization server takes refresh tokens, and where it ends a sign-in.
 #[derive(Clone, Debug)]
 pub struct TokenEndpoint {
     url: Url,
+    /// Only at the origin of the issuer; another server must not get a token.
+    revocation: Option<Url>,
     secret_in_body: bool,
 }
 
-/// What the state of the connection says about the client and its token.
-pub struct RefreshRequest<'a> {
-    pub client_id: &'a str,
-    pub client_secret: Option<&'a str>,
+/// The client a sign-in belongs to, as the state of the connection names it.
+#[derive(Clone, Copy)]
+pub struct OAuthClient<'a> {
+    pub id: &'a str,
+    pub secret: Option<&'a str>,
     /// The `token_endpoint_auth_method` the client was registered with, where it is known.
     pub auth_method: Option<&'a str>,
-    pub refresh_token: &'a str,
-    pub resource: &'a str,
 }
 
 pub struct TokenGrant {
@@ -69,6 +72,7 @@ pub async fn discover_token_endpoint(
     struct Metadata {
         issuer: String,
         token_endpoint: String,
+        revocation_endpoint: Option<String>,
         token_endpoint_auth_methods_supported: Option<Vec<String>>,
     }
     let http = network.http_client()?;
@@ -78,15 +82,21 @@ pub async fn discover_token_endpoint(
             if !response.status().is_success() {
                 continue;
             }
-            let mut budget = MAX_METADATA_BYTES;
-            let body = read_body(response, &mut budget).await?;
+            let mut allowance = Allowance::of(MAX_METADATA_BYTES);
+            let body = read_body(response, &mut allowance).await?;
             let metadata = serde_json::from_slice::<Metadata>(&body)
                 .ok()
                 // Another issuer would get the tokens of this one.
                 .filter(|metadata| metadata.issuer == issuer)
                 .ok_or(UpstreamError::InvalidResponse)?;
             let methods = metadata.token_endpoint_auth_methods_supported;
+            let own_origin = transport::endpoint(issuer)?.origin();
+            let revocation = metadata
+                .revocation_endpoint
+                .and_then(|url| transport::endpoint(&url).ok())
+                .filter(|url| url.origin() == own_origin);
             return Ok(TokenEndpoint {
+                revocation,
                 url: transport::endpoint(&metadata.token_endpoint)
                     .map_err(|_| UpstreamError::InvalidResponse)?,
                 // RFC 8414: without the list only HTTP Basic is sure to work.
@@ -150,10 +160,17 @@ async fn get(http: &reqwest::Client, mut url: Url) -> Result<Response, UpstreamE
 pub async fn refresh(
     network: &Network,
     endpoint: &TokenEndpoint,
-    request: &RefreshRequest<'_>,
+    client: OAuthClient<'_>,
+    refresh_token: &str,
+    resource: &str,
 ) -> Result<TokenGrant, RefreshFailure> {
     let http = network.http_client().map_err(RefreshFailure::NotSent)?;
-    let (headers, body) = encode(endpoint, request).map_err(RefreshFailure::NotSent)?;
+    let form = [
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+        ("resource", resource),
+    ];
+    let (headers, body) = encode(endpoint, client, &form).map_err(RefreshFailure::NotSent)?;
     let exchange = async {
         let response = http
             .post(endpoint.url.clone())
@@ -168,8 +185,8 @@ pub async fn refresh(
         let status = response.status();
         let body = match transport::reject_encoded(&response) {
             Ok(()) => {
-                let mut budget = MAX_TOKEN_RESPONSE_BYTES;
-                read_body(response, &mut budget).await.ok()
+                let mut allowance = Allowance::of(MAX_TOKEN_RESPONSE_BYTES);
+                read_body(response, &mut allowance).await.ok()
             }
             Err(_) => None,
         };
@@ -180,9 +197,40 @@ pub async fn refresh(
         .unwrap_or(Err(RefreshFailure::Unknown))
 }
 
+/// Ends the sign-in of a token (RFC 7009), as far as the server can. An `Ok` does not prove it:
+/// servers answer the same for tokens they do not know.
+pub async fn revoke(
+    network: &Network,
+    endpoint: &TokenEndpoint,
+    client: OAuthClient<'_>,
+    token: &str,
+    hint: &str,
+) -> Result<(), UpstreamError> {
+    let url = endpoint
+        .revocation
+        .clone()
+        .ok_or(UpstreamError::InvalidConfiguration)?;
+    let form = [("token", token), ("token_type_hint", hint)];
+    let (headers, body) = encode(endpoint, client, &form)?;
+    let request = network
+        .http_client()?
+        .post(url)
+        .headers(headers)
+        .body(body.as_bytes().to_vec())
+        .send();
+    let response = tokio::time::timeout(REVOCATION_TIMEOUT, request)
+        .await
+        .map_err(|_| UpstreamError::Timeout)?
+        .map_err(|error| transport::classify(&error))?;
+    (response.status() == StatusCode::OK)
+        .then_some(())
+        .ok_or(UpstreamError::InvalidResponse)
+}
+
 fn encode(
     endpoint: &TokenEndpoint,
-    request: &RefreshRequest<'_>,
+    client: OAuthClient<'_>,
+    form: &[(&str, &str)],
 ) -> Result<(HeaderMap, Zeroizing<String>), UpstreamError> {
     let encoded = |pairs: &[(&str, &str)]| {
         url::form_urlencoded::Serializer::new(String::new())
@@ -195,16 +243,12 @@ fn encode(
         HeaderValue::from_static("application/x-www-form-urlencoded"),
     );
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-    let mut form = vec![
-        ("grant_type", "refresh_token"),
-        ("refresh_token", request.refresh_token),
-        ("resource", request.resource),
-    ];
-    let (secret, in_body) = match request.auth_method {
+    let mut form = form.to_vec();
+    let (secret, in_body) = match client.auth_method {
         Some("none") => (None, true),
-        Some("client_secret_post") => (request.client_secret, true),
-        Some("client_secret_basic") => (request.client_secret, false),
-        _ => (request.client_secret, endpoint.secret_in_body),
+        Some("client_secret_post") => (client.secret, true),
+        Some("client_secret_basic") => (client.secret, false),
+        _ => (client.secret, endpoint.secret_in_body),
     };
     match secret {
         Some(secret) if !in_body => {
@@ -212,7 +256,7 @@ fn encode(
             let encode = |text: &str| {
                 url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>()
             };
-            let pair = Zeroizing::new(format!("{}:{}", encode(request.client_id), encode(secret)));
+            let pair = Zeroizing::new(format!("{}:{}", encode(client.id), encode(secret)));
             let basic = Zeroizing::new(format!("Basic {}", STANDARD.encode(pair.as_bytes())));
             let mut value =
                 HeaderValue::from_str(&basic).map_err(|_| UpstreamError::InvalidConfiguration)?;
@@ -220,7 +264,7 @@ fn encode(
             headers.insert(reqwest::header::AUTHORIZATION, value);
         }
         secret => {
-            form.push(("client_id", request.client_id));
+            form.push(("client_id", client.id));
             form.extend(secret.map(|secret| ("client_secret", secret)));
         }
     }

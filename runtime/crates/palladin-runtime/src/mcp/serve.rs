@@ -3,19 +3,21 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use palladin_crypto::mcp_objects::McpDocument;
 use palladin_mcp_upstream::{UpstreamClient, UpstreamError, has_valid_param_headers};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use super::access::{ProtectedLiterals, upstream_failure};
-use super::catalog::ToolList;
+use super::access::{McpAccess, ProtectedLiterals, upstream_failure};
+use super::catalog::{OfferedTool, ToolList};
 use super::foreign::passed_on;
 use super::publish::Listed;
 use super::renewal::Why;
-use super::servers::{Connection, Opened};
+use super::servers::{Connection, Opened, ServerName};
 use super::{
     CallError, McpCallOutcome, McpCallRequest, McpFailure, McpServers, Stop, UpstreamTools,
+    off_thread,
 };
 use crate::discovery::McpServerSummary;
 use crate::{
@@ -52,11 +54,11 @@ impl RuntimeSession<'_> {
     ) -> Result<McpToolsOutcome, RuntimeError> {
         self.begin_operation(RuntimeOperation::McpTools)?;
         let operation = self.operation_cancellation(cancellation)?;
-        let connection = servers.connection(&self.profile.identity_id, server, vault);
+        let name = ServerName::new(server, vault);
         let listed = tokio::select! {
             biased;
             () = operation.token().cancelled() => Err(RuntimeError::WaitCancelled.into()),
-            listed = self.granted_tools(servers, &connection, server, vault) => listed,
+            listed = self.granted_tools(servers, &name) => listed,
         };
         self.ensure_authorized()?;
         match listed {
@@ -72,18 +74,23 @@ impl RuntimeSession<'_> {
     async fn granted_tools(
         &self,
         servers: &McpServers,
-        connection: &Arc<Connection>,
-        server: &str,
-        vault: Option<&str>,
+        name: &ServerName,
     ) -> Result<Vec<Value>, Stop> {
         self.share_clock(servers);
-        let read = self.current_mcp_access(connection, server, vault).await?;
+        let (connection, read) = self.current_mcp_access(servers, name).await?;
+        let connection = &connection;
         self.share_clock(servers);
         let mut opened = self
             .with_fresh_tokens(servers, connection, read.clone(), Why::EndsSoon)
             .await?;
         let mut found = self
-            .upstream_tools(connection, &opened, &connection.protected(&opened))
+            .upstream_tools(
+                servers,
+                connection,
+                &opened,
+                &connection.protected(&opened),
+                None,
+            )
             .await;
         if matches!(found, Err(CallError::Unauthorized)) && opened.same_credential(&read) {
             let renewed = match &opened.tokens {
@@ -97,7 +104,13 @@ impl RuntimeSession<'_> {
             if !renewed.same_credential(&opened) {
                 opened = renewed;
                 found = self
-                    .upstream_tools(connection, &opened, &connection.protected(&opened))
+                    .upstream_tools(
+                        servers,
+                        connection,
+                        &opened,
+                        &connection.protected(&opened),
+                        None,
+                    )
                     .await;
             } else if opened.tokens.is_none() {
                 self.report_rejected_key(&opened).await;
@@ -121,13 +134,15 @@ impl RuntimeSession<'_> {
     }
 
     /// Lists the tools of the server and leaves those that the grant covers and that a client may
-    /// use. `protected` are all secrets this process had for the server, which may know the
+    /// use, or just the tool named `only`. `protected` are all secrets this process had for the server, which may know the
     /// earlier ones too.
     pub(super) async fn upstream_tools(
         &self,
+        servers: &McpServers,
         connection: &Connection,
         opened: &Opened,
         protected: &ProtectedLiterals,
+        only: Option<&str>,
     ) -> Result<UpstreamTools, CallError> {
         // Before the server is contacted: without a verified catalog it has nothing to offer.
         let approved = if opened.access.requires_approval {
@@ -135,36 +150,73 @@ impl RuntimeSession<'_> {
         } else {
             None
         };
-        let mut upstream: UpstreamClient =
-            opened.connect(&self.mcp_network, self.palladin_time())?;
+        let network = servers.network(&self.mcp_network);
+        let mut upstream: UpstreamClient = opened.connect(&network, self.palladin_time())?;
         let pages = upstream
             .list_tools()
             .await
             .map_err(|error| upstream_failure(error, &[protected]))?;
         let listed = Arc::new(Listed {
-            tools: ToolList::read(&pages)?,
+            pages,
             protocol_version: upstream.protocol_version().to_owned(),
         });
-        connection.catalog(|catalog| catalog.listed = Some(Arc::clone(&listed)));
-        let (mut tools, waiting) = match approved {
-            None => (listed.tools.current(), BTreeSet::new()),
-            Some(approved) => listed
-                .tools
-                .approved(&approved, &opened.access.references)
-                .map_err(Stop::from)?,
-        };
-        tools.retain(|tool| {
-            // A tool that shows a secret must not reach the model either.
-            has_valid_param_headers(&tool.input_schema)
-                && opened.access.covers(&tool.definition)
-                && !protected.occur_in(&tool.definition)
+        let (list, access, protected) = (
+            Arc::clone(&listed),
+            Arc::clone(&opened.access),
+            protected.clone(),
+        );
+        let only = only.map(str::to_owned);
+        let offered = off_thread(upstream.answer_bytes(), move || {
+            offered_tools(
+                &list,
+                &access,
+                approved.as_deref(),
+                &protected,
+                only.as_deref(),
+            )
         });
+        let (tools, waiting) = offered.await?;
+        upstream.release_answers();
+        connection.catalog(|catalog| catalog.listed = Some(listed));
         Ok(UpstreamTools {
             upstream,
             tools,
             waiting,
         })
     }
+}
+
+/// The tools that the grant covers and that a client may use, and the names that wait for a
+/// member.
+fn offered_tools(
+    listed: &Listed,
+    access: &McpAccess,
+    approved: Option<&McpDocument>,
+    protected: &ProtectedLiterals,
+    only: Option<&str>,
+) -> Result<(Vec<OfferedTool>, BTreeSet<String>), McpFailure> {
+    let mut list = ToolList::read(&listed.pages)?;
+    // Its tools could not be shown to the members, so hiding only this one would let the server
+    // change the others unseen.
+    if list.shows(protected) {
+        return Err(McpFailure::new(
+            "protected-literal-detected",
+            "the MCP server shows a secret of this connection in its tool list, so none of its tools can be used; a member should check this server",
+        ));
+    }
+    if let Some(only) = only {
+        list.keep_only(|tool| tool["name"] == only);
+    }
+    let (mut tools, waiting) = match approved {
+        None => (list.current(), BTreeSet::new()),
+        Some(approved) => list
+            .approved(approved, &access.references)
+            .map_err(|_| McpFailure::invalid_package())?,
+    };
+    tools.retain(|tool| {
+        has_valid_param_headers(tool.input_schema()) && access.covers(&tool.definition)
+    });
+    Ok((tools, waiting))
 }
 
 impl McpFailure {

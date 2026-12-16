@@ -1023,7 +1023,11 @@ fn ensure_private_directory(path: &Path) -> Result<(), std::io::Error> {
                     "profile directory parent is not a real directory",
                 ));
             }
-            match fs::create_dir(path) {
+            let mut builder = fs::DirBuilder::new();
+            // Private from the first moment, also for another process that creates it too.
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(path) {
                 Ok(()) => {
                     #[cfg(unix)]
                     {

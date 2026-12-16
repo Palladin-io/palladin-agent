@@ -33,7 +33,8 @@ impl Trouble {
 pub(crate) struct UnsentCalls {
     calls: Mutex<BTreeMap<String, usize>>,
     many: Notify,
-    trouble: Mutex<Trouble>,
+    /// For each profile: one that works must not hide one that does not.
+    trouble: Mutex<BTreeMap<String, Trouble>>,
     /// Every profile that made a call.
     profiles: Mutex<BTreeSet<String>>,
 }
@@ -97,6 +98,8 @@ impl UnsentCalls {
                 .trouble
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
+                .entry(profile.clone())
+                .or_default()
                 .note(sent);
             if let Some(note) = note {
                 eprintln!("{note}");
@@ -133,6 +136,24 @@ mod tests {
         assert_eq!(notes(&mut trouble, [false; 6]), first);
         assert!(trouble.note(true).is_none());
         assert_eq!(notes(&mut trouble, [false; 6]), first);
+    }
+
+    #[tokio::test]
+    async fn a_profile_that_works_does_not_hide_a_stuck_one() {
+        let unsent = UnsentCalls::default();
+        for _ in 0..STUCK_AFTER {
+            unsent.add("stuck");
+            unsent.add("working");
+            let send = |profile: String| {
+                std::future::ready(Ok(McpAuditReport {
+                    complete: profile == "working",
+                    ..McpAuditReport::default()
+                }))
+            };
+            unsent.send(send).await;
+        }
+        let trouble = unsent.trouble.lock().expect("trouble");
+        assert_eq!((trouble["stuck"].0, trouble["working"].0), (STUCK_AFTER, 0));
     }
 
     #[tokio::test(start_paused = true)]

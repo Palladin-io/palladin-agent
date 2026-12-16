@@ -225,8 +225,9 @@ inside the encrypted reason, so Palladin does not see them.
   one or one without a visible schema is hidden, and the difference is proposed to the members. If
   the catalog is not the approved one, the server offers nothing.
 - Otherwise the runtime publishes changed tools to the members' catalog. Both happen after the
-  call, never delay or stop it, and are skipped when a definition contains a secret.
-- A tool whose definition contains a secret of this server is hidden.
+  call and never delay or stop it.
+- A server that shows one of its secrets in any tool definition offers no tools at all. Hiding only
+  that tool would let it change the others without the members seeing it.
 - `tools/call` is sent once. Only after 401, and only with another credential, is it sent a second
   time.
 - An access token with less than five minutes or a fifth of its life left, or one that the server
@@ -259,7 +260,9 @@ Palladin's own messages between foreign texts start with `[Palladin]`; the runti
 mark in everything an MCP server sends. Letters that only look alike are not recognised. A result
 or tool list is passed on up to 8 MiB and 100 levels, otherwise that one request fails with
 `upstream-response-too-large`; outgoing frames may therefore have 16 MiB. Eight requests run at
-once: eight results of 4 MiB took 0.1 GB of memory as text and 0.6 GB as the densest JSON.
+once, and the answers that are read and processed at the same time share 10 MiB. An answer that
+finds no room within five seconds fails with a message that says so. Eight of the densest results
+of 4 MiB then take about 230 MB of live memory, eight of the densest lists of 8 MiB about 390 MB.
 
 Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` in the profile
 directory before its result is shown. An intent is written and synced before the call is sent; if

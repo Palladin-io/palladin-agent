@@ -8,8 +8,8 @@ use palladin_mcp_fake::{
     Chunk, Era, FakeUpstream, MCP_HOST, MCP_URL, OTHER_HOST, Reply, SESSION_ID, tool, tool_result,
 };
 use palladin_mcp_upstream::{
-    RefreshFailure, RefreshRequest, TokenGrant, UpstreamClient, UpstreamError,
-    discover_token_endpoint, has_valid_param_headers, refresh,
+    OAuthClient, RefreshFailure, TokenGrant, UpstreamClient, UpstreamError,
+    discover_token_endpoint, has_valid_param_headers, refresh, revoke,
 };
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -528,14 +528,12 @@ async fn renew_as(
     let endpoint = discover_token_endpoint(&network, ISSUER)
         .await
         .map_err(RefreshFailure::NotSent)?;
-    let request = RefreshRequest {
-        client_id: "https://panel.example.invalid/client.json",
-        client_secret,
+    let client = OAuthClient {
+        id: "https://panel.example.invalid/client.json",
+        secret: client_secret,
         auth_method,
-        refresh_token,
-        resource: MCP_URL,
     };
-    refresh(&network, &endpoint, &request).await
+    refresh(&network, &endpoint, client, refresh_token, MCP_URL).await
 }
 
 #[tokio::test]
@@ -609,14 +607,13 @@ async fn a_lost_answer_is_unknown_and_a_redirect_is_not_followed() {
     let endpoint = discover_token_endpoint(&fake.network(), ISSUER)
         .await
         .expect("endpoint");
-    let request = RefreshRequest {
-        client_id: "c",
-        client_secret: None,
+    let client = OAuthClient {
+        id: "c",
+        secret: None,
         auth_method: None,
-        refresh_token: "r",
-        resource: MCP_URL,
     };
-    let failure = refresh(&fake.unreachable_network(), &endpoint, &request).await;
+    let nowhere = fake.unreachable_network();
+    let failure = refresh(&nowhere, &endpoint, client, "r", MCP_URL).await;
     assert!(matches!(failure, Err(RefreshFailure::NotSent(_))));
 }
 
@@ -665,4 +662,49 @@ async fn metadata_of_another_issuer_or_with_an_unsafe_endpoint_is_refused() {
     });
     let (_, token) = fake.sign_in();
     assert!(renew(&fake, &token, None).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_token_is_revoked_only_at_the_origin_of_the_issuer() {
+    let client = OAuthClient {
+        id: "c",
+        secret: None,
+        auth_method: None,
+    };
+    for (revocation, expected) in [
+        ("https://auth.example.com/revoke", true),
+        ("https://other.example.com/revoke", false),
+        ("https://auth.example.com:8443/revoke", false),
+        ("http://auth.example.com/revoke", false),
+    ] {
+        let fake = fake(Era::Modern).await;
+        fake.once(METADATA, move |_| {
+            Reply::json(
+                200,
+                &json!({
+                    "issuer": ISSUER,
+                    "token_endpoint": "https://auth.example.com/token",
+                    "revocation_endpoint": revocation,
+                }),
+            )
+        });
+        let network = fake.network();
+        let endpoint = discover_token_endpoint(&network, ISSUER)
+            .await
+            .expect("endpoint");
+        let revoked = revoke(&network, &endpoint, client, "synthetic", "refresh_token").await;
+        assert_eq!(revoked.is_ok(), expected, "{revocation}");
+        assert_eq!(fake.revoked_tokens().len(), usize::from(expected));
+    }
+    // A redirect would carry the token on, so it only means failure.
+    let fake = fake(Era::Modern).await;
+    fake.once("/revoke", |_| {
+        Reply::redirect(307, "https://auth.example.com/other")
+    });
+    let endpoint = discover_token_endpoint(&fake.network(), ISSUER)
+        .await
+        .expect("endpoint");
+    let revoked = revoke(&fake.network(), &endpoint, client, "t", "refresh_token").await;
+    assert!(revoked.is_err());
+    assert_eq!(fake.requests().len(), 2);
 }

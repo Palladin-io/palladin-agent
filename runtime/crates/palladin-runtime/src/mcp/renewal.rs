@@ -12,7 +12,8 @@ use palladin_crypto::mcp_objects::{
     self, ExpectedTokenState, McpDocument, McpEntryScope, McpObjectContext, McpObjectEnvelope,
 };
 use palladin_mcp_upstream::{
-    Network, RefreshFailure, RefreshRequest, TokenGrant, discover_token_endpoint, refresh,
+    Network, OAuthClient, RefreshFailure, TokenEndpoint, TokenGrant, discover_token_endpoint,
+    refresh, revoke,
 };
 use secrecy::ExposeSecret;
 use serde_json::{Value, json};
@@ -188,13 +189,6 @@ impl StateKeys {
     }
 }
 
-/// A lease and how long it is ours.
-#[derive(Clone)]
-struct Lease {
-    token: Arc<str>,
-    expires: Deadline,
-}
-
 /// What this process knows about renewing one server.
 #[derive(Default)]
 pub(super) struct RenewalMemory {
@@ -203,9 +197,9 @@ pub(super) struct RenewalMemory {
     /// Renewed tokens that Palladin does not have yet.
     pub(super) unsaved: Option<Unsaved>,
     unknown: Option<Unknown>,
-    /// The last lease of this process, so that it never waits for itself. Palladin ignores a
-    /// token that is not current any more.
-    lease_token: Option<Arc<str>>,
+    /// The last lease of this process, so that it never waits for itself, and when Palladin stops
+    /// extending it. Palladin ignores a token that is not current any more.
+    lease: Option<(Arc<str>, Deadline)>,
     /// The revision whose refresh token is used up, so that it is never sent again.
     over: Option<u64>,
     /// After a refusal of the provider: when it may be asked again, and the wait before that.
@@ -248,7 +242,7 @@ struct Renewal {
     keys: Arc<StateKeys>,
     tokens: Arc<Tokens>,
     lease: Lease,
-    leased_at: Instant,
+    endpoint: Option<TokenEndpoint>,
     /// The second and last request with this refresh token.
     repeated: bool,
     timing: Timing,
@@ -287,6 +281,9 @@ impl RuntimeSession<'_> {
                 let _ = asking.changed().await;
                 continue;
             }
+            if usable && connection.renewal().over == Some(tokens.revision) {
+                return Ok(opened);
+            }
             if connection.renewal().unsaved.is_some() {
                 // Never ask the provider again before the last answer is saved.
                 return if usable {
@@ -316,11 +313,17 @@ impl RuntimeSession<'_> {
             {
                 continue;
             }
-            match self.lease_and_renew(servers, connection, &opened).await {
+            match self
+                .lease_and_renew(servers, connection, &opened, why)
+                .await
+            {
                 Ok(Asked::Use(tokens)) => opened.tokens = Some(tokens),
                 Ok(Asked::NotNow) => {}
                 // The sign-in is over, but its last access token works to its end.
-                Ok(Asked::MustReconnect) if usable => return Ok(opened),
+                Ok(Asked::MustReconnect) if usable => {
+                    connection.renewal().over = Some(tokens.revision);
+                    return Ok(opened);
+                }
                 Ok(Asked::MustReconnect) => {
                     connection.forget();
                     return Err(McpFailure::reconnect_required().into());
@@ -351,16 +354,23 @@ impl RuntimeSession<'_> {
         servers: &McpServers,
         connection: &Arc<Connection>,
         opened: &Opened,
+        why: Why<'_>,
     ) -> Result<Asked, Leasing> {
         let keys = opened.access.state_keys.clone();
         let keys = keys.ok_or_else(|| Stop::from(McpFailure::invalid_package()))?;
-        let own = connection.renewal().lease_token.clone();
-        let leased_at = Instant::now();
+        let own = connection.renewal().lease.clone();
+        // The limit counts from the first issue, so it starts before the request.
+        let new_end = Deadline::after(servers.timing.save_limit);
         let (vault_id, entry_id) = ids(&keys.scope);
         let leased = self
             .api
-            .lease_mcp_refresh(&vault_id, &entry_id, own.as_deref())
+            .lease_mcp_refresh(
+                &vault_id,
+                &entry_id,
+                own.as_ref().map(|(token, _)| &**token),
+            )
             .await;
+        self.share_clock(servers);
         let now = self.palladin_time();
         let McpRefreshLease {
             lease_token,
@@ -378,11 +388,12 @@ impl RuntimeSession<'_> {
             }
             Err(error) => return Err(Stop::from(error).into()),
         };
-        let lease = Lease {
-            token: lease_token.into(),
-            expires: Deadline::at(&expires_at, now),
+        let token = Arc::<str>::from(lease_token);
+        let end = match own {
+            Some((own, end)) if own == token => end,
+            _ => new_end,
         };
-        connection.renewal().lease_token = Some(Arc::clone(&lease.token));
+        connection.renewal().lease = Some((Arc::clone(&token), end));
         let stored_revision = match state_revision.as_deref() {
             Some(text) => revision(Some(text)).map_err(Leasing::Stopped)?,
             None => 0,
@@ -404,12 +415,16 @@ impl RuntimeSession<'_> {
             connection.use_stored(&stored);
             return Ok(Asked::Use(stored));
         }
+        // The answer may have corrected the time.
+        if !why.applies(&stored, now, servers.jitter) {
+            return Ok(Asked::Use(stored));
+        }
         if stored.text("refreshToken").is_none()
             || connection.renewal().over == Some(stored_revision)
         {
             let reason = McpReconnectReason::InvalidGrant {
                 state_revision: &stored_revision.to_string(),
-                lease_token: &lease.token,
+                lease_token: &token,
             };
             // Without this report the next caller finds the same state and reports it.
             let _ = self
@@ -418,19 +433,34 @@ impl RuntimeSession<'_> {
                 .await;
             return Ok(Asked::MustReconnect);
         }
+        if end.remaining() < servers.timing.save_limit / 5 {
+            // Too old to save new tokens for long enough. Without its token it ends by itself.
+            connection.renewal().lease = None;
+            return Err(Leasing::Held);
+        }
         let repeated = connection
             .renewal()
             .unknown
             .as_ref()
             .is_some_and(|unknown| unknown.revision == stored_revision);
-        let renewal = Renewal {
+        let lease = Lease {
+            api: Arc::clone(&self.api),
+            connection: Arc::clone(connection),
+            scope: keys.scope,
+            revision: stored_revision,
+            token,
+            expires: Deadline::at(&expires_at, now),
+            end,
+            extend_before_expiry: servers.timing.extend_before_expiry,
+        };
+        let mut renewal = Renewal {
             api: Arc::clone(&self.api),
             network: self.mcp_network.clone(),
             connection: Arc::clone(connection),
             keys,
             tokens: stored,
             lease,
-            leased_at,
+            endpoint: None,
             repeated,
             timing: servers.timing,
             now,
@@ -454,12 +484,9 @@ impl RuntimeSession<'_> {
     pub async fn keep_mcp_servers_alive(&self, servers: &McpServers) -> Result<(), RuntimeError> {
         self.begin_operation(RuntimeOperation::McpTools)?;
         self.share_clock(servers);
-        for (server, vault, connection) in servers.connections_of(&self.profile.identity_id) {
+        for (name, _) in servers.connections_of(&self.profile.identity_id) {
             // One server that cannot be renewed now must not stop the others.
-            if let Ok(opened) = self
-                .current_mcp_access(&connection, &server, vault.as_deref())
-                .await
-            {
+            if let Ok((connection, opened)) = self.current_mcp_access(servers, &name).await {
                 let _ = self
                     .with_fresh_tokens(servers, &connection, opened, Why::KeepAlive)
                     .await;
@@ -541,27 +568,33 @@ impl Refusal {
 }
 
 impl Renewal {
-    async fn ask_provider(&self) -> (Asked, Option<Unsaved>) {
-        let endpoint = discover_token_endpoint(&self.network, &self.keys.issuer).await;
-        let sent_at = Instant::now();
-        let granted = match endpoint {
+    async fn ask_provider(&mut self) -> (Asked, Option<Unsaved>) {
+        let granted = match discover_token_endpoint(&self.network, &self.keys.issuer).await {
             Ok(endpoint) => {
-                let request = RefreshRequest {
-                    client_id: self.tokens.text("clientId").unwrap_or_default(),
-                    client_secret: self.tokens.text("clientSecret"),
-                    auth_method: self
-                        .keys
-                        .registered
-                        .as_ref()
-                        .filter(|(id, _)| self.tokens.text("clientId") == Some(id))
-                        .map(|(_, method)| method.as_str()),
-                    refresh_token: self.tokens.text("refreshToken").unwrap_or_default(),
-                    resource: &self.keys.resource,
-                };
-                refresh(&self.network, &endpoint, &request).await
+                self.endpoint = Some(endpoint.clone());
+                match self.lease_outlasts_the_request().await {
+                    Some(true) => {}
+                    // Not sent. The caller takes a lease again and sees what happened.
+                    Some(false) => return (Asked::NotNow, None),
+                    None => {
+                        self.refuse(Refusal::Provider { client: false });
+                        return (Asked::NotNow, None);
+                    }
+                }
+                let refresh_token = self.tokens.text("refreshToken").unwrap_or_default();
+                let sent_at = Instant::now();
+                let granted = refresh(
+                    &self.network,
+                    &endpoint,
+                    self.client(),
+                    refresh_token,
+                    &self.keys.resource,
+                );
+                (granted.await, sent_at)
             }
-            Err(error) => Err(RefreshFailure::NotSent(error)),
+            Err(error) => (Err(RefreshFailure::NotSent(error)), Instant::now()),
         };
+        let (granted, sent_at) = granted;
         let failure = match granted {
             Ok(grant) => match self.keys.renewed(&self.tokens, &grant, self.now) {
                 Ok((envelope, tokens)) => {
@@ -596,10 +629,39 @@ impl Renewal {
             RefreshFailure::Refused { client } => Refusal::Provider { client },
             RefreshFailure::NotSent(error) => Refusal::Unreachable(error.code()),
         };
+        self.refuse(refusal);
+        (Asked::NotNow, None)
+    }
+
+    fn refuse(&self, refusal: Refusal) {
         self.connection
             .renewal()
             .refuse(refusal, self.timing.first_refusal_wait);
-        (Asked::NotNow, None)
+    }
+
+    fn client(&self) -> OAuthClient<'_> {
+        let id = self.tokens.text("clientId").unwrap_or_default();
+        let registered = self.keys.registered.as_ref();
+        OAuthClient {
+            id,
+            secret: self.tokens.text("clientSecret"),
+            auth_method: registered
+                .filter(|(registered, _)| registered == id)
+                .map(|(_, method)| method.as_str()),
+        }
+    }
+
+    /// Checked directly before the refresh token is sent: after a sleep somebody else may have
+    /// the lease and may have used the token. `None` when no lease lasts long enough.
+    async fn lease_outlasts_the_request(&mut self) -> Option<bool> {
+        let needed = self.network.token_timeout() + self.timing.lease_margin;
+        if self.lease.expires.remaining() > needed {
+            return Some(true);
+        }
+        if !matches!(self.lease.extend().await, Extended::Kept) {
+            return Some(false);
+        }
+        (self.lease.expires.remaining() > needed).then_some(true)
     }
 
     fn has_client_document(&self) -> bool {
@@ -624,31 +686,25 @@ impl Renewal {
         renewal.over = Some(self.tokens.revision);
     }
 
-    fn holder(&self) -> Holder {
-        Holder {
-            api: Arc::clone(&self.api),
-            connection: Arc::clone(&self.connection),
-            scope: self.keys.scope,
-            revision: self.tokens.revision,
-            lease: self.lease.clone(),
-            end: self.leased_at + self.timing.save_limit,
-            extend_before_expiry: self.timing.extend_before_expiry,
-        }
-    }
-
-    /// The renewed tokens are lost, and the provider took the refresh token of the stored ones.
-    fn abandon(&self, unsaved: &Unsaved) {
-        let spent = unsaved.tokens.text("refreshToken") != self.tokens.text("refreshToken");
+    /// The renewed tokens cannot be saved. The provider took the refresh token of the stored ones,
+    /// so nobody can use that sign-in any more, and it should not stay open.
+    async fn abandon(&self, unsaved: &Unsaved) {
         self.connection.abandon();
-        if spent {
-            self.connection.renewal().over = Some(self.tokens.revision);
+        let new = unsaved.tokens.text("refreshToken");
+        if new == self.tokens.text("refreshToken") {
+            return;
+        }
+        self.connection.renewal().over = Some(self.tokens.revision);
+        if let (Some(endpoint), Some(new)) = (&self.endpoint, new) {
+            // As far as the provider can. Nothing depends on it.
+            let _ = revoke(&self.network, endpoint, self.client(), new, "refresh_token").await;
         }
     }
 
     /// Keeps other processes from sending a refresh token that may be used already.
     fn hold_lease(&self, sent_at: Instant) {
         let held = CancellationToken::new();
-        let mut holder = self.holder();
+        let mut lease = self.lease.clone();
         self.connection.renewal().unknown = Some(Unknown {
             revision: self.tokens.revision,
             sent_at,
@@ -657,7 +713,7 @@ impl Renewal {
         tokio::spawn(async move {
             tokio::select! {
                 () = held.cancelled() => {}
-                () = async { while holder.extend_in_time().await {} } => {}
+                () = async { while lease.extend_in_time().await {} } => {}
             }
         });
     }
@@ -667,8 +723,7 @@ impl Renewal {
     async fn save(&self, unsaved: Unsaved) {
         let (vault_id, entry_id) = ids(&self.keys.scope);
         let expected = (self.tokens.revision > 0).then(|| self.tokens.revision.to_string());
-        let end = self.leased_at + self.timing.save_limit;
-        let mut holder = self.holder();
+        let mut lease = self.lease.clone();
         let mut backoff = self.timing.first_backoff;
         loop {
             let saved = self
@@ -676,7 +731,7 @@ impl Renewal {
                 .save_mcp_token_state(
                     &vault_id,
                     &entry_id,
-                    &holder.lease.token,
+                    &lease.token,
                     expected.as_deref(),
                     &unsaved.envelope,
                 )
@@ -686,54 +741,93 @@ impl Renewal {
                 Err(ApiError::McpRejected(McpRejection::RateLimited {
                     retry_after_seconds,
                 })) => Duration::from_secs(retry_after_seconds),
-                Err(ApiError::Transport | ApiError::Http(500..=599)) => {
+                // Somebody else has the sign-in now, or this Agent has no access any more.
+                Err(ApiError::McpRejected(rejection)) if ends_a_save(rejection) => {
+                    return self.abandon(&unsaved).await;
+                }
+                // Anything else may come from a proxy or pass by itself, and these tokens exist
+                // nowhere else.
+                Err(_) => {
                     backoff = (backoff * 2).min(Duration::from_secs(30));
                     backoff
                 }
-                // Somebody else has the sign-in now, or this Agent has no access any more.
-                Err(_) => return self.abandon(&unsaved),
             };
-            let next = Instant::now() + wait;
-            if next >= end {
-                return self.abandon(&unsaved);
+            if wait >= lease.end.remaining() {
+                return self.abandon(&unsaved).await;
             }
             tokio::select! {
                 () = tokio::time::sleep(wait) => {}
-                () = async { while holder.extend_in_time().await {} std::future::pending().await } => {}
+                () = async { while lease.extend_in_time().await {} std::future::pending().await } => {}
             }
         }
     }
 }
 
-/// Extends one lease with its own token.
-struct Holder {
+/// What Palladin answers when the new tokens can never be saved.
+const fn ends_a_save(rejection: McpRejection) -> bool {
+    matches!(
+        rejection,
+        McpRejection::LeaseLost
+            | McpRejection::StateStale
+            | McpRejection::ReconnectRequired
+            | McpRejection::NotGranted
+            | McpRejection::MethodNotAllowed
+            | McpRejection::Expired
+            | McpRejection::GrantExhausted
+            | McpRejection::OverlappingGrants
+            | McpRejection::InvalidPackage
+    )
+}
+
+/// The right to renew one stored state, and what it takes to keep it.
+#[derive(Clone)]
+struct Lease {
     api: Arc<ApiClient>,
     connection: Arc<Connection>,
     scope: McpEntryScope,
     /// The stored state that the lease is about.
     revision: u64,
-    lease: Lease,
-    end: Instant,
+    token: Arc<str>,
+    expires: Deadline,
+    /// Palladin extends it no longer than this, counted from its first issue.
+    end: Deadline,
     extend_before_expiry: Duration,
 }
 
-impl Holder {
+enum Extended {
+    Kept,
+    /// Palladin may be back before somebody else takes the lease.
+    Later(Duration),
+    Lost,
+}
+
+impl Lease {
     /// Waits until the lease ends soon and extends it. `false` when it cannot be extended.
     async fn extend_in_time(&mut self) -> bool {
         let wait = self
-            .lease
             .expires
             .remaining()
             .saturating_sub(self.extend_before_expiry)
             .max(Duration::from_millis(50));
-        if Instant::now() + wait >= self.end {
+        if wait >= self.end.remaining() {
             return false;
         }
         tokio::time::sleep(wait).await;
+        match self.extend().await {
+            Extended::Kept => true,
+            Extended::Later(wait) => {
+                tokio::time::sleep(wait).await;
+                true
+            }
+            Extended::Lost => false,
+        }
+    }
+
+    async fn extend(&mut self) -> Extended {
         let (vault_id, entry_id) = ids(&self.scope);
         let extended = self
             .api
-            .lease_mcp_refresh(&vault_id, &entry_id, Some(&self.lease.token))
+            .lease_mcp_refresh(&vault_id, &entry_id, Some(&self.token))
             .await;
         match extended {
             Ok(lease) => {
@@ -743,25 +837,23 @@ impl Holder {
                     .api
                     .palladin_time()
                     .unwrap_or_else(OffsetDateTime::now_utc);
-                self.lease = Lease {
-                    token: lease.lease_token.into(),
-                    expires: Deadline::at(&lease.expires_at, now),
-                };
-                self.connection.renewal().lease_token = Some(Arc::clone(&self.lease.token));
-                lease.state_revision == (self.revision > 0).then(|| self.revision.to_string())
+                self.token = lease.lease_token.into();
+                self.expires = Deadline::at(&lease.expires_at, now);
+                self.connection.renewal().lease = Some((Arc::clone(&self.token), self.end));
+                let revision = (self.revision > 0).then(|| self.revision.to_string());
+                if lease.state_revision == revision {
+                    Extended::Kept
+                } else {
+                    Extended::Lost
+                }
             }
-            // Palladin may be back before somebody else takes the lease.
             Err(ApiError::Transport | ApiError::Http(500..=599)) => {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                true
+                Extended::Later(Duration::from_secs(1))
             }
             Err(ApiError::McpRejected(McpRejection::RateLimited {
                 retry_after_seconds,
-            })) => {
-                tokio::time::sleep(Duration::from_secs(retry_after_seconds)).await;
-                true
-            }
-            _ => false,
+            })) => Extended::Later(Duration::from_secs(retry_after_seconds)),
+            Err(_) => Extended::Lost,
         }
     }
 }

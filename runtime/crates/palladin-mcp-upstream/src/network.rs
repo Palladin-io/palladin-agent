@@ -6,7 +6,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use rustls::crypto::aws_lc_rs;
 use rustls::{ClientConfig, RootCertStore};
 
-use crate::UpstreamError;
+use crate::{AnswerBudget, UpstreamError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -22,6 +22,7 @@ pub struct Network {
     pub(crate) operation_timeout: Duration,
     pub(crate) stream_silence: Duration,
     pub(crate) token_timeout: Duration,
+    pub(crate) answers: Option<AnswerBudget>,
 }
 
 impl Network {
@@ -35,7 +36,21 @@ impl Network {
             operation_timeout: OPERATION_TIMEOUT,
             stream_silence: STREAM_SILENCE,
             token_timeout: TOKEN_TIMEOUT,
+            answers: None,
         }
+    }
+
+    /// Counts the answers of MCP servers against a budget that other clients share.
+    #[must_use]
+    pub fn with_answer_budget(mut self, answers: AnswerBudget) -> Self {
+        self.answers = Some(answers);
+        self
+    }
+
+    /// The longest time a request for new tokens can take.
+    #[must_use]
+    pub const fn token_timeout(&self) -> Duration {
+        self.token_timeout
     }
 
     /// Trusts one test certificate, answers DNS from `lookup` and dials `dial(address)` for an
@@ -58,6 +73,7 @@ impl Network {
             operation_timeout: OPERATION_TIMEOUT,
             stream_silence: STREAM_SILENCE,
             token_timeout: TOKEN_TIMEOUT,
+            answers: None,
         }
     }
 

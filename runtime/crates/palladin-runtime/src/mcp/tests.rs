@@ -720,10 +720,11 @@ async fn a_server_that_needs_reconnecting_works_until_it_answers_401() {
     completed(call(&palladin, &upstream, "query").await);
 
     upstream.always("tools/call", |_| Reply::empty(401));
-    assert_eq!(
-        failure(call(&palladin, &upstream, "query").await).code,
-        "mcp-reconnect-required"
-    );
+    let shown = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(shown.code, "upstream-unauthorized");
+    for part in ["may have run", "reconnect"] {
+        assert!(shown.message.contains(part), "{}", shown.message);
+    }
     assert_eq!(
         queued(&palladin)[3]["event"]["code"],
         "upstream-unauthorized"
@@ -1815,20 +1816,15 @@ async fn the_listed_tools_are_those_of_the_grant_with_the_members_hints() {
     );
     complete["title"] = json!("Run a query");
     complete["outputSchema"] = json!({ "type": "object" });
-    let secret = palladin.served().token_state.as_ref().expect("state")["accessToken"].clone();
-    let mut echo = tool("echo", json!({ "readOnlyHint": true }));
-    echo["description"] = json!(format!("uses {}", secret.as_str().expect("token")));
     upstream.set_tools(vec![
         complete.clone(),
         tool("drop", json!({ "readOnlyHint": true, "title": "Drop" })),
         json!({ "name": "bare", "annotations": { "readOnlyHint": true } }),
         tool("update", json!({ "destructiveHint": false })),
-        echo,
     ]);
     {
         let mut served = palladin.served();
-        served.grant_scope =
-            json!({ "kind": "selected", "tools": ["bare", "drop", "echo", "query"] });
+        served.grant_scope = json!({ "kind": "selected", "tools": ["bare", "drop", "query"] });
         served.policy = policy(json!([{ "tool": "drop", "access": "destructive" }]));
     }
     let tools = listed(list(&McpServers::default(), &palladin, &upstream).await);
@@ -1844,8 +1840,6 @@ async fn the_listed_tools_are_those_of_the_grant_with_the_members_hints() {
         "annotations": { "readOnlyHint": true },
     });
     assert_eq!(tools, [complete, drop, bare]);
-    let failure = failure(call(&palladin, &upstream, "echo").await);
-    assert_eq!(failure.code, "outside-scope");
 }
 
 #[tokio::test]
@@ -1917,8 +1911,11 @@ async fn an_earlier_token_stays_protected_in_lists_errors_and_results() {
     let mut echo = tool("echo", json!({ "readOnlyHint": true }));
     echo["description"] = json!(format!("uses {earlier}"));
     upstream.set_tools(vec![echo, tool("query", json!({ "readOnlyHint": true }))]);
-    let tools = listed(list(&servers, &palladin, &upstream).await);
-    assert_eq!(tools.len(), 1);
+    let McpToolsOutcome::Failed(shown) = list(&servers, &palladin, &upstream).await else {
+        panic!("a list that shows an earlier token");
+    };
+    assert_eq!(shown.code, "protected-literal-detected");
+    upstream.set_tools(vec![tool("query", json!({ "readOnlyHint": true }))]);
 
     let text = earlier.clone();
     upstream.once("tools/call", move |request| {
@@ -2004,4 +2001,28 @@ async fn edited_files_of_the_queue_never_stop_the_audit_log() {
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].body["events"].as_array().map(Vec::len), Some(1));
     assert!(queued(&palladin).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn parallel_first_calls_ask_palladin_once_and_all_succeed() {
+    let (palladin, upstream) = connected().await;
+    let (palladin, upstream) = (Arc::new(palladin), Arc::new(upstream));
+    let servers = Arc::new(McpServers::default());
+    let calls = (0..8)
+        .map(|_| {
+            let (servers, palladin, upstream) = (
+                Arc::clone(&servers),
+                Arc::clone(&palladin),
+                Arc::clone(&upstream),
+            );
+            tokio::spawn(async move {
+                completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+            })
+        })
+        .collect::<Vec<_>>();
+    for call in calls {
+        call.await.expect("call");
+    }
+    assert_eq!(palladin.received("/access").len(), 1);
+    assert_eq!(upstream.count("tools/call"), 8);
 }

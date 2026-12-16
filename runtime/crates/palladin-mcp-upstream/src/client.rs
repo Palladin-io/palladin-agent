@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::allowance::Allowance;
 use crate::param_headers;
 use crate::transport::{self, Answer};
 use crate::{Network, UpstreamError};
@@ -56,6 +57,7 @@ pub struct UpstreamClient {
     last_id: u64,
     operation_timeout: Duration,
     stream_silence: Duration,
+    answers: Allowance,
 }
 
 impl std::fmt::Debug for UpstreamClient {
@@ -90,6 +92,7 @@ impl UpstreamClient {
             last_id: 0,
             operation_timeout: network.operation_timeout,
             stream_silence: network.stream_silence,
+            answers: Allowance::new(network.answers.clone()),
         })
     }
 
@@ -102,6 +105,18 @@ impl UpstreamClient {
         }
     }
 
+    /// Size of the answers that were read and not released yet.
+    #[must_use]
+    pub const fn answer_bytes(&self) -> usize {
+        self.answers.used()
+    }
+
+    /// Gives the shared budget back, once nothing of the answers is in memory any more. Dropping
+    /// the client does the same.
+    pub fn release_answers(&mut self) {
+        self.answers.release();
+    }
+
     /// The complete current tool list as raw JSON-RPC responses, one per page. The first request
     /// also finds out which protocol the server speaks.
     pub async fn list_tools(&mut self) -> Result<Vec<String>, UpstreamError> {
@@ -109,8 +124,8 @@ impl UpstreamClient {
     }
 
     async fn list_pages(&mut self) -> Result<Vec<String>, UpstreamError> {
-        let mut budget = MAX_CATALOG_BYTES;
-        let (mut message, mut end) = self.first_page(&mut budget).await?;
+        self.answers.start(MAX_CATALOG_BYTES);
+        let (mut message, mut end) = self.first_page().await?;
         let mut pages = Vec::new();
         loop {
             pages.push(message);
@@ -121,15 +136,13 @@ impl UpstreamClient {
                 return Err(UpstreamError::ResponseTooLarge);
             }
             let params = Map::from_iter([("cursor".to_owned(), Value::String(cursor))]);
-            (message, end) = self
-                .request("tools/list", params, Vec::new(), &mut budget)
-                .await?;
+            (message, end) = self.request("tools/list", params, Vec::new()).await?;
         }
     }
 
     /// Tries the stateless protocol and falls back to `initialize` when the server does not know
     /// it. Listing has no side effect, so asking twice is safe.
-    async fn first_page(&mut self, budget: &mut usize) -> Result<(String, PageEnd), UpstreamError> {
+    async fn first_page(&mut self) -> Result<(String, PageEnd), UpstreamError> {
         self.era = Era::Modern;
         let (id, response) = self.send("tools/list", Map::new(), Vec::new()).await?;
         if !matches!(
@@ -137,7 +150,8 @@ impl UpstreamClient {
             StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
         ) {
             return completed(
-                transport::read_answer(response, id, budget, self.stream_silence).await?,
+                transport::read_answer(response, id, &mut self.answers, self.stream_silence)
+                    .await?,
             );
         }
         match transport::read_rejection(response).await {
@@ -155,12 +169,11 @@ impl UpstreamClient {
             }
             _ => {}
         }
-        self.initialize(budget).await?;
-        self.request("tools/list", Map::new(), Vec::new(), budget)
-            .await
+        self.initialize().await?;
+        self.request("tools/list", Map::new(), Vec::new()).await
     }
 
-    async fn initialize(&mut self, budget: &mut usize) -> Result<(), UpstreamError> {
+    async fn initialize(&mut self) -> Result<(), UpstreamError> {
         self.era = Era::Legacy {
             version: HeaderValue::from_static(LEGACY_VERSION),
             session: None,
@@ -172,8 +185,9 @@ impl UpstreamClient {
         ]);
         let (id, response) = self.send("initialize", params, Vec::new()).await?;
         let session = response.headers().get(&SESSION_ID).cloned();
-        let (_, result): (_, Value) =
-            completed(transport::read_answer(response, id, budget, self.stream_silence).await?)?;
+        let (_, result): (_, Value) = completed(
+            transport::read_answer(response, id, &mut self.answers, self.stream_silence).await?,
+        )?;
         let version = LEGACY_VERSIONS
             .into_iter()
             .find(|version| result["protocolVersion"] == *version)
@@ -219,10 +233,10 @@ impl UpstreamClient {
             ("name".to_owned(), json!(name)),
             ("arguments".to_owned(), arguments.clone()),
         ]);
-        let mut budget = MAX_RESULT_BYTES;
+        self.answers.start(MAX_RESULT_BYTES);
         let (_, result) = within(
             self.operation_timeout,
-            self.request("tools/call", params, headers, &mut budget),
+            self.request("tools/call", params, headers),
         )
         .await?;
         Ok(result)
@@ -233,10 +247,11 @@ impl UpstreamClient {
         method: &'static str,
         params: Map<String, Value>,
         headers: Vec<(HeaderName, HeaderValue)>,
-        budget: &mut usize,
     ) -> Result<(String, T), UpstreamError> {
         let (id, response) = self.send(method, params, headers).await?;
-        completed(transport::read_answer(response, id, budget, self.stream_silence).await?)
+        completed(
+            transport::read_answer(response, id, &mut self.answers, self.stream_silence).await?,
+        )
     }
 
     async fn send(

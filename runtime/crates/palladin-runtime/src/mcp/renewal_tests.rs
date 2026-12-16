@@ -32,6 +32,7 @@ fn process() -> McpServers {
     McpServers::with_timing(Timing {
         retry_unknown_after: RETRY_UNKNOWN_AFTER,
         extend_before_expiry: Duration::from_millis(500),
+        lease_margin: Duration::from_millis(100),
         first_backoff: Duration::from_millis(50),
         ..Timing::default()
     })
@@ -284,6 +285,13 @@ async fn a_lease_that_ended_untaken_still_saves_and_a_taken_one_does_not() {
             assert_eq!(outcome.code, "mcp-reconnect-required");
             assert_eq!(palladin.received("/reconnect-required").len(), 1);
         }
+        // Tokens that nobody can use any more do not stay valid.
+        assert_eq!(upstream.revoked_tokens().len(), usize::from(taken));
+        assert!(
+            !upstream
+                .revoked_tokens()
+                .contains(&stored(&palladin, "refreshToken"))
+        );
         assert_eq!(upstream.spent_refresh_tokens().len(), 1);
     }
 }
@@ -326,6 +334,7 @@ async fn the_lease_is_extended_for_as_long_as_the_save_takes() {
     token_ends_in(&palladin, 60);
     let process = McpServers::with_timing(Timing {
         extend_before_expiry: Duration::from_secs(3),
+        lease_margin: Duration::from_millis(100),
         ..Timing::default()
     });
     completed(call(&process, &palladin, &upstream).await);
@@ -369,7 +378,7 @@ async fn renewed_tokens_survive_an_outage_of_palladin() {
 #[tokio::test]
 async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails() {
     let (palladin, upstream) = connected().await;
-    palladin.served().lease_life = Duration::from_secs(1);
+    palladin.served().lease_life = Duration::from_secs(2);
     token_ends_in(&palladin, 60);
     upstream.once("/token", |_| Reply::silence());
     let process = process();
@@ -378,7 +387,7 @@ async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails()
         completed(call(&process, &palladin, &upstream).await);
     }
     assert_eq!(upstream.spent_refresh_tokens().len(), 1);
-    tokio::time::sleep(Duration::from_millis(2200).saturating_sub(started.elapsed())).await;
+    tokio::time::sleep(Duration::from_millis(2500).saturating_sub(started.elapsed())).await;
     // Another process finds the lease held.
     completed(call(&self::process(), &palladin, &upstream).await);
     assert_eq!(upstream.spent_refresh_tokens().len(), 1);
@@ -435,7 +444,6 @@ async fn after_a_lost_answer_the_provider_or_a_second_loss_decides() {
 #[tokio::test]
 async fn an_unknown_outcome_is_not_repeated_when_somebody_else_renewed() {
     let (palladin, upstream) = connected().await;
-    palladin.served().lease_life = Duration::from_millis(1);
     token_ends_in(&palladin, 60);
     upstream.once("/token", |_| Reply::silence());
     let process = process();
@@ -446,7 +454,6 @@ async fn an_unknown_outcome_is_not_repeated_when_somebody_else_renewed() {
         served.token_state = Some(token_state(&access, &refresh));
         served.state_revision = 8;
         served.lease = None;
-        served.lease_life = Duration::from_secs(60);
     }
     upstream.once("tools/call", |_| Reply::empty(401));
     completed(call(&process, &palladin, &upstream).await);
@@ -466,7 +473,7 @@ fn a_process_killed_before_the_save_needs_a_member() {
     };
     let world = runtime();
     let (palladin, upstream) = world.block_on(connected());
-    palladin.served().lease_life = Duration::from_millis(300);
+    palladin.served().lease_life = Duration::from_secs(2);
     token_ends_in(&palladin, 60);
     let silent = ("/token-state", Reply::silence());
     palladin.served().overrides.push(silent);
@@ -479,7 +486,7 @@ fn a_process_killed_before_the_save_needs_a_member() {
     }
     killed.shutdown_background();
     drop(process);
-    std::thread::sleep(Duration::from_millis(400));
+    std::thread::sleep(Duration::from_millis(2100));
 
     world.block_on(async {
         // The provider ended the old access token when it issued the new one.
@@ -734,6 +741,197 @@ async fn a_sign_in_that_ended_is_reported_early_and_its_access_token_used_to_the
     assert_eq!(upstream.spent_refresh_tokens().len(), 1);
     upstream.once("tools/call", |_| Reply::empty(401));
     let outcome = failure(call(&process, &palladin, &upstream).await);
-    assert_eq!(outcome.code, "mcp-reconnect-required");
+    assert_eq!(outcome.code, "upstream-unauthorized");
+    assert!(outcome.message.contains("may have run"));
+    assert!(outcome.message.contains("reconnect"));
     assert_eq!(upstream.spent_refresh_tokens().len(), 1);
+    // Known to be over, so no call asks for a lease again.
+    assert_eq!(palladin.received("/refresh-lease").len(), 2);
+}
+
+/// The machine sleeps, or discovery takes long, between the lease and the request.
+#[tokio::test]
+async fn a_lease_about_to_end_is_extended_before_the_refresh_token_is_sent() {
+    for taken_over in [false, true] {
+        let (palladin, upstream) = connected().await;
+        palladin.served().lease_life = Duration::from_millis(2500);
+        token_ends_in(&palladin, -5);
+        let (access, refresh) = upstream.sign_in();
+        let served = Arc::clone(&palladin.served);
+        let newer = token_state(&access, &refresh);
+        upstream.once("/.well-known/oauth-authorization-server", move |_| {
+            let mut served = served.lock().expect("served");
+            if taken_over {
+                served.lease = None;
+                served.token_state = Some(newer.clone());
+                served.state_revision = 8;
+            }
+            let metadata = json!({
+                "issuer": "https://auth.example.com",
+                "token_endpoint": "https://auth.example.com/token",
+            });
+            Reply::json(200, &metadata).after(Duration::from_millis(1600))
+        });
+        let process = process();
+        completed(call(&process, &palladin, &upstream).await);
+        process.finish_renewals().await;
+        assert_eq!(palladin.served().state_revision, 8);
+        assert!(!upstream.saw_reuse());
+        if taken_over {
+            assert!(upstream.spent_refresh_tokens().is_empty());
+            assert_eq!(last_bearer(&upstream), access);
+        } else {
+            assert_eq!(upstream.spent_refresh_tokens().len(), 1);
+            assert_eq!(palladin.received("/refresh-lease").len(), 2);
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_palladins_refusal_never_drops_new_tokens() {
+    let (palladin, upstream) = connected().await;
+    token_ends_in(&palladin, 60);
+    for status in [400, 401, 403, 404, 407, 408, 418] {
+        let reply = Reply::new(status, "text/html", "<html>Sign in to this network</html>");
+        palladin.served().overrides.push(("/token-state", reply));
+    }
+    let process = process();
+    completed(call(&process, &palladin, &upstream).await);
+    let renewed = last_bearer(&upstream);
+    process.finish_renewals().await;
+    assert_eq!(stored(&palladin, "accessToken"), renewed);
+    assert_eq!(palladin.received("/token-state").len(), 8);
+    assert!(upstream.revoked_tokens().is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_grant_ends_the_save_and_the_sign_in() {
+    let (palladin, upstream) = connected().await;
+    token_ends_in(&palladin, 60);
+    let lost = Reply::json(403, &json!({ "code": "not-granted" }));
+    palladin.served().overrides.push(("/token-state", lost));
+    let process = process();
+    completed(call(&process, &palladin, &upstream).await);
+    process.finish_renewals().await;
+    assert_eq!(palladin.received("/token-state").len(), 1);
+    assert_eq!(upstream.revoked_tokens().len(), 1);
+    assert_ne!(
+        upstream.revoked_tokens()[0],
+        stored(&palladin, "refreshToken")
+    );
+}
+
+/// Label, Entry ID in any spelling, and Entry ID with the Vault mean one memory.
+#[tokio::test]
+async fn one_server_under_several_names_is_renewed_under_one_rule() {
+    let (palladin, upstream) = connected().await;
+    token_ends_in(&palladin, 60);
+    upstream.once("/token", |_| Reply::silence());
+    let process = process();
+    completed(call(&process, &palladin, &upstream).await);
+    assert_eq!(upstream.spent_refresh_tokens().len(), 1);
+    let scope = palladin.ids().scope;
+    let entry = scope.entry_id.to_string();
+    let vault = scope.vault_id.to_string();
+    for (server, vault) in [
+        (entry.clone(), None),
+        (entry.to_uppercase(), None),
+        (format!("{{{entry}}}"), None),
+        (entry.clone(), Some(vault.as_str())),
+    ] {
+        let request = McpCallRequest {
+            server: &server,
+            vault,
+            tool: "query",
+            arguments: &json!({}),
+        };
+        let called = session_of(
+            IDENTITY_ID,
+            &palladin,
+            network(&upstream),
+            RuntimeOperation::McpCall,
+        )
+        .call_mcp_tool(&process, request, &CancellationToken::new())
+        .await;
+        completed(called.expect("outcome"));
+    }
+    assert_eq!(upstream.spent_refresh_tokens().len(), 1);
+    assert_eq!(palladin.received("/refresh-lease").len(), 1);
+}
+
+#[tokio::test]
+async fn a_token_that_is_fresh_by_palladins_clock_is_not_renewed() {
+    let (palladin, upstream) = connected().await;
+    let process = process();
+    token_ends_in(&palladin, 120);
+    // The lease is the first answer that tells the time, one hour behind the local clock.
+    let hour_ago = OffsetDateTime::now_utc() - time::Duration::hours(1);
+    let date = hour_ago
+        .replace_nanosecond(0)
+        .expect("time")
+        .format(&time::format_description::well_known::Rfc2822)
+        .expect("date")
+        .replace("+0000", "GMT");
+    palladin.served().date_from_lease = Some(Box::leak(date.into_boxed_str()));
+    for _ in 0..3 {
+        completed(call(&process, &palladin, &upstream).await);
+    }
+    assert!(upstream.spent_refresh_tokens().is_empty());
+    assert_eq!(palladin.received("/refresh-lease").len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_renewal_after_a_401_says_that_the_call_may_have_run() {
+    for reply in [
+        Reply::json(500, &Value::Null),
+        Reply::json(400, &json!({ "error": "invalid_grant" })),
+        Reply::json(400, &json!({ "error": "temporarily_unavailable" })),
+    ] {
+        let (palladin, upstream) = connected().await;
+        upstream.once("tools/call", |_| Reply::empty(401));
+        // Also the discovery can fail.
+        let path = if format!("{reply:?}").contains("500") {
+            "/.well-known/oauth-authorization-server"
+        } else {
+            "/token"
+        };
+        upstream.always(path, move |_| reply.clone());
+        let outcome = failure(call(&process(), &palladin, &upstream).await);
+        assert_eq!(outcome.code, "upstream-unauthorized");
+        assert!(
+            outcome.message.contains("may have run"),
+            "{}",
+            outcome.message
+        );
+        let calls = super::queued(&palladin);
+        let last = calls.last().expect("event");
+        assert_eq!(last["event"]["code"], "upstream-unauthorized");
+        assert_eq!(upstream.count("tools/call"), 1);
+    }
+}
+
+/// A process may hold a lease for long after a lost answer. Palladin extends it only for a limited
+/// time from its first issue, which must leave room for a save.
+#[tokio::test]
+async fn new_tokens_are_never_fetched_under_a_lease_that_is_too_old_to_save_them() {
+    let (palladin, upstream) = connected().await;
+    palladin.served().lease_life = Duration::from_millis(2500);
+    token_ends_in(&palladin, 60);
+    upstream.once("/token", |_| Reply::silence());
+    let process = McpServers::with_timing(Timing {
+        retry_unknown_after: Duration::from_secs(4),
+        // A fifth of it must be left.
+        save_limit: Duration::from_secs(5),
+        extend_before_expiry: Duration::from_millis(500),
+        lease_margin: Duration::from_millis(100),
+        first_backoff: Duration::from_millis(50),
+        ..Timing::default()
+    });
+    completed(call(&process, &palladin, &upstream).await);
+    upstream.once("tools/call", |_| Reply::empty(401));
+    completed(call(&process, &palladin, &upstream).await);
+    process.finish_renewals().await;
+    assert_eq!(palladin.served().leases_issued, 2);
+    assert_eq!(palladin.served().state_revision, 8);
+    assert!(!upstream.saw_reuse());
 }

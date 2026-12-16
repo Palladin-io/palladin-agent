@@ -31,7 +31,7 @@ pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
 use self::renewal::Why;
 pub use self::serve::{McpToolsOutcome, ServedMcpServer};
 pub use self::servers::McpServers;
-use self::servers::{Connection, Opened};
+use self::servers::{Connection, Opened, ServerName};
 use crate::mcp_audit::{INTERRUPTED, McpAuditQueue, McpCallRecord};
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession, script_grant_status_as_access};
 
@@ -108,6 +108,21 @@ impl McpFailure {
         )
     }
 
+    /// The server answered 401 to a call that it had, and `stop` is why it was not repeated with
+    /// success.
+    fn rejected_call(stop: &Stop) -> Self {
+        let advice = match stop {
+            Stop::Failed(failure) if failure.code != "mcp-reconnect-required" => "",
+            _ => " A member may have to reconnect it in Palladin.",
+        };
+        Self::new(
+            UpstreamError::Unauthorized.code(),
+            format!(
+                "the MCP server rejected the credential of this call; the call may have run.{advice}"
+            ),
+        )
+    }
+
     fn reconnect_required() -> Self {
         Self::new(
             "mcp-reconnect-required",
@@ -126,6 +141,8 @@ struct AuditedCall<'a> {
     record: &'a McpCallRecord,
     /// Set while the server has the call and has not answered it.
     in_flight: &'a AtomicBool,
+    /// Set from the first 401 to `tools/call` until the call is sent again.
+    rejected_unrepeated: &'a AtomicBool,
 }
 
 /// The tools a call may use, and the connection that listed them.
@@ -310,21 +327,18 @@ impl RuntimeSession<'_> {
         let audit = self.mcp_audit_queue()?;
         audit.ensure_capacity().await?;
         self.share_clock(servers);
-        let connection =
-            servers.connection(&self.profile.identity_id, request.server, request.vault);
-        let (opened, just_renewed) = tokio::select! {
+        let name = ServerName::new(request.server, request.vault);
+        let (connection, opened, just_renewed) = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled.into()),
             opened = async {
-                let read = self
-                    .current_mcp_access(&connection, request.server, request.vault)
-                    .await?;
+                let (connection, read) = self.current_mcp_access(servers, &name).await?;
                 self.share_clock(servers);
                 let opened = self
                     .with_fresh_tokens(servers, &connection, read.clone(), Why::EndsSoon)
                     .await?;
                 let just_renewed = !opened.same_credential(&read);
-                Ok::<_, Stop>((opened, just_renewed))
+                Ok::<_, Stop>((connection, opened, just_renewed))
             } => opened?,
         };
         let access = &opened.access;
@@ -336,6 +350,7 @@ impl RuntimeSession<'_> {
             opened.offline,
         )?;
         let in_flight = AtomicBool::new(false);
+        let rejected_unrepeated = AtomicBool::new(false);
         let call = AuditedCall {
             servers,
             connection: &connection,
@@ -343,12 +358,24 @@ impl RuntimeSession<'_> {
             audit: &audit,
             record: &record,
             in_flight: &in_flight,
+            rejected_unrepeated: &rejected_unrepeated,
         };
         let started = Instant::now();
         let result = tokio::select! {
             biased;
             () = cancellation.cancelled() => Err(RuntimeError::WaitCancelled.into()),
             result = self.perform_mcp_call(&opened, request, &call) => result,
+        };
+        let rejected_unrepeated = rejected_unrepeated.into_inner();
+        let result = match result {
+            // Whatever stopped the repetition, the server had the first attempt.
+            Err(stop @ (Stop::Failed(_) | Stop::Unauthorized)) if rejected_unrepeated => {
+                Err(McpFailure::rejected_call(&stop).into())
+            }
+            Err(stop @ Stop::Unauthorized) if record.has_intent() => {
+                Err(McpFailure::rejected_call(&stop).into())
+            }
+            result => result,
         };
         let unanswered = in_flight.into_inner();
         if let Some((outcome, code)) = audited_outcome(&result, record.has_intent(), unanswered) {
@@ -372,22 +399,6 @@ impl RuntimeSession<'_> {
             Err(Stop::Unauthorized) if access.reconnect_required => {
                 Err(McpFailure::reconnect_required().into())
             }
-            // The repetition after a 401 stopped early. Its reason says that nothing was sent,
-            // which is not true for the first attempt.
-            Err(Stop::Failed(failure))
-                if record.has_intent()
-                    && !failure.code.starts_with("upstream-")
-                    && !matches!(
-                        failure.code,
-                        "protected-literal-detected" | "mcp-reconnect-required"
-                    ) =>
-            {
-                Err(McpFailure::new(
-                    UpstreamError::Unauthorized.code(),
-                    "the MCP server rejected the credential and the call was not repeated; it may have run",
-                )
-                .into())
-            }
             result => result,
         }
     }
@@ -402,6 +413,9 @@ impl RuntimeSession<'_> {
         if !matches!(first, Err(CallError::Unauthorized)) {
             return Ok(first?);
         }
+        // The 401 can also be the answer to the list, before anything was called.
+        let called = call.record.has_intent();
+        call.rejected_unrepeated.store(called, Ordering::Relaxed);
         let Some(tokens) = &opened.tokens else {
             let renewed = self.renewed_mcp_access(call.connection, opened).await?;
             if renewed.same_credential(opened) {
@@ -457,7 +471,13 @@ impl RuntimeSession<'_> {
             tools,
             waiting,
         } = self
-            .upstream_tools(call.connection, opened, &protected)
+            .upstream_tools(
+                call.servers,
+                call.connection,
+                opened,
+                &protected,
+                Some(request.tool),
+            )
             .await?;
         let tool = tools
             .iter()
@@ -495,13 +515,35 @@ impl RuntimeSession<'_> {
                 .await
                 .map_err(Stop::from)?;
         }
+        call.rejected_unrepeated.store(false, Ordering::Relaxed);
         call.in_flight.store(true, Ordering::Relaxed);
         let result = upstream
-            .call_tool(request.tool, &tool.input_schema, request.arguments)
+            .call_tool(request.tool, tool.input_schema(), request.arguments)
             .await;
         call.in_flight.store(false, Ordering::Relaxed);
         protected = call.connection.protected(opened);
-        release(result, &[&protected, &call.servers.released()])
+        let released = call.servers.released().clone();
+        // The client holds the share of the budget until the result is ready.
+        off_thread(upstream.answer_bytes(), move || {
+            release(result, &[&protected, &released])
+        })
+        .await
+    }
+}
+
+/// Parsing and scanning a large answer takes long enough to delay the other tasks of a thread,
+/// such as the extension of a lease.
+async fn off_thread<T: Send + 'static>(
+    bytes: usize,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    const LARGE: usize = 256 * 1024;
+    if bytes < LARGE {
+        return work();
+    }
+    match tokio::task::spawn_blocking(work).await {
+        Ok(done) => done,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
     }
 }
 

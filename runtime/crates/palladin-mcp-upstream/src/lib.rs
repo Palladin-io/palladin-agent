@@ -6,16 +6,19 @@
 //! response bodies, and its client features are banned by `packaging/check_rmcp_features.py`.
 #![forbid(unsafe_code)]
 
+mod allowance;
 mod client;
 mod network;
 mod oauth;
 mod param_headers;
 mod transport;
 
+pub use allowance::AnswerBudget;
 pub use client::UpstreamClient;
 pub use network::Network;
 pub use oauth::{
-    RefreshFailure, RefreshRequest, TokenEndpoint, TokenGrant, discover_token_endpoint, refresh,
+    OAuthClient, RefreshFailure, TokenEndpoint, TokenGrant, discover_token_endpoint, refresh,
+    revoke,
 };
 
 /// Whether the `x-mcp-header` annotations of a tool are valid. The MCP specification demands that
@@ -42,6 +45,10 @@ pub enum UpstreamError {
     RedirectRejected,
     #[error("the MCP server response exceeds the size limit")]
     ResponseTooLarge,
+    #[error(
+        "this process handles too many large answers of MCP servers at once; try again in a moment"
+    )]
+    Overloaded,
     #[error("the MCP server asked for input that Palladin does not support")]
     InputRequired,
     #[error("the MCP server sent an invalid response")]
@@ -66,7 +73,7 @@ impl UpstreamError {
             Self::Unreachable => "upstream-unreachable",
             Self::Timeout => "upstream-timeout",
             Self::RedirectRejected => "upstream-redirect-rejected",
-            Self::ResponseTooLarge => "upstream-response-too-large",
+            Self::ResponseTooLarge | Self::Overloaded => "upstream-response-too-large",
             Self::InputRequired => "upstream-input-required",
             Self::InvalidConfiguration | Self::InvalidResponse | Self::Rpc { .. } => {
                 "upstream-error"

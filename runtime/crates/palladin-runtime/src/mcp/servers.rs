@@ -3,11 +3,13 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Duration;
 
 use palladin_api::McpAccessResponse;
 use palladin_crypto::mcp_objects::McpDocument;
+use palladin_mcp_upstream::{AnswerBudget, Network};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use uuid::Uuid;
 
 use super::access::{McpAccess, McpTarget, ProtectedLiterals, Revisions};
 use super::publish::Listed;
@@ -15,22 +17,40 @@ use super::renewal::{RenewalMemory, Tokens, Unsaved};
 use super::{McpFailure, Stop};
 use crate::RuntimeSession;
 
+/// It has to be more than one complete tool list, the largest answer there is. Parsed, the densest
+/// JSON takes some 40 times its size, so eight such lists or results at once stay under 400 MB.
+/// Ordinary answers of a few kilobytes never wait.
+const MAX_ANSWER_BYTES_TOGETHER: usize = 10 * 1024 * 1024;
 /// How soon Palladin is asked again after it could not be reached.
 const UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
 
-/// A moment after a wait that neither a suspended machine nor a changed clock can extend.
-#[derive(Clone, Copy)]
-pub(super) struct Deadline {
-    running: Instant,
-    clock: SystemTime,
+/// Time since an arbitrary start. It also passes while the machine sleeps, and nobody can set it.
+fn continuous_now() -> Duration {
+    #[cfg(unix)]
+    {
+        #[cfg(target_os = "linux")]
+        const CLOCK: nix::time::ClockId = nix::time::ClockId::CLOCK_BOOTTIME;
+        // On macOS this one counts sleep, unlike `Instant`.
+        #[cfg(not(target_os = "linux"))]
+        const CLOCK: nix::time::ClockId = nix::time::ClockId::CLOCK_MONOTONIC;
+        // Without a clock every deadline has passed.
+        nix::time::clock_gettime(CLOCK).map_or(Duration::MAX, Duration::from)
+    }
+    #[cfg(not(unix))]
+    {
+        static START: std::sync::LazyLock<std::time::Instant> =
+            std::sync::LazyLock::new(std::time::Instant::now);
+        START.elapsed()
+    }
 }
+
+/// The end of a wait that a suspended machine or a changed clock cannot move.
+#[derive(Clone, Copy)]
+pub(super) struct Deadline(Duration);
 
 impl Deadline {
     pub(super) fn after(wait: Duration) -> Self {
-        Self {
-            running: Instant::now() + wait,
-            clock: SystemTime::now() + wait,
-        }
+        Self(continuous_now().saturating_add(wait))
     }
 
     /// `text` and `now` are both times of Palladin's clock.
@@ -47,9 +67,7 @@ impl Deadline {
     }
 
     pub(super) fn remaining(self) -> Duration {
-        let running = self.running.saturating_duration_since(Instant::now());
-        let clock = self.clock.duration_since(SystemTime::now());
-        running.min(clock.unwrap_or_default())
+        self.0.saturating_sub(continuous_now())
     }
 }
 
@@ -180,6 +198,8 @@ pub(super) struct Timing {
     /// How long one lease can be extended and a save repeated.
     pub(super) save_limit: Duration,
     pub(super) extend_before_expiry: Duration,
+    /// What a lease must last longer than the request to the provider.
+    pub(super) lease_margin: Duration,
     pub(super) first_backoff: Duration,
     pub(super) first_refusal_wait: Duration,
     /// How long a call waits for another process: its provider timeout and its lease.
@@ -192,6 +212,7 @@ impl Default for Timing {
             retry_unknown_after: Duration::from_secs(30),
             save_limit: Duration::from_secs(10 * 60),
             extend_before_expiry: Duration::from_secs(20),
+            lease_margin: Duration::from_secs(5),
             first_backoff: Duration::from_secs(1),
             first_refusal_wait: Duration::from_secs(30),
             held_limit: Duration::from_secs(80),
@@ -199,12 +220,19 @@ impl Default for Timing {
     }
 }
 
-/// The Agent's identity, the server as the caller named it, and its Vault if it was named.
-type ServerKey = (String, String, Option<String>);
+/// The Agent's identity, the Vault and the Entry. One server under several names must have one
+/// memory, or two names could renew its sign-in at the same time.
+type ServerKey = (String, Uuid, Uuid);
 
 /// The MCP servers a process works with and the secrets it released to the model itself.
 pub struct McpServers {
     connections: Mutex<HashMap<ServerKey, Arc<Connection>>>,
+    /// Which Vault and Entry a label meant when it was last resolved, for each identity.
+    labels: Mutex<HashMap<(String, String), (Uuid, Uuid)>>,
+    /// Held by the first question about a server, until its name is known.
+    meeting: tokio::sync::Mutex<()>,
+    /// What all answers of MCP servers together may take while they are processed.
+    answers: AnswerBudget,
     released: Mutex<ProtectedLiterals>,
     /// The clock of each Palladin server minus the local one. A call served from memory asks
     /// Palladin nothing and would otherwise not know it.
@@ -236,6 +264,9 @@ impl McpServers {
         };
         Self {
             connections: Mutex::default(),
+            labels: Mutex::default(),
+            meeting: tokio::sync::Mutex::default(),
+            answers: AnswerBudget::new(MAX_ANSWER_BYTES_TOGETHER),
             released: Mutex::default(),
             clocks: Mutex::default(),
             renewals: Mutex::default(),
@@ -262,17 +293,23 @@ impl McpServers {
         }
     }
 
-    pub(super) fn connections_of(
-        &self,
-        identity_id: &str,
-    ) -> Vec<(String, Option<String>, Arc<Connection>)> {
+    pub(super) fn connections_of(&self, identity_id: &str) -> Vec<(ServerName, Arc<Connection>)> {
         locked(&self.connections)
             .iter()
             .filter(|((identity, _, _), _)| identity == identity_id)
-            .map(|((_, server, vault), connection)| {
-                (server.clone(), vault.clone(), Arc::clone(connection))
+            .map(|((_, vault, entry), connection)| {
+                let name = ServerName {
+                    server: entry.to_string(),
+                    vault: Some(vault.to_string()),
+                };
+                (name, Arc::clone(connection))
             })
             .collect()
+    }
+
+    /// A network whose answers count against the budget of this process.
+    pub(super) fn network(&self, network: &Network) -> Network {
+        network.clone().with_answer_budget(self.answers.clone())
     }
 
     /// Remembers a secret that `get_credential` gave to the model, so that no MCP server gets it.
@@ -284,18 +321,63 @@ impl McpServers {
         locked(&self.released)
     }
 
-    pub(super) fn connection(
+    /// The memory of the server that `name` means, as far as that is known without asking.
+    fn known(&self, identity_id: &str, name: &ServerName) -> Option<Arc<Connection>> {
+        let (vault, entry) = match &name.vault {
+            Some(vault) => (
+                Uuid::try_parse(vault).ok()?,
+                Uuid::try_parse(&name.server).ok()?,
+            ),
+            None => {
+                let label = (identity_id.to_owned(), name.label());
+                *locked(&self.labels).get(&label)?
+            }
+        };
+        // Only a resolved name gets a memory, so a caller cannot fill it with invented IDs.
+        let key = (identity_id.to_owned(), vault, entry);
+        locked(&self.connections).get(&key).cloned()
+    }
+
+    /// Remembers what `name` meant now. A label can move to another Entry.
+    fn resolved(
         &self,
         identity_id: &str,
-        server: &str,
-        vault: Option<&str>,
+        name: &ServerName,
+        target: &McpTarget,
     ) -> Arc<Connection> {
-        let key = (
-            identity_id.to_owned(),
-            server.to_owned(),
-            vault.map(str::to_owned),
-        );
+        let (vault, entry) = (target.scope.vault_id, target.scope.entry_id);
+        if name.vault.is_none() {
+            let label = (identity_id.to_owned(), name.label());
+            locked(&self.labels).insert(label, (vault, entry));
+        }
+        self.connection(identity_id, vault, entry)
+    }
+
+    fn connection(&self, identity_id: &str, vault: Uuid, entry: Uuid) -> Arc<Connection> {
+        let key = (identity_id.to_owned(), vault, entry);
         Arc::clone(locked(&self.connections).entry(key).or_default())
+    }
+}
+
+/// A server as a caller names it.
+#[derive(Clone)]
+pub(super) struct ServerName {
+    /// Entry ID or label.
+    pub(super) server: String,
+    pub(super) vault: Option<String>,
+}
+
+impl ServerName {
+    pub(super) fn new(server: &str, vault: Option<&str>) -> Self {
+        Self {
+            server: server.to_owned(),
+            vault: vault.map(str::to_owned),
+        }
+    }
+
+    /// One form for every spelling of an Entry ID, so that a caller cannot fill the memory.
+    fn label(&self) -> String {
+        Uuid::try_parse(&self.server).map_or_else(|_| self.server.clone(), |id| id.to_string())
     }
 }
 
@@ -436,42 +518,72 @@ impl RuntimeSession<'_> {
     /// Palladin is away the last answer stays valid for as long as Palladin allowed.
     pub(super) async fn current_mcp_access(
         &self,
-        connection: &Connection,
-        server: &str,
-        vault: Option<&str>,
-    ) -> Result<Opened, Stop> {
+        servers: &McpServers,
+        name: &ServerName,
+    ) -> Result<(Arc<Connection>, Opened), Stop> {
+        let identity_id = &self.profile.identity_id;
         let fresh = |opened: &Opened| {
             !opened.recheck_after.passed()
                 && !opened.offline_until.passed()
                 && opened.has_credential(self.palladin_time())
         };
-        if let Some(opened) = connection.opened().filter(fresh) {
-            return Ok(opened);
+        let mut known = servers.known(identity_id, name);
+        let remembered = |known: &Option<Arc<Connection>>| {
+            let connection = known.as_ref()?;
+            Some((Arc::clone(connection), connection.opened()?))
+        };
+        if let Some(found) = remembered(&known).filter(|(_, opened)| fresh(opened)) {
+            return Ok(found);
         }
-        let _asking = connection.asking.lock().await;
-        let known = connection.opened();
-        if let Some(opened) = known.clone().filter(fresh) {
-            return Ok(opened);
-        }
-        let usable = known.filter(Opened::may_be_used_offline);
-        match self
-            .ask_for_mcp_access(connection, server, vault, usable.is_some())
-            .await
-        {
+        // Parallel calls wait for one question to Palladin, also while nobody knows yet which
+        // Entry the name means.
+        let _meeting = if known.is_none() {
+            let meeting = servers.meeting.lock().await;
+            known = servers.known(identity_id, name);
+            Some(meeting)
+        } else {
+            None
+        };
+        let _asking = match &known {
+            Some(connection) => Some(connection.asking.lock().await),
+            None => None,
+        };
+        let usable = match remembered(&known) {
+            Some(found) if fresh(&found.1) => return Ok(found),
+            found => found.filter(|(_, opened)| opened.may_be_used_offline()),
+        };
+        let asked = async {
+            let target = self.resolve_mcp_target(&name.server, name.vault.as_deref());
+            let target = Arc::new(target.await?);
+            let connection = servers.resolved(identity_id, name, &target);
+            let opened = self
+                .open_mcp_access(&connection, target, usable.is_some())
+                .await;
+            if opened
+                .as_ref()
+                .is_err_and(|stop| !stop.palladin_is_unavailable())
+            {
+                connection.forget();
+            }
+            Ok::<_, Stop>((connection, opened?))
+        };
+        match asked.await {
             Err(stop) if stop.palladin_is_unavailable() => {
-                let Some(mut opened) = usable else {
+                let Some((connection, mut opened)) = usable else {
                     return Err(stop);
                 };
                 opened.offline = true;
                 opened.recheck_after = Deadline::after(UNAVAILABLE_RETRY);
                 locked(&connection.memory).opened = Some(opened.clone());
-                Ok(opened)
+                Ok((connection, opened))
             }
             Err(stop) => {
-                connection.forget();
+                if let Some(connection) = &known {
+                    connection.forget();
+                }
                 Err(stop)
             }
-            opened => opened,
+            found => found,
         }
     }
 
@@ -499,17 +611,6 @@ impl RuntimeSession<'_> {
             connection.forget();
         }
         opened
-    }
-
-    async fn ask_for_mcp_access(
-        &self,
-        connection: &Connection,
-        server: &str,
-        vault: Option<&str>,
-        has_usable: bool,
-    ) -> Result<Opened, Stop> {
-        let target = Arc::new(self.resolve_mcp_target(server, vault).await?);
-        self.open_mcp_access(connection, target, has_usable).await
     }
 
     /// Fetches and opens the current material. Palladin may be between two changes, so material
@@ -549,7 +650,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_deadline_passes_by_either_clock_and_is_bounded() {
+    fn a_deadline_is_bounded_and_unreadable_times_have_passed() {
         let now = OffsetDateTime::now_utc();
         let later = |seconds| {
             let at = now + time::Duration::seconds(seconds);
@@ -558,18 +659,18 @@ mod tests {
         assert!(later(0).passed());
         assert!(later(-5).passed());
         assert!(Deadline::at("soon", now).passed());
-        let day = later(86_400);
-        assert!(!day.passed());
-        assert!(day.running <= Instant::now() + MAX_WAIT);
+        assert!(!later(60).passed());
+        assert!(later(86_400).remaining() <= MAX_WAIT);
+        assert!(!Deadline::after(Duration::MAX).passed());
+    }
 
-        let slept = Deadline {
-            clock: SystemTime::now() - Duration::from_secs(1),
-            ..later(60)
-        };
-        let clock_set_back = Deadline {
-            running: Instant::now(),
-            ..later(60)
-        };
-        assert!(slept.passed() && clock_set_back.passed());
+    #[test]
+    fn every_spelling_of_an_entry_id_is_one_name() {
+        let id = "5a5e0000-0000-4000-8000-0000000000a0";
+        let label = |server: &str| ServerName::new(server, None).label();
+        for spelling in [id.to_uppercase(), format!("{{{id}}}"), id.replace('-', "")] {
+            assert_eq!(label(&spelling), id);
+        }
+        assert_eq!(label("Analytics"), "Analytics");
     }
 }

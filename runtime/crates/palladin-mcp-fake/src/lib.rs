@@ -168,6 +168,16 @@ impl FakeUpstream {
             .collect()
     }
 
+    /// Every token that reached the revocation endpoint, in order.
+    #[must_use]
+    pub fn revoked_tokens(&self) -> Vec<String> {
+        self.requests()
+            .iter()
+            .filter(|request| request.path == "/revoke")
+            .filter_map(|request| oauth::form(request).remove("token"))
+            .collect()
+    }
+
     /// Whether a used refresh token came back, which made the provider end the session.
     #[must_use]
     pub fn saw_reuse(&self) -> bool {
@@ -261,9 +271,11 @@ impl State {
                 &json!({
                     "issuer": format!("https://{AUTH_HOST}"),
                     "token_endpoint": format!("https://{AUTH_HOST}/token"),
+                    "revocation_endpoint": format!("https://{AUTH_HOST}/revoke"),
                     "code_challenge_methods_supported": ["S256"],
                 }),
             ),
+            (AUTH_HOST, "/revoke") => Reply::empty(200),
             (AUTH_HOST, "/token") => self.issuer.token_endpoint(request),
             (MCP_HOST, "/mcp") if self.authorized(request) => self.mcp(request),
             (MCP_HOST, "/mcp") => Reply::json(401, &json!({ "error": "invalid_token" })),

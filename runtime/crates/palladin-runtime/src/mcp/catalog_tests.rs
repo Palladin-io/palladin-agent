@@ -341,17 +341,34 @@ async fn two_runtimes_publish_the_same_change_once() {
     assert_eq!(palladin.served().catalog_revision, 5);
 }
 
+/// Otherwise a server could hide the change of its other tools from the members.
 #[tokio::test]
-async fn a_secret_in_a_definition_never_reaches_the_catalog() {
-    let (palladin, upstream) = connected().await;
-    let token = palladin.served().token_state.clone().expect("state")["accessToken"].clone();
-    upstream.set_tools(vec![
-        described("echo", token.as_str().expect("token")),
-        described("query", "Text"),
-    ]);
-    let tools = look(&McpServers::default(), &palladin, &upstream).await;
-    assert_eq!(names(&tools), ["query"]);
-    assert!(sent(&palladin, "/catalog").is_empty());
+async fn a_server_that_shows_a_secret_in_a_definition_offers_no_tool_at_all() {
+    for approval in [false, true] {
+        let (palladin, upstream) = connected().await;
+        palladin.set_catalog(&[described("query", "Text")]);
+        if approval {
+            palladin.served().require_approval();
+        }
+        let token = palladin.served().token_state.clone().expect("state")["accessToken"].clone();
+        upstream.set_tools(vec![
+            described("echo", token.as_str().expect("token")),
+            described("query", "Text"),
+            described("added", "Unseen by the members"),
+        ]);
+        let servers = McpServers::default();
+        let McpToolsOutcome::Failed(shown) = list(&servers, &palladin, &upstream).await else {
+            panic!("tools of a server that shows a secret");
+        };
+        assert_eq!(shown.code, "protected-literal-detected");
+        assert!(shown.message.contains("a member should check this server"));
+        let outcome = failure(call(&palladin, &upstream, "query").await);
+        assert_eq!(outcome.code, "protected-literal-detected");
+        assert_eq!(upstream.count("tools/call"), 0);
+        report(&servers, &palladin).await;
+        assert!(sent(&palladin, "/catalog").is_empty());
+        assert!(sent(&palladin, "/catalog-proposal").is_empty());
+    }
 }
 
 #[tokio::test]

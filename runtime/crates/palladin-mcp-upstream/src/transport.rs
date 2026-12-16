@@ -10,6 +10,7 @@ use serde_json::value::RawValue;
 use url::{Host, Url};
 
 use crate::UpstreamError;
+use crate::allowance::Allowance;
 
 const MAX_URL_BYTES: usize = 2048;
 const MAX_REJECTION_BYTES: usize = 64 * 1024;
@@ -129,12 +130,12 @@ struct RpcError {
     data: Value,
 }
 
-/// The answer to request `id`. `budget` is what this and later responses of the same operation
+/// The answer to request `id`. `allowance` is what this and later responses of the same operation
 /// may still use, `silence` how long an event stream may send nothing; no decoder is configured, so it counts exactly the bytes that get parsed.
 pub(crate) async fn read_answer(
     response: Response,
     id: u64,
-    budget: &mut usize,
+    allowance: &mut Allowance,
     silence: Duration,
 ) -> Result<Answer, UpstreamError> {
     match response.status() {
@@ -146,10 +147,10 @@ pub(crate) async fn read_answer(
     reject_encoded(&response)?;
     match media_type(&response).as_deref() {
         Some("application/json") => {
-            let body = read_body(response, budget).await?;
+            let body = read_body(response, allowance).await?;
             answer_to(&body, id).ok_or(UpstreamError::InvalidResponse)
         }
-        Some("text/event-stream") => read_stream(response, id, budget, silence).await,
+        Some("text/event-stream") => read_stream(response, id, allowance, silence).await,
         _ => Err(UpstreamError::InvalidResponse),
     }
 }
@@ -157,8 +158,8 @@ pub(crate) async fn read_answer(
 /// The JSON-RPC error of a rejected request, which tells a modern server from an older one.
 pub(crate) async fn read_rejection(response: Response) -> Option<Answer> {
     reject_encoded(&response).ok()?;
-    let mut budget = MAX_REJECTION_BYTES;
-    let body = read_body(response, &mut budget).await.ok()?;
+    let mut allowance = Allowance::of(MAX_REJECTION_BYTES);
+    let body = read_body(response, &mut allowance).await.ok()?;
     let message = serde_json::from_slice::<Message>(&body).ok()?;
     message.error.map(Answer::from)
 }
@@ -178,21 +179,14 @@ fn media_type(response: &Response) -> Option<String> {
 
 pub(crate) async fn read_body(
     mut response: Response,
-    budget: &mut usize,
+    allowance: &mut Allowance,
 ) -> Result<Vec<u8>, UpstreamError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| classify(&error))? {
-        spend(budget, chunk.len())?;
+        allowance.take(chunk.len()).await?;
         body.extend_from_slice(&chunk);
     }
     Ok(body)
-}
-
-fn spend(budget: &mut usize, bytes: usize) -> Result<(), UpstreamError> {
-    *budget = budget
-        .checked_sub(bytes)
-        .ok_or(UpstreamError::ResponseTooLarge)?;
-    Ok(())
 }
 
 /// Reads events until the answer. Notifications and server requests before it are ignored: this
@@ -200,7 +194,7 @@ fn spend(budget: &mut usize, bytes: usize) -> Result<(), UpstreamError> {
 async fn read_stream(
     mut response: Response,
     id: u64,
-    budget: &mut usize,
+    allowance: &mut Allowance,
     silence: Duration,
 ) -> Result<Answer, UpstreamError> {
     let mut events = EventParser::default();
@@ -210,7 +204,7 @@ async fn read_stream(
             .map_err(|_| UpstreamError::Timeout)?
             .map_err(|error| classify(&error))?
             .ok_or(UpstreamError::InvalidResponse)?;
-        spend(budget, chunk.len())?;
+        allowance.take(chunk.len()).await?;
         for event in events.push(&chunk) {
             if let Some(answer) = answer_to(&event, id) {
                 return Ok(answer);

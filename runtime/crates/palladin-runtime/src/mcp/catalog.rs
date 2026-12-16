@@ -11,6 +11,7 @@ use palladin_mcp_upstream::UpstreamError;
 use serde_json::{Value, json};
 
 use super::McpFailure;
+use super::access::ProtectedLiterals;
 
 /// The plaintext limit of a catalog.
 const MAX_CATALOG_BYTES: usize = 1_000_000;
@@ -34,6 +35,10 @@ impl ToolList {
         Ok(list)
     }
 
+    pub(super) fn shows(&self, protected: &ProtectedLiterals) -> bool {
+        self.tools().any(|tool| protected.occur_in(tool))
+    }
+
     fn reduced(&self) -> Result<Value, CryptoError> {
         let others = OTHER_MEMBERS_BYTES + PUBLISHED_TOOL_BYTES * self.tools().count();
         reduce_catalog(&self.0, MAX_CATALOG_BYTES - others)
@@ -47,9 +52,19 @@ impl ToolList {
         self.tools().find(|tool| tool["name"] == *name)
     }
 
+    /// Drops the tools that a caller will not use, so that a large list does not stay in memory.
+    pub(super) fn keep_only(&mut self, wanted: impl Fn(&Value) -> bool) {
+        if let Some(tools) = self.0["tools"].as_array_mut() {
+            tools.retain(wanted);
+        }
+    }
+
     /// The tools of a server whose changes need no approval.
-    pub(super) fn current(&self) -> Vec<OfferedTool> {
-        self.tools().map(OfferedTool::current).collect()
+    pub(super) fn current(mut self) -> Vec<OfferedTool> {
+        match self.0["tools"].take() {
+            Value::Array(tools) => tools.into_iter().map(OfferedTool::current).collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// The tools that a member approved and the server still has, as they were approved, and the
@@ -74,7 +89,7 @@ impl ToolList {
             let tool = match stored {
                 None => None,
                 Some(stored) if !tool_changed(stored, listed)? => {
-                    Some(OfferedTool::current(listed))
+                    Some(OfferedTool::current(listed.clone()))
                 }
                 Some(stored) => {
                     let digest = digests.get(&listed["name"].to_string()).map(String::as_str);
@@ -183,16 +198,22 @@ pub(super) struct Difference {
 pub(super) struct OfferedTool {
     /// The six members of a definition.
     pub(super) definition: Value,
-    /// The schema the server has now, which says how to send the arguments.
-    pub(super) input_schema: Value,
+    /// The schema the server has now, where it differs. It says how to send the arguments.
+    current_schema: Option<Value>,
 }
 
 impl OfferedTool {
-    fn current(listed: &Value) -> Self {
+    const fn current(listed: Value) -> Self {
         Self {
-            definition: listed.clone(),
-            input_schema: listed["inputSchema"].clone(),
+            definition: listed,
+            current_schema: None,
         }
+    }
+
+    pub(super) fn input_schema(&self) -> &Value {
+        self.current_schema
+            .as_ref()
+            .unwrap_or(&self.definition["inputSchema"])
     }
 
     fn approved(stored: &Value, listed: &Value) -> Self {
@@ -202,7 +223,7 @@ impl OfferedTool {
         }
         Self {
             definition,
-            input_schema: listed["inputSchema"].clone(),
+            current_schema: Some(listed["inputSchema"].clone()),
         }
     }
 }

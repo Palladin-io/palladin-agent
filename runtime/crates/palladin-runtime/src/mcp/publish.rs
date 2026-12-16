@@ -11,7 +11,7 @@ use time::format_description::well_known::Rfc3339;
 use super::access::revision;
 use super::catalog::{Difference, ToolList};
 use super::servers::{Connection, Deadline, McpServers, Opened};
-use super::{McpFailure, Stop};
+use super::{McpFailure, Stop, off_thread};
 use crate::{McpAuditReport, RuntimeError, RuntimeSession};
 
 /// Other clients may change the catalog at the same time, but not again and again.
@@ -21,7 +21,8 @@ const SYNC_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One complete answer of a server to `tools/list`.
 pub(super) struct Listed {
-    pub(super) tools: ToolList,
+    /// The raw responses: they take less memory than parsed tools while they wait.
+    pub(super) pages: Vec<String>,
     pub(super) protocol_version: String,
 }
 
@@ -34,7 +35,7 @@ impl RuntimeSession<'_> {
     ) -> Result<McpAuditReport, RuntimeError> {
         let report = self.send_mcp_audit().await?;
         self.share_clock(servers);
-        for (_, _, connection) in servers.connections_of(&self.profile.identity_id) {
+        for (_, connection) in servers.connections_of(&self.profile.identity_id) {
             let synchronized = self.sync_mcp_catalog(&connection);
             let _ = tokio::time::timeout(SYNC_TIMEOUT, synchronized).await;
         }
@@ -108,9 +109,10 @@ impl RuntimeSession<'_> {
         &self,
         connection: &Connection,
         opened: &Opened,
-        listed: &Listed,
+        listed: &Arc<Listed>,
     ) -> Result<(), Stop> {
         let access = &opened.access;
+        let bytes = listed.pages.iter().map(String::len).sum::<usize>();
         let now = self
             .palladin_time()
             .replace_nanosecond(0)
@@ -129,17 +131,24 @@ impl RuntimeSession<'_> {
             } else {
                 self.stored_mcp_catalog(connection, opened).await?
             };
-            let difference = listed.tools.difference(
-                &stored,
-                &listed.protocol_version,
-                &access.references,
-                &now,
-            )?;
+            let (list, access_of_list) = (Arc::clone(listed), Arc::clone(access));
+            let at = now.clone();
+            let difference = off_thread(bytes, move || {
+                ToolList::read(&list.pages)?
+                    .difference(
+                        &stored,
+                        &list.protocol_version,
+                        &access_of_list.references,
+                        &at,
+                    )
+                    .map_err(|_| McpFailure::invalid_package())
+            })
+            .await?;
             let Some(difference) = difference else {
                 return Ok(());
             };
-            // Agents without a grant can read the catalog, so a secret that the server wrote into
-            // a definition must not get there.
+            // Agents without a grant can read the catalog. A list that shows a secret is refused
+            // before it comes here; this covers a secret that was renewed since.
             if connection.protected(opened).occur_in(&difference.document) {
                 return Ok(());
             }
