@@ -10,7 +10,7 @@ use url::Url;
 use crate::allowance::Allowance;
 use crate::param_headers;
 use crate::transport::{self, Answer};
-use crate::{Network, UpstreamError};
+use crate::{Challenge, Network, UpstreamError};
 
 const MODERN_VERSION: &str = "2026-07-28";
 /// What `initialize` offers, and the versions an older server may answer with.
@@ -123,6 +123,35 @@ impl UpstreamClient {
         within(self.operation_timeout, self.list_pages()).await
     }
 
+    /// How the server refuses a client without a credential; `None` when it does not refuse it.
+    /// For a client without headers.
+    pub async fn challenge(&mut self) -> Result<Option<Challenge>, UpstreamError> {
+        within(self.operation_timeout, async {
+            let (_, response) = self.send("tools/list", Map::new(), Vec::new()).await?;
+            let response = if matches!(
+                response.status(),
+                StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+            ) {
+                self.era = Era::Legacy {
+                    version: HeaderValue::from_static(LEGACY_VERSION),
+                    session: None,
+                };
+                self.send("initialize", initialize_params(), Vec::new())
+                    .await?
+                    .1
+            } else {
+                response
+            };
+            match response.status() {
+                StatusCode::UNAUTHORIZED => Ok(Some(Challenge::of(response.headers()))),
+                status if status.is_success() => Ok(None),
+                StatusCode::FORBIDDEN => Err(UpstreamError::Forbidden),
+                _ => Err(UpstreamError::InvalidResponse),
+            }
+        })
+        .await
+    }
+
     async fn list_pages(&mut self) -> Result<Vec<String>, UpstreamError> {
         self.answers.start(MAX_CATALOG_BYTES);
         let (mut message, mut end) = self.first_page().await?;
@@ -178,12 +207,9 @@ impl UpstreamClient {
             version: HeaderValue::from_static(LEGACY_VERSION),
             session: None,
         };
-        let params = Map::from_iter([
-            ("protocolVersion".to_owned(), json!(LEGACY_VERSION)),
-            ("capabilities".to_owned(), json!({})),
-            ("clientInfo".to_owned(), client_info()),
-        ]);
-        let (id, response) = self.send("initialize", params, Vec::new()).await?;
+        let (id, response) = self
+            .send("initialize", initialize_params(), Vec::new())
+            .await?;
         let session = response.headers().get(&SESSION_ID).cloned();
         let (_, result): (_, Value) = completed(
             transport::read_answer(response, id, &mut self.answers, self.stream_silence).await?,
@@ -360,6 +386,14 @@ fn session_id(mut value: HeaderValue) -> Result<HeaderValue, UpstreamError> {
 fn header_value(text: &str) -> Result<HeaderValue, UpstreamError> {
     HeaderValue::from_str(&param_headers::encode(text))
         .map_err(|_| UpstreamError::InvalidConfiguration)
+}
+
+fn initialize_params() -> Map<String, Value> {
+    Map::from_iter([
+        ("protocolVersion".to_owned(), json!(LEGACY_VERSION)),
+        ("capabilities".to_owned(), json!({})),
+        ("clientInfo".to_owned(), client_info()),
+    ])
 }
 
 fn client_info() -> Value {

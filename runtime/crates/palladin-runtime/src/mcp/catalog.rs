@@ -44,6 +44,13 @@ impl ToolList {
         reduce_catalog(&self.0, MAX_CATALOG_BYTES - others)
     }
 
+    /// The tools as a submission shows them to the members, in at most `max_bytes`, and how many
+    /// the server has that nobody can use.
+    pub(super) fn submitted(&self, max_bytes: usize) -> Result<(Value, Value), McpFailure> {
+        let tools = reduce_catalog(&self.0, max_bytes).map_err(|error| unusable(&error))?;
+        Ok((tools, self.0["skippedToolCount"].clone()))
+    }
+
     fn tools(&self) -> impl Iterator<Item = &Value> {
         self.0["tools"].as_array().into_iter().flatten()
     }

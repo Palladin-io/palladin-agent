@@ -78,6 +78,36 @@
       "secretOutput": false
     },
     {
+      "argv": [
+        "--id",
+        "codex",
+        "mcp",
+        "add",
+        "https://mcp.example.com/mcp",
+        "--name",
+        "Analytics",
+        "--suggested-vault",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e",
+        "--json"
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": [
+        "mcp",
+        "add",
+        "https://mcp.example.com/mcp",
+        "--api-key-prompt",
+        "--header",
+        "Authorization",
+        "--prefix",
+        "Bearer "
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
       "argv": ["--id", "codex", "mcp", "reconnect", "analytics"],
       "name": "mcp",
       "secretOutput": false

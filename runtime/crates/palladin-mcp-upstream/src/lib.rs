@@ -12,6 +12,7 @@ mod loopback;
 mod network;
 mod oauth;
 mod param_headers;
+mod resource;
 mod sign_in;
 mod transport;
 
@@ -23,8 +24,10 @@ pub use oauth::{
     OAuthClient, RefreshFailure, TokenEndpoint, TokenGrant, discover_token_endpoint, refresh,
     revoke,
 };
+pub use resource::{Challenge, ProtectedResource};
 pub use sign_in::{
-    Authorization, AuthorizationServer, ClientKind, SignInError, SignInRequest, account_of,
+    Authorization, AuthorizationServer, ClientKind, SignInError, SignInRequest, account_name_of,
+    account_of,
 };
 
 /// Whether the `x-mcp-header` annotations of a tool are valid. The MCP specification demands that

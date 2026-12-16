@@ -538,6 +538,7 @@ const fn submission_entry_type_name(entry_type: u16) -> &'static str {
     match entry_type {
         0 => "key",
         1 => "credential",
+        5 => "mcp",
         _ => "unknown",
     }
 }
@@ -663,6 +664,25 @@ pub fn render_mcp_result(result: &serde_json::Value, json: bool) -> RenderedOutp
     RenderedOutput {
         exit_code,
         stdout,
+        stderr: String::new(),
+    }
+}
+
+/// The result of `mcp add --json` when the server could not be connected: the shape of every
+/// submission result.
+#[must_use]
+pub fn render_mcp_add_failure(failure: &McpFailure) -> RenderedOutput {
+    let result = AgentSubmissionResult {
+        submission_status: "not-saved",
+        site_status: "not-attempted",
+        submission_id: None,
+        submission_state: None,
+        code: Some(failure.code),
+        message: failure.message.clone(),
+    };
+    RenderedOutput {
+        exit_code: render_mcp_failure(failure).exit_code,
+        stdout: format!("{}\n", serde_json::to_string(&result).unwrap_or_default()),
         stderr: String::new(),
     }
 }

@@ -26,6 +26,8 @@ pub const MCP_URL: &str = "https://mcp.example.com/mcp";
 pub const AUTH_HOST: &str = "auth.example.com";
 /// A host the credential must never reach.
 pub const OTHER_HOST: &str = "other.example.com";
+/// The host of a server in the shared sign-in cases.
+const LEGACY_HOST: &str = "legacy.example.com";
 pub const SESSION_ID: &str = "synthetic-session";
 /// Public by address, but only ever dialled through [`Network::for_tests`].
 const PUBLIC_ADDRESS: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
@@ -63,7 +65,7 @@ pub struct FakeUpstream {
 
 impl FakeUpstream {
     pub async fn start(era: Era, tools: Vec<Value>) -> Self {
-        let names = [MCP_HOST, AUTH_HOST, OTHER_HOST]
+        let names = [MCP_HOST, AUTH_HOST, OTHER_HOST, LEGACY_HOST]
             .map(str::to_owned)
             .to_vec();
         let certified = rcgen::generate_simple_self_signed(names).expect("certificate");

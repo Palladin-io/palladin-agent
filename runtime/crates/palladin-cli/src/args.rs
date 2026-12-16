@@ -521,6 +521,9 @@ pub enum McpCommand {
     Call(McpCallArgs),
     /// Ask the Vault members for access to an MCP server.
     Request(McpRequestArgs),
+    /// Connect a new MCP server and submit it for review. Members must approve it before anybody
+    /// can use it.
+    Add(McpAddArgs),
     /// Sign in again to an MCP server whose sign-in is over. Members can switch this off.
     Reconnect {
         /// Entry ID or label of the MCP server, as shown by search.
@@ -542,6 +545,31 @@ pub enum McpCommand {
         #[arg(long)]
         client: crate::mcp_clients::Client,
     },
+}
+
+#[derive(Debug, Args)]
+pub struct McpAddArgs {
+    /// The https address of the MCP server.
+    pub url: String,
+    /// The name members see. Without one it is the host.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Use an API key instead of a sign-in. A person types it into a masked prompt; it is never an
+    /// argument.
+    #[arg(long, requires = "header")]
+    pub api_key_prompt: bool,
+    /// The header that carries the API key, for example Authorization or X-Api-Key.
+    #[arg(long, value_name = "NAME", requires = "api_key_prompt")]
+    pub header: Option<String>,
+    /// Text before the API key in the header, for example "Bearer ".
+    #[arg(long, value_name = "TEXT", requires = "api_key_prompt")]
+    pub prefix: Option<String>,
+    /// The Vault you suggest. Members decide.
+    #[arg(long, value_name = "VAULT_ID")]
+    pub suggested_vault: Option<String>,
+    /// Print the result as JSON. Where to sign in goes to standard error.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Args)]

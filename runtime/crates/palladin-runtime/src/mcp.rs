@@ -2,6 +2,7 @@
 //! grant scope and the secret scan and sends one tool call through the safe upstream client.
 
 mod access;
+mod add;
 mod catalog;
 mod foreign;
 mod publish;
@@ -27,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::access::release;
+pub use self::add::{McpAddOutcome, McpApiKey, McpServerProposal};
 use self::catalog::OfferedTool;
 pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
 pub use self::reconnect::{McpReconnectOutcome, McpSignIn};

@@ -132,51 +132,24 @@ impl RuntimeSession<'_> {
         };
         let network = &self.mcp_network;
         let server = AuthorizationServer::discover(network, &keys.issuer).await?;
-        let document = self.api.get_mcp_client_document().await?;
-        let kind = server
-            .client_kind(document.as_deref())
-            .filter(|_| keys.registered.is_none())
-            .ok_or(SignInError::NotOffered)?;
-        let loopback = Loopback::open().await?;
-        let redirect_uri = loopback.redirect_uri();
-        let client_id = match kind {
-            ClientKind::MetadataDocument(address) => address,
-            ClientKind::Registration => server.register(network, &redirect_uri).await?,
-        };
+        if keys.registered.is_some() {
+            return Err(SignInError::NotOffered.into());
+        }
+        let credential = account
+            .sign_in_entry_id
+            .clone()
+            .map(|entry_id| (keys.scope.vault_id.to_string(), entry_id));
         let scopes = server.with_session_scopes(&account.scopes);
-        let request = SignInRequest {
-            client_id: &client_id,
-            redirect_uri: &redirect_uri,
-            resource: &keys.resource,
-            scopes: &scopes,
-        };
-        let authorization = Arc::new(Authorization::new(server, &request)?);
-        let url = authorization.url();
-        let time_limit = if account.sign_in_entry_id.is_some() {
-            servers.timing.agent_sign_in_limit
-        } else {
-            servers.timing.sign_in_limit
-        };
-        show(&McpSignIn {
-            host: url.host_str().unwrap_or_default().to_owned(),
-            url: url.into(),
-            time_limit,
-            credential: account
-                .sign_in_entry_id
-                .clone()
-                .map(|entry_id| (keys.scope.vault_id.to_string(), entry_id)),
-        });
-        let code = tokio::select! {
-            code = loopback.code(Arc::clone(&authorization)) => code?,
-            () = cancellation.cancelled() => return Err(stopped().into()),
-            () = tokio::time::sleep(time_limit) => {
-                return Err(McpFailure::new(
-                    "sign-in-timeout",
-                    "nobody finished the sign-in in time; nothing was changed",
-                )
-                .into());
-            }
-        };
+        let (authorization, code) = self
+            .sign_in_with_browser(
+                servers,
+                server,
+                (&keys.resource, &scopes),
+                credential,
+                cancellation,
+                show,
+            )
+            .await?;
         self.ensure_authorized()?;
         let mut leased = self
             .lease_for_sign_in(servers, connection, opened, keys, cancellation)
@@ -194,6 +167,60 @@ impl RuntimeSession<'_> {
         )
         .await?;
         Ok(may_be_active)
+    }
+
+    /// Shows where to sign in and waits for the answer. Nothing is stored yet.
+    pub(super) async fn sign_in_with_browser(
+        &self,
+        servers: &McpServers,
+        server: AuthorizationServer,
+        (resource, scopes): (&str, &[String]),
+        credential: Option<(String, String)>,
+        cancellation: &CancellationToken,
+        show: impl FnOnce(&McpSignIn),
+    ) -> Result<(Arc<Authorization>, SecretString), Stop> {
+        let network = &self.mcp_network;
+        let document = self.api.get_mcp_client_document().await?;
+        let kind = server
+            .client_kind(document.as_deref())
+            .ok_or(SignInError::NotOffered)?;
+        let loopback = Loopback::open().await?;
+        let redirect_uri = loopback.redirect_uri();
+        let client_id = match kind {
+            ClientKind::MetadataDocument(address) => address,
+            ClientKind::Registration => server.register(network, &redirect_uri).await?,
+        };
+        let request = SignInRequest {
+            client_id: &client_id,
+            redirect_uri: &redirect_uri,
+            resource,
+            scopes,
+        };
+        let authorization = Arc::new(Authorization::new(server, &request)?);
+        let url = authorization.url();
+        let time_limit = if credential.is_some() {
+            servers.timing.agent_sign_in_limit
+        } else {
+            servers.timing.sign_in_limit
+        };
+        show(&McpSignIn {
+            host: url.host_str().unwrap_or_default().to_owned(),
+            url: url.into(),
+            time_limit,
+            credential,
+        });
+        let code = tokio::select! {
+            code = loopback.code(Arc::clone(&authorization)) => code?,
+            () = cancellation.cancelled() => return Err(stopped().into()),
+            () = tokio::time::sleep(time_limit) => {
+                return Err(McpFailure::new(
+                    "sign-in-timeout",
+                    "nobody finished the sign-in in time; nothing was changed",
+                )
+                .into());
+            }
+        };
+        Ok((authorization, code))
     }
 
     /// Takes the lease and checks that the members changed nothing since the sign-in started.
@@ -361,7 +388,7 @@ impl RuntimeSession<'_> {
     }
 
     /// As far as the provider can. Nobody keeps these tokens.
-    async fn drop_sign_in(&self, authorization: &Authorization, grant: &TokenGrant) {
+    pub(super) async fn drop_sign_in(&self, authorization: &Authorization, grant: &TokenGrant) {
         let (token, hint) = match &grant.refresh_token {
             Some(refresh_token) => (refresh_token, "refresh_token"),
             None => (&grant.access_token, "access_token"),

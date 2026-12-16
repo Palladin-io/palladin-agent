@@ -5,7 +5,8 @@ use std::time::Duration;
 
 use palladin_mcp_fake::{Era, FakeUpstream, Reply};
 use palladin_mcp_upstream::{
-    Authorization, AuthorizationServer, Loopback, SignInError, SignInRequest, account_of,
+    Authorization, AuthorizationServer, ClientKind, Loopback, ProtectedResource, SignInError,
+    SignInRequest, UpstreamClient, UpstreamError, account_of,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -172,4 +173,184 @@ async fn a_code_goes_only_where_the_sign_in_started() {
         .map(|request| request.host().to_owned())
         .collect::<Vec<_>>();
     assert_eq!(hosts, ["auth.example.com"]);
+}
+
+/// What a client learns about a server before it opens the sign-in.
+async fn discover(
+    upstream: &FakeUpstream,
+    url: &str,
+) -> Result<(ProtectedResource, AuthorizationServer), SignInError> {
+    let network = upstream.network();
+    let challenge = UpstreamClient::new(&network, url, &[])?.challenge().await?;
+    let challenge = challenge.expect("the server wants a credential");
+    let resource = ProtectedResource::discover(&network, url, &challenge).await?;
+    let server = resource.authorization_server(&network).await?;
+    Ok((resource, server))
+}
+
+#[tokio::test]
+async fn discovery_follows_the_shared_flows() {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../contracts/mcp-access/v1/oauth-cases.json"
+    ))
+    .expect("cases");
+    for case in cases["discoveryFlows"].as_array().expect("flows") {
+        let name = &case["name"];
+        let upstream = FakeUpstream::start(Era::Modern, Vec::new()).await;
+        let header = case["wwwAuthenticate"].as_str().expect("header").to_owned();
+        upstream.always("tools/list", move |_| {
+            Reply::json(401, &json!({})).with_header("WWW-Authenticate", &header)
+        });
+        let documents = case["documents"].as_object().expect("documents").clone();
+        let paths = documents.keys().map(|url| {
+            let url = url.trim_start_matches("https://");
+            url[url.find('/').expect("path")..].to_owned()
+        });
+        let default = "/.well-known/oauth-authorization-server".to_owned();
+        for path in paths
+            .chain([default])
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            let documents = documents.clone();
+            upstream.always(&path, move |request| {
+                let url = format!("https://{}{}", request.host(), request.path);
+                let document = documents
+                    .get(&url)
+                    .cloned()
+                    .unwrap_or(json!({ "status": 404 }));
+                let status = document["status"].as_u64().expect("status");
+                Reply::json(u16::try_from(status).expect("status"), &document["body"])
+            });
+        }
+        match discover(&upstream, case["serverUrl"].as_str().expect("URL")).await {
+            Ok((resource, server)) => {
+                assert_eq!(case["accepted"], true, "{name}");
+                assert_eq!(resource.issuer, case["issuer"], "{name}");
+                assert_eq!(resource.resource, case["resource"], "{name}");
+                assert_eq!(
+                    json!(resource.requested_scopes(&server)),
+                    case["scopes"],
+                    "{name}"
+                );
+                let kind = server.client_kind(case["clientMetadataUrl"].as_str());
+                let kind = kind.map(|kind| match kind {
+                    ClientKind::MetadataDocument(_) => "clientMetadataDocument",
+                    ClientKind::Registration => "dynamicRegistration",
+                });
+                assert_eq!(json!(kind), case["registration"], "{name}");
+            }
+            Err(error) => {
+                assert_eq!(case["accepted"], false, "{name}: {error}");
+                if let Some(code) = case["code"].as_str() {
+                    assert_eq!(error.code(), code, "{name}");
+                }
+            }
+        }
+        // Nothing that could hold a credential was sent.
+        assert!(
+            upstream
+                .requests()
+                .iter()
+                .all(|request| request.header("authorization").is_none())
+        );
+    }
+}
+
+#[tokio::test]
+async fn scopes_follow_the_shared_cases() {
+    let cases: Value = serde_json::from_str(include_str!(
+        "../../../contracts/mcp-access/v1/oauth-cases.json"
+    ))
+    .expect("cases");
+    for case in cases["requestedScopes"].as_array().expect("cases") {
+        let upstream = FakeUpstream::start(Era::Modern, Vec::new()).await;
+        let mut header = "Bearer realm=\"x\"".to_owned();
+        if let Some(scope) = case["challengeScope"].as_str() {
+            header.push_str(&format!(", scope=\"{scope}\""));
+        }
+        upstream.always("tools/list", move |_| {
+            Reply::json(401, &json!({})).with_header("WWW-Authenticate", &header)
+        });
+        let document = json!({
+            "resource": "https://mcp.example.com/mcp",
+            "authorization_servers": [ISSUER],
+            "scopes_supported": case["resourceScopes"],
+        });
+        upstream.always("/.well-known/oauth-protected-resource/mcp", move |_| {
+            Reply::json(200, &document)
+        });
+        let metadata = json!({
+            "issuer": ISSUER,
+            "authorization_endpoint": format!("{ISSUER}/authorize"),
+            "token_endpoint": format!("{ISSUER}/token"),
+            "code_challenge_methods_supported": ["S256"],
+            "scopes_supported": case["authorizationServerScopes"],
+        });
+        upstream.always("/.well-known/oauth-authorization-server", move |_| {
+            Reply::json(200, &metadata)
+        });
+        let (resource, server) = discover(&upstream, "https://mcp.example.com/mcp")
+            .await
+            .expect("discovery");
+        assert_eq!(
+            json!(resource.requested_scopes(&server)),
+            case["expected"],
+            "{}",
+            case["name"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn only_an_exact_404_stands_for_a_server_without_a_document() {
+    let path = "/.well-known/oauth-protected-resource";
+    for (reply, code) in [
+        (Reply::json(404, &json!({})), None),
+        (Reply::json(410, &json!({})), Some("provider-error")),
+        (
+            Reply::json(200, &json!("no document")),
+            Some("provider-error"),
+        ),
+        (
+            Reply::redirect(302, "https://other.example.com/missing"),
+            Some("provider-error"),
+        ),
+        (Reply::hang_up(), Some("provider-error")),
+    ] {
+        let upstream = FakeUpstream::start(Era::Modern, Vec::new()).await;
+        upstream.always(path, move |_| reply.clone());
+        upstream.always("/.well-known/oauth-authorization-server", |request| {
+            let issuer = format!("https://{}", request.host());
+            Reply::json(
+                200,
+                &json!({
+                    "issuer": issuer,
+                    "authorization_endpoint": format!("{issuer}/authorize"),
+                    "token_endpoint": format!("{issuer}/token"),
+                    "code_challenge_methods_supported": ["S256"],
+                }),
+            )
+        });
+        let found = discover(&upstream, "https://mcp.example.com/mcp").await;
+        assert_eq!(found.err().map(|error| error.code()), code);
+    }
+}
+
+#[tokio::test]
+async fn an_open_server_is_recognised_in_both_eras() {
+    for era in [Era::Modern, Era::Legacy] {
+        let upstream = FakeUpstream::start(era, Vec::new()).await;
+        let ask = || async {
+            let network = upstream.network();
+            let client = UpstreamClient::new(&network, "https://mcp.example.com/mcp", &[]);
+            client.expect("client").challenge().await
+        };
+        assert!(matches!(ask().await, Ok(Some(_))));
+        upstream.always("/mcp", |request| {
+            Reply::result(&request.body["id"], json!({ "tools": [] }))
+        });
+        assert!(matches!(ask().await, Ok(None)));
+        upstream.once("tools/list", |_| Reply::json(403, &json!({})));
+        assert!(matches!(ask().await, Err(UpstreamError::Forbidden)));
+    }
 }

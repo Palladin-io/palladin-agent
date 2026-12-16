@@ -190,23 +190,8 @@ impl StateKeys {
         revision: u64,
         now: OffsetDateTime,
     ) -> Result<(McpObjectEnvelope, Tokens), CryptoError> {
-        let instant = |seconds| instant(now, seconds);
-        let refresh_token = grant.refresh_token.as_ref();
-        let refresh_expires_in = refresh_token.and(grant.refresh_expires_in);
-        let state = json!({
-            "schema": "palladin.mcp-token-state.v1",
-            "issuer": self.issuer,
-            "serverOrigin": self.server_origin,
-            "clientId": client_id,
-            "clientSecret": null,
-            "accessToken": grant.access_token.expose_secret(),
-            "accessTokenExpiresAt": grant.expires_in.and_then(instant),
-            "refreshToken": refresh_token.map(ExposeSecret::expose_secret),
-            "refreshTokenExpiresAt": refresh_expires_in.and_then(instant),
-            "obtainedAt": instant(0),
-            "scopes": scopes,
-            "subject": subject,
-        });
+        let origin = (self.issuer.as_str(), self.server_origin.as_str());
+        let state = new_token_state(grant, origin, client_id, scopes, Some(subject), now);
         self.seal(state, revision)
     }
 
@@ -222,6 +207,34 @@ impl StateKeys {
             .ok_or(CryptoError::InvalidProfile)?;
         Ok((envelope, tokens))
     }
+}
+
+/// The state of a new sign-in of the public client `client_id`.
+pub(super) fn new_token_state(
+    grant: &TokenGrant,
+    (issuer, server_origin): (&str, &str),
+    client_id: &str,
+    scopes: &[String],
+    subject: Option<&str>,
+    now: OffsetDateTime,
+) -> Value {
+    let instant = |seconds| instant(now, seconds);
+    let refresh_token = grant.refresh_token.as_ref();
+    let refresh_expires_in = refresh_token.and(grant.refresh_expires_in);
+    json!({
+        "schema": "palladin.mcp-token-state.v1",
+        "issuer": issuer,
+        "serverOrigin": server_origin,
+        "clientId": client_id,
+        "clientSecret": null,
+        "accessToken": grant.access_token.expose_secret(),
+        "accessTokenExpiresAt": grant.expires_in.and_then(instant),
+        "refreshToken": refresh_token.map(ExposeSecret::expose_secret),
+        "refreshTokenExpiresAt": refresh_expires_in.and_then(instant),
+        "obtainedAt": instant(0),
+        "scopes": scopes,
+        "subject": subject,
+    })
 }
 
 /// Whole seconds in UTC, the only form the stored documents know.

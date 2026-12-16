@@ -9,9 +9,9 @@ use palladin_api::{CredentialMethod, ReportCredentialStaleInput, StaleReasonCode
 use palladin_browser_bridge::{InjectionFormDefinition, ProviderId};
 use palladin_cli::args::{
     AgentsCommand, BrowserCommand, CharacterClassArg, Cli, Commands, ConnectArgs, ExecArgs,
-    GetArgs, InjectArgs, McpCallArgs, McpCommand, McpRequestArgs, McpScopeArgs, PairAgentArgs,
-    ProgressArg, ReportStaleArgs, SearchArgs, SecurityCommand, StaleCodeArg, SubmitCommand,
-    SubmitEntryTypeArg, SubmitSecretArgs,
+    GetArgs, InjectArgs, McpAddArgs, McpCallArgs, McpCommand, McpRequestArgs, McpScopeArgs,
+    PairAgentArgs, ProgressArg, ReportStaleArgs, SearchArgs, SecurityCommand, StaleCodeArg,
+    SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
 };
 use palladin_cli::browser::{
     BrowserInstallError, HostKeyProtection, install_manifest, manifest_status, remove_manifest,
@@ -21,9 +21,9 @@ use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_action,
     render_agent_list, render_approver_retrust, render_connect, render_encryption_key_migration,
     render_init, render_legacy_cleanup, render_legacy_cutover, render_live_flow,
-    render_mcp_failure, render_mcp_result, render_profile_created, render_report_stale,
-    render_search_human, render_security_upgrade, render_status, render_submission_result,
-    render_submission_status,
+    render_mcp_add_failure, render_mcp_failure, render_mcp_result, render_profile_created,
+    render_report_stale, render_search_human, render_security_upgrade, render_status,
+    render_submission_result, render_submission_status,
 };
 use palladin_cli::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome, CredentialExecRequest,
@@ -62,10 +62,10 @@ use palladin_platform::secure_store::{
 };
 use palladin_runtime::{
     BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpAccessDecision,
-    McpAccessRequest, McpCallOutcome, McpCallRequest, McpReconnectOutcome, McpServers, McpSignIn,
-    OperationConnection, OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved,
-    SubmissionRequest, SubmissionRequestTarget, SubmissionResult, SubmissionSecret,
-    open_system_browser,
+    McpAccessRequest, McpAddOutcome, McpApiKey, McpCallOutcome, McpCallRequest,
+    McpReconnectOutcome, McpServerProposal, McpServers, McpSignIn, OperationConnection,
+    OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
+    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, open_system_browser,
 };
 #[cfg(windows)]
 use palladin_windows_broker::BrokerSecretStore;
@@ -859,6 +859,7 @@ async fn mcp(
     match command {
         McpCommand::Call(args) => mcp_call(&service, profile.as_deref(), args).await,
         McpCommand::Request(args) => mcp_request(&service, profile.as_deref(), args).await,
+        McpCommand::Add(args) => mcp_add(&service, profile.as_deref(), args).await,
         McpCommand::Reconnect { server, vault } => {
             mcp_reconnect(&service, profile.as_deref(), &server, vault.as_deref()).await
         }
@@ -952,6 +953,83 @@ async fn mcp_serve_entry(
         // Returning would wait for a read of standard input that only the client can end.
         Ok(()) if stop.is_cancelled() => std::process::exit(0),
         Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+async fn mcp_add(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    args: McpAddArgs,
+) -> ExitCode {
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let api_key = match args.header.clone() {
+        Some(header) => match read_submission_secret() {
+            Ok(key) => Some(McpApiKey {
+                header,
+                prefix: args.prefix.clone().unwrap_or_default(),
+                key,
+            }),
+            Err(error) => return fail(&error),
+        },
+        None => None,
+    };
+    let descriptor = OperationDescriptor::McpAdd {
+        surface: InvocationSurface::Cli,
+        url: args.url.clone(),
+        label: args.name.clone(),
+        key_header: args.header,
+        suggested_vault: args.suggested_vault.clone(),
+    };
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let proposal = McpServerProposal {
+        url: &args.url,
+        label: args.name.as_deref(),
+        suggested_vault: args.suggested_vault.as_deref(),
+        api_key,
+    };
+    let outcome = session
+        .propose_mcp_server(
+            &McpServers::default(),
+            proposal,
+            &signal_cancellation_token(),
+            |sign_in| {
+                for line in sign_in_lines(sign_in) {
+                    let line = safe_terminal_text(&line);
+                    if args.json {
+                        eprintln!("{line}");
+                    } else {
+                        println!("{line}");
+                    }
+                }
+                let _ = io::stdout().flush();
+            },
+        )
+        .await;
+    match outcome {
+        Ok(McpAddOutcome::Submitted(result)) => {
+            emit_output(render_submission_result(&result, args.json))
+        }
+        Ok(McpAddOutcome::Failed(failure)) => {
+            if args.json {
+                emit_output(render_mcp_add_failure(&failure))
+            } else {
+                emit_output(render_mcp_failure(&failure))
+            }
+        }
         Err(error) => fail(&error.to_string()),
     }
 }
@@ -2438,7 +2516,7 @@ fn refuse_non_interactive_prompt(command: &Commands) -> Option<ExitCode> {
 fn read_submission_secret() -> Result<secrecy::SecretString, String> {
     const MAX_SECRET_BYTES: usize = 16_384;
     if !io::stdin().is_terminal() {
-        return Err("--from-prompt requires an interactive terminal".to_owned());
+        return Err("the masked prompt requires an interactive terminal".to_owned());
     }
     let first = Zeroizing::new(
         rpassword::prompt_password("New secret: ")

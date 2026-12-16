@@ -728,7 +728,7 @@ pub(super) fn upstream_failure(
 }
 
 /// Long query values of the server URL, as written and decoded: some servers take their key there.
-fn protected_query_values(url: &str) -> Vec<Zeroizing<String>> {
+pub(super) fn protected_query_values(url: &str) -> Vec<Zeroizing<String>> {
     let url = url.split('#').next().unwrap_or_default();
     let query = url.split_once('?').map_or("", |(_, query)| query);
     query

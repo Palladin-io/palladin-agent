@@ -251,6 +251,18 @@ foreign tools have no `profile` argument. Without access the process keeps runni
 list and sends `tools/list_changed` when that changes. Plain `palladin mcp serve` offers the same
 servers through `mcp_servers`, `mcp_tools` and `mcp_call`.
 
+`palladin mcp add <url>` connects a new server and submits it to the members. It finds the sign-in
+server from the 401 of the MCP server, waits for a sign-in in the browser, reads the tool list and
+sends everything encrypted for the approvers. `--api-key-prompt --header <name> [--prefix <text>]`
+uses a key instead, which a person types into a masked prompt; no argument or variable takes one.
+
+- Nobody can use the server before a member approves it, also not the Agent that submitted it. The
+  runtime keeps no token or key, and ends a sign-in that was not handed over.
+- The resource metadata must name exactly this server. Only where a server has none at all, every
+  well-known address answers 404, its own origin is taken as the sign-in server.
+- A provider that neither registers clients nor accepts Palladin's document is not supported; use an
+  API key there. A server that needs no sign-in is refused, because there is nothing to protect.
+
 `palladin mcp reconnect <server>` signs in again after the provider ended the sign-in, where the
 members allow it, at most once an hour. It prints an address for a browser on the same computer and
 waits five minutes for the answer on `127.0.0.1`, or ten when the members chose a Credential for the

@@ -21,6 +21,8 @@ const MAX_REGISTRATION_BYTES: usize = 64 * 1024;
 /// Why a sign-in ended. `Debug` and `Display` never contain text of the server.
 #[derive(Debug, thiserror::Error)]
 pub enum SignInError {
+    #[error("the MCP server describes another server as itself")]
+    ResourceMismatch,
     #[error("the sign-in server is not the one this MCP server is configured for")]
     IssuerMismatch,
     #[error("the sign-in server does not support PKCE with S256")]
@@ -44,6 +46,7 @@ impl SignInError {
     #[must_use]
     pub const fn code(&self) -> &'static str {
         match self {
+            Self::ResourceMismatch => "mcp-resource-mismatch",
             Self::IssuerMismatch => "mcp-issuer-mismatch",
             Self::PkceUnsupported => "mcp-pkce-unsupported",
             Self::Refused => "sign-in-failed",
@@ -86,7 +89,26 @@ pub struct AuthorizationServer {
 
 impl AuthorizationServer {
     pub async fn discover(network: &Network, issuer: &str) -> Result<Self, SignInError> {
-        Self::checked(&oauth::fetch_metadata(network, issuer).await?, issuer)
+        Self::read(network, oauth::metadata_urls(issuer)?, issuer).await
+    }
+
+    /// Only at the address of RFC 8414, for an MCP server that may be its own issuer.
+    pub(crate) async fn discover_at_origin(
+        network: &Network,
+        origin: &str,
+    ) -> Result<Self, SignInError> {
+        let mut addresses = oauth::metadata_urls(origin)?;
+        addresses.truncate(1);
+        Self::read(network, addresses, origin).await
+    }
+
+    async fn read(
+        network: &Network,
+        addresses: Vec<Url>,
+        issuer: &str,
+    ) -> Result<Self, SignInError> {
+        let metadata = oauth::fetch_metadata(network, addresses, issuer).await?;
+        Self::checked(&metadata, issuer)
     }
 
     fn checked(metadata: &oauth::Metadata, issuer: &str) -> Result<Self, SignInError> {
@@ -354,17 +376,43 @@ impl Authorization {
 #[must_use]
 pub fn account_of(grant: &TokenGrant, granted_scopes: &[String]) -> Option<String> {
     let subject = |token: &SecretString| {
-        let payload = token.expose_secret().split('.').nth(1)?;
-        let payload = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload).ok()?);
-        let claims = serde_json::from_slice::<Value>(&payload).ok()?;
+        let claims = claims_of(token)?;
         let subject = claims["sub"].as_str()?;
         (!subject.is_empty()).then(|| subject.to_owned())
     };
-    let is_openid = granted_scopes.iter().any(|scope| scope == "openid");
-    let id_token = grant.id_token.as_ref().filter(|_| is_openid);
+    let id_token = grant
+        .id_token
+        .as_ref()
+        .filter(|_| is_openid(granted_scopes));
     id_token
         .and_then(subject)
         .or_else(|| subject(&grant.access_token))
+}
+
+/// How the provider calls this user, for people to read.
+#[must_use]
+pub fn account_name_of(grant: &TokenGrant, granted_scopes: &[String]) -> Option<String> {
+    let claims = claims_of(
+        grant
+            .id_token
+            .as_ref()
+            .filter(|_| is_openid(granted_scopes))?,
+    )?;
+    let name = |claim| claims[claim].as_str().filter(|name| !name.is_empty());
+    ["email", "preferred_username", "name"]
+        .into_iter()
+        .find_map(name)
+        .map(str::to_owned)
+}
+
+fn is_openid(scopes: &[String]) -> bool {
+    scopes.iter().any(|scope| scope == "openid")
+}
+
+fn claims_of(token: &SecretString) -> Option<Value> {
+    let payload = token.expose_secret().split('.').nth(1)?;
+    let payload = Zeroizing::new(URL_SAFE_NO_PAD.decode(payload).ok()?);
+    serde_json::from_slice(&payload).ok()
 }
 
 fn random() -> Result<Zeroizing<String>, SignInError> {

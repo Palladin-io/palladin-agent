@@ -177,6 +177,7 @@ pub enum AuthorizationPrompt {
     McpCall,
     McpRequest,
     McpReconnect,
+    McpAdd,
     ReportCredentialStale,
     SubmitEntry,
     IdentityManagement,
@@ -200,6 +201,7 @@ impl AuthorizationPrompt {
             Self::McpCall => "Allow Palladin to call a tool of an MCP server",
             Self::McpRequest => "Allow Palladin to request access to an MCP server",
             Self::McpReconnect => "Allow Palladin to sign in to an MCP server again",
+            Self::McpAdd => "Allow Palladin to submit a new MCP server for review",
             Self::ReportCredentialStale => "Allow Palladin to report a stale credential",
             Self::SubmitEntry => "Allow Palladin to submit a credential for review",
             Self::IdentityManagement => "Allow Palladin to manage this Agent identity",
@@ -343,7 +345,10 @@ impl OperationLease {
             return Self::bounded(Duration::from_secs(31 * 60), Duration::from_secs(31 * 60));
         }
         // A person signs in meanwhile: ten minutes, and as long again to save the result.
-        if prompt == AuthorizationPrompt::McpReconnect {
+        if matches!(
+            prompt,
+            AuthorizationPrompt::McpReconnect | AuthorizationPrompt::McpAdd
+        ) {
             return Self::bounded(Duration::from_secs(25 * 60), Duration::from_secs(25 * 60));
         }
         Self::new(MAX_OPERATION_LEASE)

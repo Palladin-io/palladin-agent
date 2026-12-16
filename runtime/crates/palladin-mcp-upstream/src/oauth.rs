@@ -17,11 +17,11 @@ use crate::allowance::Allowance;
 use crate::transport::{self, read_body};
 use crate::{Network, UpstreamError};
 
-const MAX_METADATA_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_METADATA_BYTES: usize = 256 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 const MAX_METADATA_REDIRECTS: usize = 3;
 const REVOCATION_TIMEOUT: Duration = Duration::from_secs(10);
-const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const METADATA_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Where one authorization server takes refresh tokens, and where it ends a sign-in.
 #[derive(Clone, Debug)]
@@ -101,7 +101,7 @@ pub async fn discover_token_endpoint(
     network: &Network,
     issuer: &str,
 ) -> Result<TokenEndpoint, UpstreamError> {
-    match fetch_metadata(network, issuer).await {
+    match fetch_metadata(network, metadata_urls(issuer)?, issuer).await {
         Ok(metadata) => metadata.token_endpoint(),
         Err(MetadataError::OtherIssuer) => Err(UpstreamError::InvalidResponse),
         Err(MetadataError::Failed(error)) => Err(error),
@@ -110,11 +110,12 @@ pub async fn discover_token_endpoint(
 
 pub(crate) async fn fetch_metadata(
     network: &Network,
+    addresses: Vec<Url>,
     issuer: &str,
 ) -> Result<Metadata, MetadataError> {
     let http = network.http_client()?;
     let find = async {
-        for url in metadata_urls(issuer)? {
+        for url in addresses {
             let response = get(&http, url).await?;
             if !response.status().is_success() {
                 continue;
@@ -159,7 +160,7 @@ impl Metadata {
 }
 
 /// RFC 8414 first, then OpenID Connect, as the MCP specification orders them.
-fn metadata_urls(issuer: &str) -> Result<Vec<Url>, UpstreamError> {
+pub(crate) fn metadata_urls(issuer: &str) -> Result<Vec<Url>, UpstreamError> {
     let issuer = transport::endpoint(issuer)?;
     let path = issuer.path().trim_end_matches('/');
     let mut paths = vec![
