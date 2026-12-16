@@ -106,7 +106,7 @@ pub enum McpAuthorizationSource {
     Full,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum McpConnectionState {
     Connected,
@@ -156,6 +156,24 @@ pub struct McpAccessResponse {
     pub package: Option<McpAccessPackage>,
     pub agent_wrapped_vault_key: Option<AgentWrappedVaultKey>,
     pub vault_entries: Option<Vec<McpVaultEntry>>,
+}
+
+/// One server this Agent can use now. It carries no material.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAccessItem {
+    pub vault_id: String,
+    pub entry_id: String,
+    pub scope_kind: String,
+    pub expires_at: Option<String>,
+    pub connection_state: McpConnectionState,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpAccessPage {
+    pub items: Vec<McpAccessItem>,
+    pub has_more: bool,
 }
 
 /// The tools of one server as the members see them.
@@ -253,6 +271,24 @@ impl ApiClient {
         self.mcp_post::<Reported>(vault_id, entry_id, "events", &body)
             .await
             .map(|reported| reported.rejected_event_ids)
+    }
+
+    /// The servers after `(vault_id, entry_id)`, ordered by both. Asking releases and records
+    /// nothing.
+    pub async fn list_mcp_access(
+        &self,
+        after: Option<(&str, &str)>,
+    ) -> Result<McpAccessPage, ApiError> {
+        let mut path = "/api/agent/mcp-servers".to_owned();
+        if let Some((vault_id, entry_id)) = after {
+            path.push_str(&format!(
+                "?afterVaultId={}&afterEntryId={}",
+                encode_component(vault_id),
+                encode_component(entry_id)
+            ));
+        }
+        let body = self.mcp_request(Method::GET, &path, None::<&()>).await?;
+        serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse)
     }
 
     pub async fn get_mcp_access(
@@ -485,11 +521,20 @@ impl ApiClient {
             encode_component(vault_id),
             encode_component(entry_id)
         );
+        self.mcp_request(method, &path, body).await
+    }
+
+    async fn mcp_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&impl Serialize>,
+    ) -> Result<Vec<u8>, ApiError> {
         let body = body
             .map(serde_json::to_vec)
             .transpose()
             .map_err(|_| ApiError::InvalidInput)?;
-        let response = self.send(method, &path, body, &[]).await?;
+        let response = self.send(method, path, body, &[]).await?;
         let retry_after_seconds = response
             .headers()
             .get(RETRY_AFTER)

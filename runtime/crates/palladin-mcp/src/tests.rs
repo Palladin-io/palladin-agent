@@ -1486,7 +1486,8 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), value: &Value) {
 
 async fn receive(reader: &mut BufReader<impl AsyncRead + Unpin>) -> Value {
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+    // Only against a hang: the largest answers take seconds on a busy machine.
+    tokio::time::timeout(Duration::from_secs(60), reader.read_line(&mut line))
         .await
         .expect("response timeout")
         .expect("read response");

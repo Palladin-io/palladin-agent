@@ -3,11 +3,10 @@
 use palladin_core::profiles::ProfileRepository;
 use palladin_platform::secure_store::SecretStore;
 use palladin_runtime::{
-    InvocationSurface, McpServerAccess, OperationConnection, OperationDescriptor, RuntimeService,
+    InvocationSurface, McpServer, OperationConnection, OperationDescriptor, RuntimeService,
 };
-use uuid::Uuid;
 
-use super::{Changes, Client, ClientBook, Machine, OnTaken};
+use super::{Added, Changes, Client, ClientBook, Machine, OnTaken};
 
 /// Adds the servers the Agent may use to a client, and remembers that the user agreed to it.
 /// `agree` asks the user.
@@ -20,8 +19,7 @@ pub async fn install<S: SecretStore + Sync>(
     agree: &mut dyn FnMut(&str) -> bool,
 ) -> Result<Vec<String>, String> {
     let (identity, name) = find(service.repository(), profile)?;
-    let known = open(service.repository(), &identity, &name)?.known();
-    let access = ask_palladin(service, &name, hostname, &known).await?;
+    let servers = ask_palladin(service, &name, hostname).await?;
     let title = client.title();
     let question = format!(
         "Palladin will add the MCP servers that Agent {name} may use to {title} ({}) and keep them \
@@ -36,7 +34,7 @@ pub async fn install<S: SecretStore + Sync>(
         .map_err(|error| error.to_string())?;
     let mut lines = Vec::new();
     let changes = book
-        .synchronize(machine, client, &access, OnTaken::Skip)
+        .synchronize(machine, client, &servers, OnTaken::Skip)
         .map_err(|error| error.to_string())?;
     describe(&changes, client, &mut lines);
     if !changes.taken.is_empty() {
@@ -47,23 +45,21 @@ pub async fn install<S: SecretStore + Sync>(
         );
         if agree(&question) {
             let changes = book
-                .synchronize(machine, client, &access, OnTaken::UseOtherName)
+                .synchronize(machine, client, &servers, OnTaken::UseOtherName)
                 .map_err(|error| error.to_string())?;
             describe(&changes, client, &mut lines);
         }
     }
-    let unanswered = access.iter().filter(|server| server.granted.is_none());
-    match unanswered.count() {
-        0 if !access.iter().any(|server| server.granted == Some(true)) => lines.push(
+    if servers.iter().all(|server| server.access.is_none()) {
+        lines.push(
             "This Agent has no access to an MCP server yet (not-granted). Servers are added when \
              access is granted; ask for it with palladin mcp request."
                 .to_owned(),
-        ),
-        0 if lines.is_empty() => lines.push(format!("{title} is up to date.")),
-        0 => lines.push(format!("Restart {title} to load the change.")),
-        count => lines.push(format!(
-            "Palladin did not answer for {count} of the servers; they were left as they are."
-        )),
+        );
+    } else if lines.is_empty() {
+        lines.push(format!("{title} is up to date."));
+    } else {
+        lines.push(format!("Restart {title} to load the change."));
     }
     Ok(lines)
 }
@@ -110,14 +106,15 @@ pub async fn synchronize_all<S: SecretStore + Sync>(
             continue;
         }
         // A busy book means that another process does the same right now.
-        let Some((clients, known)) = open(repository, &agent.identity_id, &agent.name)
+        let Some(clients) = open(repository, &agent.identity_id, &agent.name)
             .ok()
-            .map(|book| (book.clients(machine), book.known()))
-            .filter(|(clients, _)| !clients.is_empty())
+            .map(|book| book.clients(machine))
+            .filter(|clients| !clients.is_empty())
         else {
             continue;
         };
-        let Ok(access) = ask_palladin(service, &agent.name, hostname, &known).await else {
+        // Without the complete list nothing is removed.
+        let Ok(servers) = ask_palladin(service, &agent.name, hostname).await else {
             continue;
         };
         let Ok(mut book) = open(repository, &agent.identity_id, &agent.name) else {
@@ -128,7 +125,7 @@ pub async fn synchronize_all<S: SecretStore + Sync>(
             if !book.clients(machine).contains(&client) {
                 continue;
             }
-            match book.synchronize(machine, client, &access, OnTaken::Skip) {
+            match book.synchronize(machine, client, &servers, OnTaken::Skip) {
                 Ok(changes) => {
                     describe(&changes, client, &mut notes);
                     if !changes.taken.is_empty() {
@@ -150,13 +147,23 @@ pub async fn synchronize_all<S: SecretStore + Sync>(
 }
 
 fn describe(changes: &Changes, client: Client, lines: &mut Vec<String>) {
-    for (what, names) in [
-        ("Added to", &changes.added),
-        ("Removed from", &changes.removed),
-    ] {
-        if !names.is_empty() {
-            lines.push(format!("{what} {}: {}.", client.title(), names.join(", ")));
-        }
+    let title = client.title();
+    for Added { name, label, host } in &changes.added {
+        let label = label.as_deref().map_or_else(
+            || "a server that search does not show".to_owned(),
+            |label| format!("\"{label}\""),
+        );
+        let host = host.as_deref().map(|host| format!(" at {host}"));
+        lines.push(format!(
+            "Added to {title}: {name}, for {label}{}.",
+            host.unwrap_or_default()
+        ));
+    }
+    if !changes.removed.is_empty() {
+        lines.push(format!(
+            "Removed from {title}: {}.",
+            changes.removed.join(", ")
+        ));
     }
 }
 
@@ -183,8 +190,7 @@ async fn ask_palladin<S: SecretStore + Sync>(
     service: &RuntimeService<S>,
     profile: &str,
     hostname: &str,
-    known: &[(Uuid, Uuid)],
-) -> Result<Vec<McpServerAccess>, String> {
+) -> Result<Vec<McpServer>, String> {
     let connection = OperationConnection::new().map_err(|error| error.to_string())?;
     let descriptor = OperationDescriptor::McpTools {
         surface: InvocationSurface::Cli,
@@ -196,7 +202,7 @@ async fn ask_palladin<S: SecretStore + Sync>(
         .await
         .map_err(|error| error.to_string())?;
     session
-        .mcp_server_access(known)
+        .list_mcp_servers()
         .await
         .map_err(|error| error.to_string())
 }

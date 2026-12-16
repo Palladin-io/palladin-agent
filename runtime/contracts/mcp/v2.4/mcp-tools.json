@@ -393,7 +393,7 @@
     },
     {
       "name": "mcp_servers",
-      "description": "List the remote MCP servers stored in Palladin that this Agent can discover: Vault ID, Entry ID, label and host. Discovery never grants access. Ask for access with the command palladin mcp request.",
+      "description": "List the remote MCP servers stored in Palladin that this Agent can discover or use: Vault ID, Entry ID, label, host and access. access is null without a grant; ask for one with the command palladin mcp request. A connectionState of reconnectRequired means that a new sign-in is needed. A server without a label is not discoverable.",
       "requiredMethod": null,
       "inputSchema": {
         "type": "object",
@@ -435,7 +435,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 64,
-            "description": "Vault ID. Only for a server that mcp_servers does not show; server is then its Entry ID."
+            "description": "Vault ID. Only for a server that mcp_servers shows without a label; server is then its Entry ID."
           }
         },
         "required": [
@@ -468,7 +468,7 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 64,
-            "description": "Vault ID. Only for a server that mcp_servers does not show; server is then its Entry ID."
+            "description": "Vault ID. Only for a server that mcp_servers shows without a label; server is then its Entry ID."
           },
           "tool": {
             "type": "string",

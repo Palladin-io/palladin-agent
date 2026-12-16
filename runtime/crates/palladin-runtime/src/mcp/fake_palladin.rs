@@ -86,6 +86,8 @@ pub(super) struct Served {
     /// An Agent may sign in once an hour.
     pub reconnect_attempted: bool,
     pub client_document: Option<&'static str>,
+    /// What the list of usable servers answers, page by page.
+    pub access_pages: Vec<Vec<Value>>,
 }
 
 pub(super) struct Lease {
@@ -298,6 +300,7 @@ impl FakePalladin {
             agents_can_reconnect: true,
             reconnect_attempted: false,
             client_document: None,
+            access_pages: Vec::new(),
         }));
         let (state, route_ids) = (Arc::clone(&served), ids.clone());
         let address = serve_plain(move |request| {
@@ -383,7 +386,7 @@ impl FakePalladin {
 
 impl Served {
     fn answer(&mut self, ids: &Ids, request: &Request) -> Reply {
-        let path = request.path.as_str();
+        let path = request.path.split('?').next().unwrap_or_default();
         if self.down {
             return Reply::json(503, &Value::Null);
         }
@@ -401,6 +404,16 @@ impl Served {
         match path {
             "/api/agent/mcp-oauth-client" => {
                 Reply::json(200, &json!({ "clientMetadataUrl": self.client_document }))
+            }
+            "/api/agent/mcp-servers" => {
+                let items = self.access_pages.first().cloned().unwrap_or_default();
+                if !self.access_pages.is_empty() {
+                    self.access_pages.remove(0);
+                }
+                Reply::json(
+                    200,
+                    &json!({ "items": items, "hasMore": !self.access_pages.is_empty() }),
+                )
             }
             "/api/agent/vault-manifests" => Reply::json(200, &manifests(ids)),
             "/api/agent/encryption-key" => Reply::json(

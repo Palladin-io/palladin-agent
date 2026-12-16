@@ -285,7 +285,10 @@ After that agreement, which counts for one client and one profile, the entries f
 the start of `mcp serve`, after `mcp request` was granted, and when `mcp call` is refused. Every
 change goes through the command of the client: `claude`, `codex`, and for VS Code `copilot`, the
 GitHub Copilot command line, whose configuration VS Code reads. Only entries that Palladin added and
-that are still as it added them are ever changed or removed. The configuration holds the profile name
+that are still exactly as the client wrote them are ever changed or removed, so a limit that the
+user set stays. Which servers the Agent can use comes from a list that releases no material; an
+incomplete list changes nothing. The note about a new server shows its label and host, because its
+short name could imitate another service. The configuration holds the profile name
 and the two IDs, no secret. The agreement belongs to the configuration it was given for; with another
 `HOME` than that of the account nothing is changed. Cursor is not supported yet.
 

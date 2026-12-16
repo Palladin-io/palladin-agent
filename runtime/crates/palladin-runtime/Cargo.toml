@@ -37,7 +37,7 @@ time.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 url.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 unicode-normalization.workspace = true
 zeroize.workspace = true
 

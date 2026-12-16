@@ -3,8 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use palladin_api::{ApiError, McpAccessItem, McpConnectionState, McpRejection};
 use palladin_crypto::mcp_objects::McpDocument;
 use palladin_mcp_upstream::{UpstreamClient, UpstreamError, has_valid_param_headers};
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
@@ -20,21 +22,30 @@ use super::{
     CallError, McpCallOutcome, McpCallRequest, McpFailure, McpServers, Stop, UpstreamTools,
     off_thread,
 };
-use crate::discovery::McpServerSummary;
 use crate::{
     InvocationSurface, McpAuditReport, OperationConnection, OperationDescriptor, RuntimeError,
     RuntimeOperation, RuntimeService, RuntimeSession, SecretStore,
 };
 
-/// One server as the configuration of MCP clients needs it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct McpServerAccess {
+/// One MCP server that this Agent can find or use.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServer {
     pub vault_id: Uuid,
     pub entry_id: Uuid,
     /// `None` for a server that Discovery does not show.
     pub label: Option<String>,
-    /// `None` when Palladin did not say.
-    pub granted: Option<bool>,
+    pub host: Option<String>,
+    /// `None` without access.
+    pub access: Option<McpServerAccess>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerAccess {
+    pub scope_kind: String,
+    pub expires_at: Option<String>,
+    pub connection_state: McpConnectionState,
 }
 
 /// What a client may be told about the tools of one server.
@@ -46,58 +57,72 @@ pub enum McpToolsOutcome {
 }
 
 impl RuntimeSession<'_> {
-    /// The MCP servers this Agent can discover. It may have no access to them.
-    pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerSummary>, RuntimeError> {
-        self.begin_operation(RuntimeOperation::McpTools)?;
-        let (_, servers) = self
-            .read_synced_discovery(|index| index.mcp_servers())
-            .await?;
-        self.ensure_authorized()?;
-        Ok(servers)
-    }
-
-    /// The servers of Discovery and those of `known`, and whether this Agent may use them. It
-    /// asks once for each server.
-    pub async fn mcp_server_access(
-        &self,
-        known: &[(Uuid, Uuid)],
-    ) -> Result<Vec<McpServerAccess>, RuntimeError> {
+    /// The servers that Discovery shows and those this Agent can use. Asking releases nothing.
+    /// An error never means that access was lost.
+    pub async fn list_mcp_servers(&self) -> Result<Vec<McpServer>, RuntimeError> {
         self.begin_operation(RuntimeOperation::McpTools)?;
         let (_, discovered) = self
             .read_synced_discovery(|index| index.mcp_servers())
             .await?;
+        let id = |text: &str| {
+            Uuid::parse_str(text).map_err(|_| RuntimeError::Api(ApiError::InvalidResponse))
+        };
         let mut servers = BTreeMap::new();
         for server in discovered {
-            if let (Ok(vault), Ok(entry)) = (
-                Uuid::parse_str(&server.vault_id),
-                Uuid::parse_str(&server.entry_id),
-            ) {
-                servers.insert((vault, entry), Some(server.label));
-            }
+            let (vault_id, entry_id) = (id(&server.vault_id)?, id(&server.entry_id)?);
+            servers.insert(
+                (vault_id, entry_id),
+                McpServer {
+                    vault_id,
+                    entry_id,
+                    label: Some(server.label),
+                    host: server.host,
+                    access: None,
+                },
+            );
         }
-        for id in known {
-            servers.entry(*id).or_default();
-        }
-        let mut access = Vec::new();
-        for ((vault_id, entry_id), label) in servers {
-            let answer = self
-                .api
-                .get_mcp_access(&vault_id.to_string(), &entry_id.to_string())
-                .await;
-            let granted = match answer.map_err(Stop::from) {
-                Ok(_) => Some(true),
-                Err(Stop::Failed(failure)) if failure.means_no_access() => Some(false),
-                Err(_) => None,
-            };
-            access.push(McpServerAccess {
+        for item in self.mcp_access_items().await? {
+            let (vault_id, entry_id) = (id(&item.vault_id)?, id(&item.entry_id)?);
+            let server = servers.entry((vault_id, entry_id)).or_insert(McpServer {
                 vault_id,
                 entry_id,
-                label,
-                granted,
+                label: None,
+                host: None,
+                access: None,
+            });
+            server.access = Some(McpServerAccess {
+                scope_kind: item.scope_kind,
+                expires_at: item.expires_at,
+                connection_state: item.connection_state,
             });
         }
         self.ensure_authorized()?;
-        Ok(access)
+        Ok(servers.into_values().collect())
+    }
+
+    /// Every page, or an error: a part of the list would look like lost access.
+    async fn mcp_access_items(&self) -> Result<Vec<McpAccessItem>, RuntimeError> {
+        let mut items = Vec::<McpAccessItem>::new();
+        loop {
+            let after = items.last();
+            let after = after.map(|item| (item.vault_id.clone(), item.entry_id.clone()));
+            let asked = after.as_ref();
+            let asked = asked.map(|(vault, entry)| (vault.as_str(), entry.as_str()));
+            let page = match self.api.list_mcp_access(asked).await {
+                Err(ApiError::McpRejected(McpRejection::NotGranted)) => return Ok(Vec::new()),
+                page => page?,
+            };
+            // The order is the contract's; without progress this would never end.
+            let last = page.items.last();
+            let last = last.map(|item| (item.vault_id.clone(), item.entry_id.clone()));
+            if page.has_more && last <= after {
+                return Err(ApiError::InvalidResponse.into());
+            }
+            items.extend(page.items);
+            if !page.has_more {
+                return Ok(items);
+            }
+        }
     }
 
     #[must_use]

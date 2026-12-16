@@ -13,7 +13,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use palladin_core::profiles::ProfileRepository;
-use palladin_runtime::McpServerAccess;
+use palladin_runtime::McpServer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -24,6 +24,8 @@ pub use self::run::{install, synchronize_all, uninstall};
 
 const PROGRAM: &str = "palladin";
 const MAX_NAME_BYTES: usize = 32;
+/// A server with such a name would look like a part of Palladin or of the client.
+const RESERVED_NAMES: [&str; 6] = ["palladin", "claude", "codex", "copilot", "cursor", "vscode"];
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -64,6 +66,14 @@ impl Client {
         match self {
             Self::Claude => "claude",
             Self::Vscode => "vscode",
+            Self::Codex => "codex",
+        }
+    }
+
+    const fn program(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Vscode => "copilot",
             Self::Codex => "codex",
         }
     }
@@ -213,13 +223,68 @@ impl Machine {
             .iter()
             .filter_map(|server| {
                 let name = server["name"].as_str()?.to_owned();
-                Some((name, command_line(&server["transport"])))
+                Some((name, command_line(transport_of(server))))
             })
             .collect())
     }
 
-    /// The caller checked that the name is free: Codex replaces a server without asking.
-    fn add(&self, client: Client, name: &str, arguments: &[String]) -> Result<(), ClientError> {
+    /// One server with everything the client knows about it. The list of Codex leaves out which
+    /// tools the user allowed.
+    fn entry(&self, client: Client, name: &str) -> Result<Option<Value>, ClientError> {
+        let entry = if client == Client::Codex {
+            let shown = self
+                .commands
+                .run("codex", &["mcp", "get", name, "--json"])?;
+            let shown = shown.map(|shown| serde_json::from_str::<Value>(&shown));
+            let shown = shown.transpose();
+            match shown.map_err(|_| ClientError::Refused("codex"))? {
+                // The same exit code stands for a missing server and for any other error.
+                None if self.servers(client)?.contains_key(name) => {
+                    return Err(ClientError::Refused("codex"));
+                }
+                shown => shown,
+            }
+        } else {
+            let mut servers = read_servers(&self.file(client))?.into_iter();
+            servers.find(|(known, _)| known == name).map(|it| it.1)
+        };
+        Ok(entry.map(without_empty_members))
+    }
+
+    /// Adds a server and returns it as the client wrote it. `None` when the name is taken: Codex
+    /// would replace that server without asking.
+    fn add(
+        &self,
+        client: Client,
+        name: &str,
+        command: &[String],
+    ) -> Result<Option<Value>, ClientError> {
+        if self.entry(client, name)?.is_some() {
+            return Ok(None);
+        }
+        self.add_unchecked(client, name, &command[1..])?;
+        let entry = self.entry(client, name)?;
+        entry
+            .filter(|entry| command_line(transport_of(entry)).as_deref() == Some(command))
+            .map(Some)
+            .ok_or(ClientError::Refused(client.program()))
+    }
+
+    /// Removes an entry that still is as the client wrote it for Palladin. `false` when the user
+    /// changed or replaced it. Read again here: other commands may have taken a while.
+    fn remove(&self, client: Client, entry: &OwnEntry) -> Result<bool, ClientError> {
+        if self.entry(client, &entry.name)?.as_ref() != Some(&entry.written) {
+            return Ok(false);
+        }
+        self.remove_unchecked(client, &entry.name).map(|()| true)
+    }
+
+    fn add_unchecked(
+        &self,
+        client: Client,
+        name: &str,
+        arguments: &[String],
+    ) -> Result<(), ClientError> {
         if client == Client::Claude {
             let server = json!({ "type": "stdio", "command": PROGRAM, "args": arguments });
             let server = server.to_string();
@@ -231,7 +296,7 @@ impl Machine {
         self.change(client, &command)
     }
 
-    fn remove(&self, client: Client, name: &str) -> Result<(), ClientError> {
+    fn remove_unchecked(&self, client: Client, name: &str) -> Result<(), ClientError> {
         let mut command = vec!["mcp", "remove", name];
         if client == Client::Claude {
             command.extend(["--scope", "user"]);
@@ -241,13 +306,31 @@ impl Machine {
 
     /// Each client writes its own configuration and says with its exit code whether it did.
     fn change(&self, client: Client, command: &[&str]) -> Result<(), ClientError> {
-        let program = match client {
-            Client::Claude => "claude",
-            Client::Vscode => "copilot",
-            Client::Codex => "codex",
-        };
+        let program = client.program();
         let changed = self.commands.run(program, command)?;
         changed.map(|_| ()).ok_or(ClientError::Refused(program))
+    }
+}
+
+/// Codex has the command one level deeper than the files of the others.
+fn transport_of(server: &Value) -> &Value {
+    server.get("transport").unwrap_or(server)
+}
+
+/// Members without a value come and go with the version of a client.
+fn without_empty_members(value: Value) -> Value {
+    match value {
+        Value::Object(members) => members
+            .into_iter()
+            .map(|(name, value)| (name, without_empty_members(value)))
+            .filter(|(_, value)| match value {
+                Value::Null => false,
+                Value::Array(items) => !items.is_empty(),
+                Value::Object(members) => !members.is_empty(),
+                _ => true,
+            })
+            .collect(),
+        value => value,
     }
 }
 
@@ -300,6 +383,8 @@ struct OwnEntry {
     profile: String,
     vault_id: Uuid,
     entry_id: Uuid,
+    /// The entry as the client wrote it. Any other one is the user's.
+    written: Value,
     /// The user deleted it from the client. It comes back only with another `install`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     dismissed: bool,
@@ -314,10 +399,19 @@ pub struct ClientBook<'a> {
     _lock: palladin_core::profiles::McpClientsLock,
 }
 
+/// A name in a client is short and anybody could have chosen it, so the user also sees what the
+/// members call the server and where it is.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Added {
+    pub name: String,
+    pub label: Option<String>,
+    pub host: Option<String>,
+}
+
 /// What a synchronization did, for the user.
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct Changes {
-    pub added: Vec<String>,
+    pub added: Vec<Added>,
     pub removed: Vec<String>,
     /// Servers whose name somebody else uses in this client.
     pub taken: Vec<String>,
@@ -387,16 +481,6 @@ impl<'a> ClientBook<'a> {
             .collect()
     }
 
-    /// Every server that is in some client, so that a lost one can be removed.
-    #[must_use]
-    pub fn known(&self) -> Vec<(Uuid, Uuid)> {
-        let entries = self.state.clients.values().flat_map(|known| &known.entries);
-        let known = entries
-            .map(|entry| (entry.vault_id, entry.entry_id))
-            .collect::<BTreeSet<_>>();
-        known.into_iter().collect()
-    }
-
     /// The user agreed to this client. Entries that they deleted before come back.
     pub fn agree(&mut self, machine: &Machine, client: Client) -> Result<(), ClientError> {
         let agreement = self.agreement(machine, client)?;
@@ -420,103 +504,98 @@ impl<'a> ClientBook<'a> {
         Ok(agreement)
     }
 
-    /// Adds the servers the Agent may use and removes those it may not use any more.
+    /// Adds the servers the Agent may use and removes those it may not use any more. `servers` is
+    /// the complete list of Palladin: a missing server is a lost one.
     pub fn synchronize(
         &mut self,
         machine: &Machine,
         client: Client,
-        access: &[McpServerAccess],
+        servers: &[McpServer],
         on_taken: OnTaken,
     ) -> Result<Changes, ClientError> {
         let mut changes = Changes::default();
-        let mut present = machine.servers(client)?;
+        let present = machine.servers(client)?;
+        let mut names = present.keys().cloned().collect::<BTreeSet<_>>();
+        let usable = servers
+            .iter()
+            .filter(|server| server.access.is_some())
+            .collect::<Vec<_>>();
         let profile = self.profile.clone();
         let entries = &mut self.agreement(machine, client)?.entries;
-        let mut kept = Vec::new();
+        let mut kept = Vec::<OwnEntry>::new();
         let mut result = Ok(());
         for mut entry in std::mem::take(entries) {
-            let own = line(&entry);
-            let granted = access
-                .iter()
-                .find(|server| {
-                    (server.vault_id, server.entry_id) == (entry.vault_id, entry.entry_id)
-                })
-                .and_then(|server| server.granted);
-            match present.get(&entry.name) {
-                Some(Some(found)) if *found == own => {
-                    entry.dismissed = false;
-                    // After a rename of the profile the server is added again below.
-                    let renamed = granted == Some(true) && entry.profile != profile;
-                    if granted == Some(false) || renamed {
-                        match machine.remove(client, &entry.name) {
-                            Ok(()) => {
-                                present.remove(&entry.name);
-                                if !renamed {
-                                    changes.removed.push(entry.name);
-                                }
-                                continue;
-                            }
-                            Err(error) => result = Err(error),
-                        }
-                    }
+            let is_usable = usable.iter().any(|server| entry.is_for(server));
+            entry.dismissed = !names.contains(&entry.name);
+            if entry.dismissed {
+                if is_usable {
                     kept.push(entry);
                 }
-                // The user changed it, so it is theirs now.
-                Some(_) => {}
-                None if granted == Some(false) => {}
-                None => {
-                    entry.dismissed = true;
+                continue;
+            }
+            // After a rename of the profile the server is added again below.
+            if is_usable && entry.profile == profile {
+                kept.push(entry);
+                continue;
+            }
+            match machine.remove(client, &entry) {
+                Ok(true) => {
+                    names.remove(&entry.name);
+                    if !is_usable {
+                        changes.removed.push(entry.name);
+                    }
+                }
+                // It is the user's now.
+                Ok(false) => {}
+                Err(error) => {
+                    result = Err(error);
                     kept.push(entry);
                 }
             }
         }
-        for server in access.iter().filter(|server| server.granted == Some(true)) {
+        for server in usable {
             if result.is_err() {
                 break;
             }
-            let id = (server.vault_id, server.entry_id);
-            if kept
+            let command = line(&profile, server.vault_id, server.entry_id);
+            let is_there = present
                 .iter()
-                .any(|entry| (entry.vault_id, entry.entry_id) == id)
-            {
-                continue;
-            }
-            let mut entry = OwnEntry {
-                name: String::new(),
-                profile: profile.clone(),
-                vault_id: server.vault_id,
-                entry_id: server.entry_id,
-                dismissed: false,
-            };
-            let own = line(&entry);
-            // Written by an earlier installation whose list was lost.
-            if let Some((name, _)) = present
-                .iter()
-                .find(|(_, found)| found.as_ref() == Some(&own))
-            {
-                entry.name.clone_from(name);
-                kept.push(entry);
+                .any(|(name, found)| names.contains(name) && found.as_ref() == Some(&command));
+            // Not in the list of own entries: the user wrote it, or the list was lost.
+            if is_there || kept.iter().any(|entry| entry.is_for(server)) {
                 continue;
             }
             let wanted = name_of(server);
             let other = with_suffix(&wanted, server.entry_id);
-            let own_names = |name: &str| kept.iter().any(|entry: &OwnEntry| entry.name == name);
-            entry.name = if !present.contains_key(&wanted) && !own_names(&wanted) {
+            let is_own = |name: &str| kept.iter().any(|entry| entry.name == name);
+            let name = if !names.contains(&wanted) && !is_own(&wanted) {
                 wanted
-            } else if (on_taken == OnTaken::UseOtherName || own_names(&wanted))
-                && !present.contains_key(&other)
+            } else if (on_taken == OnTaken::UseOtherName || is_own(&wanted))
+                && !names.contains(&other)
             {
                 other
             } else {
                 changes.taken.push(wanted);
                 continue;
             };
-            match machine.add(client, &entry.name, &own[1..]) {
-                Ok(()) => {
-                    present.insert(entry.name.clone(), Some(own));
-                    changes.added.push(entry.name.clone());
-                    kept.push(entry);
+            match machine.add(client, &name, &command) {
+                Ok(Some(written)) => {
+                    names.insert(name.clone());
+                    changes.added.push(Added {
+                        name: name.clone(),
+                        label: server.label.clone(),
+                        host: server.host.clone(),
+                    });
+                    kept.push(OwnEntry {
+                        name,
+                        profile: profile.clone(),
+                        vault_id: server.vault_id,
+                        entry_id: server.entry_id,
+                        written,
+                        dismissed: false,
+                    });
                 }
+                Ok(None) => changes.taken.push(name),
                 Err(error) => result = Err(error),
             }
         }
@@ -536,22 +615,20 @@ impl<'a> ClientBook<'a> {
             return Ok(Vec::new());
         }
         let entries = std::mem::take(&mut self.agreement(machine, client)?.entries);
-        let present = machine.servers(client)?;
         let mut removed = Vec::new();
         let mut entries = entries.into_iter();
         for entry in entries.by_ref() {
-            let own = line(&entry);
-            if present.get(&entry.name) != Some(&Some(own)) {
-                continue;
+            match machine.remove(client, &entry) {
+                Ok(true) => removed.push(entry.name),
+                Ok(false) => {}
+                Err(error) => {
+                    let mut left = vec![entry];
+                    left.extend(entries);
+                    self.agreement(machine, client)?.entries = left;
+                    self.save()?;
+                    return Err(error);
+                }
             }
-            if let Err(error) = machine.remove(client, &entry.name) {
-                let mut left = vec![entry];
-                left.extend(entries);
-                self.agreement(machine, client)?.entries = left;
-                self.save()?;
-                return Err(error);
-            }
-            removed.push(entry.name);
         }
         self.state.clients.remove(&client);
         self.save()?;
@@ -567,14 +644,21 @@ impl<'a> ClientBook<'a> {
     }
 }
 
-fn line(entry: &OwnEntry) -> Vec<String> {
+impl OwnEntry {
+    fn is_for(&self, server: &McpServer) -> bool {
+        (self.vault_id, self.entry_id) == (server.vault_id, server.entry_id)
+    }
+}
+
+/// The complete command of an entry.
+fn line(profile: &str, vault: Uuid, entry: Uuid) -> Vec<String> {
     let mut line = vec![PROGRAM.to_owned()];
-    line.extend(arguments(&entry.profile, entry.vault_id, entry.entry_id));
+    line.extend(arguments(profile, vault, entry));
     line
 }
 
 /// The label as every client accepts it: `[a-z0-9-]`, at most 32 characters.
-fn name_of(server: &McpServerAccess) -> String {
+fn name_of(server: &McpServer) -> String {
     let label = server.label.as_deref().unwrap_or_default();
     let mut name = String::new();
     for character in label.to_lowercase().chars() {
@@ -588,6 +672,8 @@ fn name_of(server: &McpServerAccess) -> String {
     let name = name.trim_end_matches('-');
     if name.is_empty() {
         with_suffix("mcp", server.entry_id)
+    } else if RESERVED_NAMES.contains(&name) {
+        with_suffix(name, server.entry_id)
     } else {
         name.to_owned()
     }

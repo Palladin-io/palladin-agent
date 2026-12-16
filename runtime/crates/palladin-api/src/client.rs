@@ -32,9 +32,10 @@ mod mcp;
 mod submissions;
 
 pub use mcp::{
-    McpAccessResponse, McpAuthorizationSource, McpCatalogChanges, McpCatalogResponse,
-    McpConnectionState, McpEntryDeliveryPolicy, McpLeasePurpose, McpReconnectReason,
-    McpRefreshLease, McpRejection, McpToolCallEvent, McpToolCallOutcome, McpVaultEntry,
+    McpAccessItem, McpAccessPage, McpAccessResponse, McpAuthorizationSource, McpCatalogChanges,
+    McpCatalogResponse, McpConnectionState, McpEntryDeliveryPolicy, McpLeasePurpose,
+    McpReconnectReason, McpRefreshLease, McpRejection, McpToolCallEvent, McpToolCallOutcome,
+    McpVaultEntry,
 };
 pub use submissions::{
     AgentSubmissionList, AgentSubmissionSummary, ApproverManifestsResponse, SubmissionAccepted,

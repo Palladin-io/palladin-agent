@@ -465,44 +465,80 @@ async fn an_agent_without_a_grant_checks_tool_names_against_the_catalog() {
     assert!(palladin.received("/access").is_empty());
 }
 
+/// One server of the access list.
+fn usable(vault_id: uuid::Uuid, entry_id: uuid::Uuid) -> Value {
+    json!({
+        "vaultId": vault_id,
+        "entryId": entry_id,
+        "grantId": vault_id,
+        "scopeKind": "readOnly",
+        "expiresAt": null,
+        "connectionState": "reconnectRequired",
+    })
+}
+
 #[tokio::test]
-async fn the_configuration_of_clients_learns_granted_lost_and_unknown_access() {
+async fn the_list_of_servers_shows_access_without_releasing_material() {
     let (palladin, _upstream) = connected().await;
     let scope = palladin.ids().scope;
-    let hidden = uuid::Uuid::max();
-    let asked = [(scope.vault_id, hidden)];
-    for (answer, expected) in [
-        (None, Some(true)),
-        (
-            Some(Reply::json(403, &json!({ "code": "not-granted" }))),
-            Some(false),
-        ),
-        (Some(Reply::json(503, &json!({}))), None),
-        (
-            Some(Reply::json(429, &json!({})).with_header("Retry-After", "60")),
-            None,
-        ),
-    ] {
-        if let Some(answer) = answer {
-            palladin.served().overrides.push(("/access", answer));
-        }
-        let servers = session(&palladin, Network::public(), RuntimeOperation::McpTools)
-            .mcp_server_access(&asked)
+    let list = || async {
+        session(&palladin, Network::public(), RuntimeOperation::McpTools)
+            .list_mcp_servers()
             .await
-            .expect("servers");
-        assert_eq!(servers.len(), 2, "the visible server and the known one");
-        let visible = servers
-            .iter()
-            .find(|server| server.entry_id == scope.entry_id)
-            .expect("visible");
-        assert!(visible.label.is_some());
-        // Asked first, so it gets the prepared answer.
-        let first = &servers[0];
-        assert_eq!(first.granted, expected, "{servers:?}");
+    };
+    let servers = list().await.expect("servers");
+    assert_eq!(servers.len(), 1);
+    assert!(servers[0].label.is_some() && servers[0].access.is_none());
+
+    // The second page has a server that Discovery does not show.
+    let hidden = uuid::Uuid::max();
+    palladin.served().access_pages = vec![
+        vec![usable(scope.vault_id, scope.entry_id)],
+        vec![usable(scope.vault_id, hidden)],
+    ];
+    let servers = list().await.expect("servers");
+    let shown = servers
+        .iter()
+        .find(|server| server.entry_id == scope.entry_id);
+    let shown = shown.expect("visible");
+    assert!(shown.label.is_some());
+    assert_eq!(
+        shown.access.as_ref().expect("access").scope_kind,
+        "readOnly"
+    );
+    let last = servers.last().expect("hidden");
+    assert_eq!((last.entry_id, &last.label), (hidden, &None));
+    assert!(last.access.is_some());
+    let asked = palladin.received("").into_iter().rev();
+    let asked = asked
+        .map(|request| request.path)
+        .find(|path| path.contains("after"));
+    assert_eq!(
+        asked.expect("second page"),
+        format!(
+            "/api/agent/mcp-servers?afterVaultId={}&afterEntryId={}",
+            scope.vault_id, scope.entry_id
+        )
+    );
+    assert!(palladin.received("/access").is_empty());
+
+    // A refusal is an answer; everything else, also a part of the list, is none.
+    let refused = Reply::json(403, &json!({ "code": "not-granted" }));
+    palladin.served().overrides.push(("/mcp-servers", refused));
+    let servers = list().await.expect("servers");
+    assert!(servers.iter().all(|server| server.access.is_none()));
+    for (status, code) in [
+        (404, Value::Null),
+        (429, Value::Null),
+        (403, json!("other")),
+    ] {
+        let failed = Reply::json(status, &json!({ "code": code }));
+        palladin.served().overrides.push(("/mcp-servers", failed));
+        assert!(list().await.is_err(), "{status}");
     }
+    let again = vec![usable(scope.vault_id, scope.entry_id)];
+    palladin.served().access_pages = vec![again.clone(), again.clone(), again];
+    assert!(list().await.is_err(), "a list without progress");
     palladin.served().down = true;
-    let nothing = session(&palladin, Network::public(), RuntimeOperation::McpTools)
-        .mcp_server_access(&asked)
-        .await;
-    assert!(nothing.is_err(), "an outage is no lost access");
+    assert!(list().await.is_err(), "an outage");
 }

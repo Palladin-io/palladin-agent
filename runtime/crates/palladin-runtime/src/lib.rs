@@ -20,10 +20,9 @@ use browser_pairing::{
     MAX_PENDING_BROWSER_PAIRING_STATE_BYTES, PendingBrowserPairingState,
     PendingBrowserPairingStateError,
 };
-pub use discovery::McpServerSummary;
 pub use mcp::{
     MAX_FOREIGN_BYTES, McpAccessDecision, McpAccessRequest, McpAddOutcome, McpApiKey,
-    McpCallOutcome, McpCallRequest, McpFailure, McpReconnectOutcome, McpServerAccess,
+    McpCallOutcome, McpCallRequest, McpFailure, McpReconnectOutcome, McpServer, McpServerAccess,
     McpServerProposal, McpServers, McpSignIn, McpToolsOutcome, PALLADIN_MARK, ServedMcpServer,
     mcp_server_host,
 };
