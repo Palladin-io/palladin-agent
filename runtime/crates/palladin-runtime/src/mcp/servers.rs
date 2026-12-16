@@ -6,9 +6,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use palladin_api::McpAccessResponse;
+use palladin_crypto::mcp_objects::McpDocument;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 use super::access::{McpAccess, McpTarget, ProtectedLiterals, Revisions};
+use super::publish::Listed;
 use super::renewal::{RenewalMemory, Tokens, Unsaved};
 use super::{McpFailure, Stop};
 use crate::RuntimeSession;
@@ -106,6 +108,7 @@ struct Memory {
     /// The secrets of this and of earlier material. A server may know an old token and return it
     /// long after it was renewed.
     protected: ProtectedLiterals,
+    pub(super) catalog: CatalogMemory,
 }
 
 impl Memory {
@@ -138,6 +141,18 @@ pub(super) struct Connection {
     asking: tokio::sync::Mutex<()>,
     /// One look at the stored tokens, and one renewal, at a time.
     pub(super) leasing: tokio::sync::Mutex<()>,
+}
+
+/// What this process knows about the tools of one server.
+#[derive(Default)]
+pub(super) struct CatalogMemory {
+    /// The catalog Palladin stores, by its revision.
+    pub(super) stored: Option<(u64, Arc<McpDocument>)>,
+    /// The newest list of the server that was not compared with the catalog yet.
+    pub(super) listed: Option<Arc<Listed>>,
+    /// Proposed or refused tool changes. Sending them again would change nothing.
+    pub(super) settled_ref: Option<String>,
+    pub(super) propose_after: Option<Deadline>,
 }
 
 /// The renewal part of the memory, locked for one short statement.
@@ -285,7 +300,7 @@ impl McpServers {
 }
 
 impl Connection {
-    fn opened(&self) -> Option<Opened> {
+    pub(super) fn opened(&self) -> Option<Opened> {
         locked(&self.memory).opened.clone()
     }
 
@@ -321,6 +336,18 @@ impl Connection {
         }
         memory.opened = Some(opened.clone());
         Ok(Some(opened))
+    }
+
+    /// Runs one short step on what is known about the tools.
+    pub(super) fn catalog<T>(&self, step: impl FnOnce(&mut CatalogMemory) -> T) -> T {
+        step(&mut locked(&self.memory).catalog)
+    }
+
+    /// The next use asks Palladin again: a member changed something.
+    pub(super) fn recheck(&self) {
+        if let Some(opened) = &mut locked(&self.memory).opened {
+            opened.recheck_after = Deadline::after(Duration::ZERO);
+        }
     }
 
     pub(super) fn renewal(&self) -> RenewalGuard<'_> {
@@ -376,6 +403,7 @@ impl Connection {
         let mut memory = locked(&self.memory);
         memory.opened = None;
         memory.protected = ProtectedLiterals::default();
+        memory.catalog = CatalogMemory::default();
     }
 
     /// All secrets this process had for the server, with those of `opened`.

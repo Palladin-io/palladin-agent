@@ -219,8 +219,13 @@ inside the encrypted reason, so Palladin does not see them.
   exist. Each call reads the list again, so the scope is checked against the current hints.
 - A call is denied before it is sent when the grant scope does not cover the tool, when the
   arguments contain a secret of this server or one that `get_credential` released in the same
-  process, or when a member turned automatic approval of tool changes off. Checking an approved
-  catalog is not implemented yet, so that mode offers no tools and denies every call.
+  process, or when a member still has to approve the tool.
+- Where a member turned automatic approval of tool changes off, only the catalog that the tool
+  policy names by reference and digest counts. A changed tool is offered as it was approved, a new
+  one or one without a visible schema is hidden, and the difference is proposed to the members. If
+  the catalog is not the approved one, the server offers nothing.
+- Otherwise the runtime publishes changed tools to the members' catalog. Both happen after the
+  call, never delay or stop it, and are skipped when a definition contains a secret.
 - A tool whose definition contains a secret of this server is hidden.
 - `tools/call` is sent once. Only after 401, and only with another credential, is it sent a second
   time.

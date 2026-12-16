@@ -93,6 +93,15 @@ impl UpstreamClient {
         })
     }
 
+    /// The protocol version this server speaks, known after the first request.
+    #[must_use]
+    pub fn protocol_version(&self) -> &str {
+        match &self.era {
+            Era::Modern => MODERN_VERSION,
+            Era::Legacy { version, .. } => version.to_str().unwrap_or(LEGACY_VERSION),
+        }
+    }
+
     /// The complete current tool list as raw JSON-RPC responses, one per page. The first request
     /// also finds out which protocol the server speaks.
     pub async fn list_tools(&mut self) -> Result<Vec<String>, UpstreamError> {

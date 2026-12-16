@@ -4,10 +4,12 @@
 mod access;
 mod catalog;
 mod foreign;
+mod publish;
 mod renewal;
 mod serve;
 mod servers;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -24,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use self::access::release;
+use self::catalog::OfferedTool;
 pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
 use self::renewal::Why;
 pub use self::serve::{McpToolsOutcome, ServedMcpServer};
@@ -94,7 +97,7 @@ impl McpFailure {
     fn approval_pending() -> Self {
         Self::new(
             "catalog-approval-pending",
-            "tool changes of this MCP server need a member's approval, which this version of palladin cannot check yet; nothing was sent",
+            "a member must approve the tool changes of this MCP server in Palladin first; nothing was sent",
         )
     }
 
@@ -128,7 +131,9 @@ struct AuditedCall<'a> {
 /// The tools a call may use, and the connection that listed them.
 struct UpstreamTools {
     upstream: UpstreamClient,
-    tools: Vec<Value>,
+    tools: Vec<OfferedTool>,
+    /// The names of tools that a member has to approve first.
+    waiting: BTreeSet<String>,
 }
 
 /// Stops a call: a failure for the model, or an error of this runtime.
@@ -450,11 +455,17 @@ impl RuntimeSession<'_> {
         let UpstreamTools {
             mut upstream,
             tools,
-        } = self.upstream_tools(opened, &protected).await?;
+            waiting,
+        } = self
+            .upstream_tools(call.connection, opened, &protected)
+            .await?;
         let tool = tools
             .iter()
-            .find(|tool| tool["name"] == request.tool)
+            .find(|tool| tool.definition["name"] == request.tool)
             .ok_or_else(|| {
+                if waiting.contains(request.tool) {
+                    return McpFailure::approval_pending();
+                }
                 McpFailure::new(
                     "outside-scope",
                     "the server does not offer this tool or your access does not cover it; nothing was sent. Ask for it with palladin mcp request",
@@ -486,7 +497,7 @@ impl RuntimeSession<'_> {
         }
         call.in_flight.store(true, Ordering::Relaxed);
         let result = upstream
-            .call_tool(request.tool, &tool["inputSchema"], request.arguments)
+            .call_tool(request.tool, &tool.input_schema, request.arguments)
             .await;
         call.in_flight.store(false, Ordering::Relaxed);
         protected = call.connection.protected(opened);

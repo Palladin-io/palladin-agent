@@ -1,14 +1,17 @@
 //! One MCP server for a long-running `palladin mcp serve --entry`, and the lists a model may see.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use palladin_mcp_upstream::{UpstreamClient, UpstreamError};
+use palladin_mcp_upstream::{UpstreamClient, UpstreamError, has_valid_param_headers};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
-use super::access::ProtectedLiterals;
+use super::access::{ProtectedLiterals, upstream_failure};
+use super::catalog::ToolList;
 use super::foreign::passed_on;
+use super::publish::Listed;
 use super::renewal::Why;
 use super::servers::{Connection, Opened};
 use super::{
@@ -80,7 +83,7 @@ impl RuntimeSession<'_> {
             .with_fresh_tokens(servers, connection, read.clone(), Why::EndsSoon)
             .await?;
         let mut found = self
-            .upstream_tools(&opened, &connection.protected(&opened))
+            .upstream_tools(connection, &opened, &connection.protected(&opened))
             .await;
         if matches!(found, Err(CallError::Unauthorized)) && opened.same_credential(&read) {
             let renewed = match &opened.tokens {
@@ -94,7 +97,7 @@ impl RuntimeSession<'_> {
             if !renewed.same_credential(&opened) {
                 opened = renewed;
                 found = self
-                    .upstream_tools(&opened, &connection.protected(&opened))
+                    .upstream_tools(connection, &opened, &connection.protected(&opened))
                     .await;
             } else if opened.tokens.is_none() {
                 self.report_rejected_key(&opened).await;
@@ -102,7 +105,9 @@ impl RuntimeSession<'_> {
         }
         match found {
             Ok(UpstreamTools { tools, .. }) => {
-                let tools = tools.into_iter().map(|tool| opened.access.presented(tool));
+                let tools = tools
+                    .into_iter()
+                    .map(|tool| opened.access.presented(tool.definition));
                 match passed_on(tools.collect())? {
                     Value::Array(tools) => Ok(tools),
                     _ => Ok(Vec::new()),
@@ -115,18 +120,50 @@ impl RuntimeSession<'_> {
         }
     }
 
+    /// Lists the tools of the server and leaves those that the grant covers and that a client may
+    /// use. `protected` are all secrets this process had for the server, which may know the
+    /// earlier ones too.
     pub(super) async fn upstream_tools(
         &self,
+        connection: &Connection,
         opened: &Opened,
         protected: &ProtectedLiterals,
     ) -> Result<UpstreamTools, CallError> {
-        if opened.access.requires_approval {
-            return Err(McpFailure::approval_pending().into());
-        }
+        // Before the server is contacted: without a verified catalog it has nothing to offer.
+        let approved = if opened.access.requires_approval {
+            Some(self.approved_mcp_catalog(connection, opened).await?)
+        } else {
+            None
+        };
         let mut upstream: UpstreamClient =
             opened.connect(&self.mcp_network, self.palladin_time())?;
-        let tools = opened.offered_tools(&mut upstream, protected).await?;
-        Ok(UpstreamTools { upstream, tools })
+        let pages = upstream
+            .list_tools()
+            .await
+            .map_err(|error| upstream_failure(error, &[protected]))?;
+        let listed = Arc::new(Listed {
+            tools: ToolList::read(&pages)?,
+            protocol_version: upstream.protocol_version().to_owned(),
+        });
+        connection.catalog(|catalog| catalog.listed = Some(Arc::clone(&listed)));
+        let (mut tools, waiting) = match approved {
+            None => (listed.tools.current(), BTreeSet::new()),
+            Some(approved) => listed
+                .tools
+                .approved(&approved, &opened.access.references)
+                .map_err(Stop::from)?,
+        };
+        tools.retain(|tool| {
+            // A tool that shows a secret must not reach the model either.
+            has_valid_param_headers(&tool.input_schema)
+                && opened.access.covers(&tool.definition)
+                && !protected.occur_in(&tool.definition)
+        });
+        Ok(UpstreamTools {
+            upstream,
+            tools,
+            waiting,
+        })
     }
 }
 
@@ -214,10 +251,11 @@ impl<S: SecretStore + Send + Sync + 'static> ServedMcpServer<S> {
             .await
     }
 
-    pub async fn send_audit(&self) -> Result<McpAuditReport, RuntimeError> {
+    /// Tells Palladin about the calls and about tools that changed.
+    pub async fn report(&self) -> Result<McpAuditReport, RuntimeError> {
         self.open(self.tools_descriptor(), &CancellationToken::new())
             .await?
-            .send_mcp_audit()
+            .report_mcp_activity(&self.servers)
             .await
     }
 

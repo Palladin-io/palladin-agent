@@ -48,7 +48,8 @@ pub trait ServedTools: Send + Sync + 'static {
         cancellation: &'a CancellationToken,
     ) -> Served<'a, McpCallOutcome>;
 
-    fn send_audit(&self) -> Served<'_, McpAuditReport>;
+    /// Tells Palladin about the calls and about changed tools.
+    fn report(&self) -> Served<'_, McpAuditReport>;
 
     /// Renews the sign-in of the server before it ends unused.
     fn keep_alive(&self) -> Served<'_, ()>;
@@ -71,8 +72,8 @@ impl<S: SecretStore + Send + Sync + 'static> ServedTools for ServedMcpServer<S> 
         Box::pin(self.call_tool(tool, arguments, cancellation))
     }
 
-    fn send_audit(&self) -> Served<'_, McpAuditReport> {
-        Box::pin(self.send_audit())
+    fn report(&self) -> Served<'_, McpAuditReport> {
+        Box::pin(self.report())
     }
 
     fn keep_alive(&self) -> Served<'_, ()> {
@@ -140,6 +141,8 @@ impl<T: ServedTools> Service<RoleServer> for TransparentServer<T> {
                 let _permit = permit()?;
                 let cancellation = self.cancellation(&context);
                 let tools = shared.list(&cancellation).await?;
+                // The list may differ from the catalog of the members.
+                shared.unsent.add(PROFILE);
                 let result = json!({ "tools": tools });
                 *shared.known() = Some(tools);
                 Ok(ServerResult::CustomResult(CustomResult(result)))
@@ -250,7 +253,7 @@ impl<T: ServedTools> Shared<T> {
         self.unsent.add(PROFILE);
         tokio::join!(
             self.unsent
-                .send_regularly(&self.stopping, |_| self.tools.send_audit()),
+                .send_regularly(&self.stopping, |_| self.tools.report()),
             self.watch_tools(&peer),
             keep_alive_regularly(&self.stopping, || async {
                 // The next hour tries again.
@@ -339,7 +342,7 @@ where
     // Every permit back means that no call is left.
     let parallel = u32::try_from(MAX_PARALLEL_REQUESTS).unwrap_or(u32::MAX);
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, shared.requests.acquire_many(parallel)).await;
-    shared.unsent.send(|_| shared.tools.send_audit()).await;
+    shared.unsent.send(|_| shared.tools.report()).await;
     shared.tools.finish().await;
     served
 }
@@ -421,7 +424,7 @@ mod tests {
             })
         }
 
-        fn send_audit(&self) -> Served<'_, McpAuditReport> {
+        fn report(&self) -> Served<'_, McpAuditReport> {
             self.state().audits += 1;
             Box::pin(async {
                 Ok(McpAuditReport {

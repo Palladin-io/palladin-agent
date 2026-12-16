@@ -1005,7 +1005,7 @@ async fn mcp_request(
         }
         Err(error) => fail(&error.to_string()),
     };
-    send_mcp_audit(&session).await;
+    report_mcp_activity(&session, &McpServers::default()).await;
     exit_code
 }
 
@@ -1067,15 +1067,15 @@ async fn mcp_call(
         Ok(McpCallOutcome::Failed(failure)) => emit_output(render_mcp_failure(&failure)),
         Err(error) => fail(&error.to_string()),
     };
-    send_mcp_audit(&session).await;
+    report_mcp_activity(&session, &servers).await;
     palladin_mcp::finish_renewals(&servers).await;
     exit_code
 }
 
 /// Runs after the result was printed and never changes the exit code: whatever is not sent now
 /// goes with the next command.
-async fn send_mcp_audit(session: &palladin_cli::RuntimeSession<'_>) {
-    let Ok(report) = session.send_mcp_audit().await else {
+async fn report_mcp_activity(session: &palladin_cli::RuntimeSession<'_>, servers: &McpServers) {
+    let Ok(report) = session.report_mcp_activity(servers).await else {
         eprintln!("Note: the MCP audit queue could not be sent; the next command tries again.");
         return;
     };

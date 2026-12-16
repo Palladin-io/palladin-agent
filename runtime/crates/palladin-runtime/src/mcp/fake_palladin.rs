@@ -52,6 +52,11 @@ pub(super) struct Served {
     pub policy_revision: u64,
     /// State key version the token state is sealed under; the package keeps version 1.
     pub state_sealed_version: u32,
+    /// The catalog the members see, and its revision.
+    pub catalog: Value,
+    pub catalog_revision: u64,
+    pub proposal: Option<Value>,
+    pub rejected_ref: Option<String>,
     pub package_revision: u64,
     pub mcp_revision: u64,
     pub query_limit: Option<u32>,
@@ -261,6 +266,10 @@ impl FakePalladin {
             state_revision: 7,
             policy_revision: 2,
             state_sealed_version: 1,
+            catalog: catalog_of(&catalog_key(&member_secret("oauth")), &ids.scope, &[]),
+            catalog_revision: 4,
+            proposal: None,
+            rejected_ref: None,
             package_revision: 1,
             mcp_revision: 3,
             query_limit: None,
@@ -309,6 +318,20 @@ impl FakePalladin {
         served.member_secret = secret;
         served.key_entry_secret["content"]["value"] = json!(key);
         served.token_state = None;
+    }
+
+    pub(super) fn set_catalog(&self, tools: &[Value]) {
+        let mut served = self.served();
+        served.catalog = catalog_of(&catalog_key(&served.member_secret), &self.ids.scope, tools);
+    }
+
+    pub(super) fn tool_ref(&self, name: &str) -> String {
+        let key = catalog_key(&self.served().member_secret);
+        let references = mcp_objects::McpReferences::new(&key, &self.ids.scope);
+        references
+            .expect("references")
+            .tool_ref(name)
+            .expect("reference")
     }
 
     pub(super) fn served(&self) -> MutexGuard<'_, Served> {
@@ -410,6 +433,21 @@ impl Served {
                     200,
                     &json!({ "grantId": ids.grant.to_string(), "status": "pending" }),
                 ),
+                Some("catalog") if request.http_method == "GET" => {
+                    let context = McpObjectContext::catalog(ids.scope, self.catalog_revision);
+                    let key = catalog_key(&self.member_secret);
+                    let catalog = mcp_objects::seal_object(&key, &context, self.catalog.clone());
+                    Reply::json(
+                        200,
+                        &json!({
+                            "catalogRevision": self.catalog_revision.to_string(),
+                            "catalogRef": self.catalog["catalogRef"],
+                            "catalog": catalog.expect("catalog"),
+                        }),
+                    )
+                }
+                Some("catalog") => self.publish_catalog(ids, &request.body),
+                Some("catalog-proposal") => self.propose_catalog(ids, &request.body),
                 Some("refresh-lease") => self.refresh_lease(ids, &request.body),
                 Some("token-state") if self.limit_saves => {
                     Reply::empty(429).with_header("Retry-After", "1")
@@ -463,8 +501,8 @@ impl Served {
             "policy": policy,
             "autoApproveToolChanges": self.auto_approve,
             "agentsCanReconnect": true,
-            "catalogRevision": "4",
-            "catalogRef": "fZzmVAiMGxWpQGIJ8_3wX73hQyHGnpuqB0_IMnGpoH8",
+            "catalogRevision": self.catalog_revision.to_string(),
+            "catalogRef": self.catalog["catalogRef"],
             "package": package,
             "agentWrappedVaultKey": vault_key,
             "vaultEntries": entries,
@@ -473,6 +511,57 @@ impl Served {
             tamper(&mut response);
         }
         response
+    }
+
+    fn publish_catalog(&mut self, ids: &Ids, body: &Value) -> Reply {
+        let revision = self.catalog_revision.to_string();
+        if body["expectedCatalogRevision"] != revision.as_str() {
+            return refused(409, "mcp-catalog-stale");
+        }
+        if !self.auto_approve {
+            return refused(409, "mcp-catalog-approval-required");
+        }
+        let context = McpObjectContext::catalog(ids.scope, self.catalog_revision + 1);
+        self.catalog = self.opened_catalog(&context, &body["catalog"]);
+        assert_eq!(self.catalog["catalogRef"], body["catalogRef"]);
+        self.catalog_revision += 1;
+        Reply::json(
+            200,
+            &json!({ "catalogRevision": self.catalog_revision.to_string() }),
+        )
+    }
+
+    fn propose_catalog(&mut self, ids: &Ids, body: &Value) -> Reply {
+        let revision = self.catalog_revision.to_string();
+        if self.auto_approve {
+            return refused(409, "mcp-catalog-auto-approved");
+        }
+        if body["baseCatalogRevision"] != revision.as_str() {
+            return refused(409, "mcp-catalog-stale");
+        }
+        if body["catalogRef"].as_str() == self.rejected_ref.as_deref() {
+            return refused(409, "mcp-catalog-rejected");
+        }
+        let context = McpObjectContext::catalog_proposal(ids.scope, self.catalog_revision);
+        self.proposal = Some(self.opened_catalog(&context.expect("context"), &body["proposal"]));
+        Reply::json(200, &json!({ "changeId": ids.key_entry.to_string() }))
+    }
+
+    fn opened_catalog(&self, context: &McpObjectContext, envelope: &Value) -> Value {
+        let envelope = serde_json::from_value(envelope.clone()).expect("envelope");
+        mcp_objects::open_object(&catalog_key(&self.member_secret), context, &envelope)
+            .expect("catalog, correctly sealed")
+            .as_value()
+            .clone()
+    }
+
+    /// A member turns automatic approval off with the current catalog on the screen.
+    pub(super) fn require_approval(&mut self) {
+        let digest = mcp_objects::approved_tools_digest(&self.catalog["tools"]).expect("digest");
+        self.auto_approve = false;
+        self.policy["autoApproveToolChanges"] = json!(false);
+        self.policy["approvedCatalogRef"] = self.catalog["catalogRef"].clone();
+        self.policy["approvedToolsDigest"] = json!(digest);
     }
 
     /// Section 2.6: one holder, extended only with its own token.
@@ -652,6 +741,33 @@ impl Served {
         }
         (wrapped_vault_key(ids), Value::Array(entries))
     }
+}
+
+fn catalog_key(member_secret: &Value) -> Vec<u8> {
+    let key = &member_secret["content"]["catalogKey"]["value"];
+    mcp_objects::decode_key(key.as_str().expect("key"))
+        .expect("key")
+        .to_vec()
+}
+
+/// The catalog a member's client would store for these `tools/list` definitions.
+fn catalog_of(key: &[u8], scope: &McpEntryScope, tools: &[Value]) -> Value {
+    let page = json!({ "result": { "tools": tools } }).to_string();
+    let listed = palladin_crypto::mcp_tool_list::list_tools(&[page]).expect("list");
+    let references = mcp_objects::McpReferences::new(key, scope).expect("references");
+    let mut tools = mcp_objects::reduce_catalog(&listed, 900_000).expect("catalog");
+    for tool in tools.as_array_mut().expect("tools") {
+        tool["toolDigest"] = json!(references.tool_digest(tool).expect("digest"));
+        tool["change"] = Value::Null;
+    }
+    json!({
+        "schema": "palladin.mcp-catalog.v1",
+        "catalogRef": references.catalog_ref(&tools).expect("reference"),
+        "protocolVersion": "2026-07-28",
+        "tools": tools,
+        "skippedToolCount": listed["skippedToolCount"],
+        "removedTools": [],
+    })
 }
 
 fn refused(status: u16, code: &str) -> Reply {

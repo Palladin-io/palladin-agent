@@ -282,7 +282,7 @@ impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
         };
         self.open_mcp_session(&profile, descriptor, &CancellationToken::new())
             .await?
-            .send_mcp_audit()
+            .report_mcp_activity(&self.mcp_servers)
             .await
     }
 }
@@ -339,6 +339,8 @@ where
                 }
                 Err(error) => Err(error),
             };
+            // The list may differ from the catalog of the members.
+            self.unsent_mcp_calls.add(input.profile.trim());
             match tools {
                 // Compact: indentation could make a nested schema many times larger.
                 Ok(McpToolsOutcome::Listed(tools)) => {

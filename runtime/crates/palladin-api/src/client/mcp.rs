@@ -13,8 +13,8 @@ use thiserror::Error;
 use super::{ApiClient, ApiError, encode_component, read_bounded_response_with_limit};
 
 const MAX_MCP_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-/// The limiter's window is one minute; a longer wait would only park the queue.
-const MAX_RETRY_AFTER_SECONDS: u64 = 300;
+/// The longest wait Palladin asks for is the ten minutes between two tool proposals.
+const MAX_RETRY_AFTER_SECONDS: u64 = 600;
 
 /// Why Palladin refused an MCP request.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
@@ -33,6 +33,16 @@ pub enum McpRejection {
     OverlappingGrants,
     #[error("the access package is out of date; a member must refresh it in Palladin")]
     InvalidPackage,
+    #[error("the tool catalog of this MCP server changed in the meantime")]
+    CatalogStale,
+    #[error("tool changes of this MCP server need a member's approval")]
+    CatalogApprovalRequired,
+    #[error("a member refused these tool changes")]
+    CatalogRejected,
+    #[error("tool changes of this MCP server need no approval any more")]
+    CatalogAutoApproved,
+    #[error("Palladin takes other tool changes of this MCP server in {retry_after_seconds} s")]
+    ProposalLimit { retry_after_seconds: u64 },
     #[error("another process renews the sign-in of this MCP server")]
     LeaseHeld { retry_after_seconds: u64 },
     #[error("another process took over the sign-in of this MCP server")]
@@ -54,6 +64,13 @@ impl McpRejection {
                 retry_after_seconds,
             },
             (_, Some("mcp-lease-held")) => Self::LeaseHeld {
+                retry_after_seconds,
+            },
+            (_, Some("mcp-catalog-stale")) => Self::CatalogStale,
+            (_, Some("mcp-catalog-approval-required")) => Self::CatalogApprovalRequired,
+            (_, Some("mcp-catalog-rejected")) => Self::CatalogRejected,
+            (_, Some("mcp-catalog-auto-approved")) => Self::CatalogAutoApproved,
+            (_, Some("mcp-proposal-limit")) => Self::ProposalLimit {
                 retry_after_seconds,
             },
             (_, Some("mcp-lease-lost")) => Self::LeaseLost,
@@ -124,9 +141,26 @@ pub struct McpAccessResponse {
     pub policy_revision: String,
     pub policy: McpObjectEnvelope,
     pub auto_approve_tool_changes: bool,
+    pub catalog_revision: String,
     pub package: Option<McpAccessPackage>,
     pub agent_wrapped_vault_key: Option<AgentWrappedVaultKey>,
     pub vault_entries: Option<Vec<McpVaultEntry>>,
+}
+
+/// The tools of one server as the members see them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCatalogResponse {
+    pub catalog_revision: String,
+    pub catalog: McpObjectEnvelope,
+}
+
+/// Keyed references of the tools that differ from the stored catalog.
+#[derive(Debug, Default, Eq, PartialEq, Serialize)]
+pub struct McpCatalogChanges {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 /// The right to renew the tokens of one server, with their newest state.
@@ -240,6 +274,65 @@ impl ApiClient {
             .map(|_| ())
     }
 
+    pub async fn get_mcp_catalog(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+    ) -> Result<McpCatalogResponse, ApiError> {
+        let body = self
+            .mcp_send(Method::GET, vault_id, entry_id, "catalog", None::<&()>)
+            .await?;
+        serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse)
+    }
+
+    /// Replaces the catalog of a server whose tool changes need no approval.
+    pub async fn publish_mcp_catalog(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        expected_catalog_revision: &str,
+        catalog_ref: &str,
+        catalog: &McpObjectEnvelope,
+        changes: &McpCatalogChanges,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({
+            "expectedCatalogRevision": expected_catalog_revision,
+            "catalogRef": catalog_ref,
+            "catalog": catalog,
+            "changes": changes,
+        });
+        self.mcp_send(Method::PUT, vault_id, entry_id, "catalog", Some(&body))
+            .await
+            .map(|_| ())
+    }
+
+    /// Shows tool changes to the members, who decide about them.
+    pub async fn propose_mcp_catalog(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        base_catalog_revision: &str,
+        catalog_ref: &str,
+        proposal: &McpObjectEnvelope,
+        changes: &McpCatalogChanges,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({
+            "baseCatalogRevision": base_catalog_revision,
+            "catalogRef": catalog_ref,
+            "proposal": proposal,
+            "changes": changes,
+        });
+        self.mcp_send(
+            Method::PUT,
+            vault_id,
+            entry_id,
+            "catalog-proposal",
+            Some(&body),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Takes the lease, or extends the one of `lease_token`.
     pub async fn lease_mcp_refresh(
         &self,
@@ -269,7 +362,7 @@ impl ApiClient {
             "expectedStateRevision": expected_state_revision,
             "tokenState": token_state,
         });
-        self.mcp_send(Method::PUT, vault_id, entry_id, "token-state", &body)
+        self.mcp_send(Method::PUT, vault_id, entry_id, "token-state", Some(&body))
             .await
             .map(|_| ())
     }
@@ -285,7 +378,7 @@ impl ApiClient {
             vault_id,
             entry_id,
             "reconnect-required",
-            reason,
+            Some(reason),
         )
         .await
         .map(|_| ())
@@ -299,7 +392,7 @@ impl ApiClient {
         body: &impl Serialize,
     ) -> Result<T, ApiError> {
         let body = self
-            .mcp_send(Method::POST, vault_id, entry_id, action, body)
+            .mcp_send(Method::POST, vault_id, entry_id, action, Some(body))
             .await?;
         serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse)
     }
@@ -310,15 +403,18 @@ impl ApiClient {
         vault_id: &str,
         entry_id: &str,
         action: &str,
-        body: &impl Serialize,
+        body: Option<&impl Serialize>,
     ) -> Result<Vec<u8>, ApiError> {
         let path = format!(
             "/api/agent/vaults/{}/mcp-servers/{}/{action}",
             encode_component(vault_id),
             encode_component(entry_id)
         );
-        let body = serde_json::to_vec(body).map_err(|_| ApiError::InvalidInput)?;
-        let response = self.send(method, &path, Some(body), &[]).await?;
+        let body = body
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|_| ApiError::InvalidInput)?;
+        let response = self.send(method, &path, body, &[]).await?;
         let retry_after_seconds = response
             .headers()
             .get(RETRY_AFTER)
@@ -425,6 +521,8 @@ mod tests {
             "agent-events",
             "agent-refresh-lease",
             "agent-token-state",
+            "agent-publish-catalog",
+            "agent-propose-catalog",
         ] {
             let errors = route(id)["errors"].clone();
             for error in errors.as_array().expect("errors") {

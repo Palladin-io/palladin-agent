@@ -6,10 +6,11 @@ mod types;
 
 pub use client::{
     AgentSubmissionList, AgentSubmissionSummary, ApiClient, ApiError, ApproverManifestsResponse,
-    BrowserPairingClient, McpAccessResponse, McpAuthorizationSource, McpConnectionState,
-    McpEntryDeliveryPolicy, McpReconnectReason, McpRefreshLease, McpRejection, McpToolCallEvent,
-    McpToolCallOutcome, McpVaultEntry, SigningContext, SubmissionAccepted, SubmissionDecision,
-    SubmissionRejection, SubmissionTargetResponse,
+    BrowserPairingClient, McpAccessResponse, McpAuthorizationSource, McpCatalogChanges,
+    McpCatalogResponse, McpConnectionState, McpEntryDeliveryPolicy, McpReconnectReason,
+    McpRefreshLease, McpRejection, McpToolCallEvent, McpToolCallOutcome, McpVaultEntry,
+    SigningContext, SubmissionAccepted, SubmissionDecision, SubmissionRejection,
+    SubmissionTargetResponse,
 };
 pub use palladin_browser_bridge::FormDiscoveryMap;
 pub use types::{

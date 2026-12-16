@@ -10,21 +10,21 @@ use palladin_api::{
 use palladin_core::public_store::PublicVaultTrustAnchor;
 use palladin_crypto::mcp_access::{self, ExpectedMcpAccessContext};
 use palladin_crypto::mcp_objects::{
-    self, McpDocument, McpEntryScope, McpObjectContext, McpReferences, McpToolAccess,
+    self, ApprovedCatalog, McpDocument, McpEntryScope, McpObjectContext, McpReferences,
+    McpToolAccess,
 };
 use palladin_crypto::vault_plaintext::parse_member_secret;
 use palladin_crypto::{
     CryptoError, FullScriptMemberSecretContext, RecipientKeyKind, VaultManifestV2,
     decrypt_full_script_member_secret, verify_agent_wrapped_vault_key_producer,
 };
-use palladin_mcp_upstream::{Network, UpstreamClient, UpstreamError, has_valid_param_headers};
+use palladin_mcp_upstream::{Network, UpstreamClient, UpstreamError};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use super::catalog::ToolList;
 use super::foreign::{passed_on, text_without_mark};
 use super::renewal::{StateKeys, Tokens};
 use super::servers::Opened;
@@ -74,6 +74,8 @@ pub(super) struct McpAccess {
     grant_scope: Value,
     policy: McpDocument,
     pub(super) requires_approval: bool,
+    pub(super) catalog_revision: u64,
+    pub(super) catalog_key: Zeroizing<Vec<u8>>,
     url: SecretString,
     pub(super) reconnect_required: bool,
     /// The header with the API key, for a server without OAuth.
@@ -406,6 +408,14 @@ impl RuntimeSession<'_> {
 }
 
 impl McpTarget {
+    /// Vault ID and Entry ID as Palladin's routes take them.
+    pub(super) fn ids(&self) -> (String, String) {
+        (
+            self.scope.vault_id.to_string(),
+            self.scope.entry_id.to_string(),
+        )
+    }
+
     fn agent_access_epoch(&self) -> Result<u32, RuntimeError> {
         u32::try_from(self.anchor.agent_access_epoch).map_err(|_| RuntimeError::InvalidPublicConfig)
     }
@@ -512,6 +522,8 @@ impl McpAccess {
             requires_approval: !response.auto_approve_tool_changes
                 || policy.as_value()["autoApproveToolChanges"] != true,
             policy,
+            catalog_revision: revision(Some(&response.catalog_revision))?,
+            catalog_key: mcp_key(&connection.content["catalogKey"])?,
             reconnect_required: response.connection_state == McpConnectionState::ReconnectRequired,
             url: secret(url),
             api_key,
@@ -527,9 +539,18 @@ impl McpAccess {
         Ok(Some((access, tokens)))
     }
 
+    /// What the members approved, or `None` while the policy names nothing.
+    pub(super) fn approved_catalog(&self) -> Option<ApprovedCatalog<'_>> {
+        let policy = self.policy.as_value();
+        Some(ApprovedCatalog {
+            catalog_ref: policy["approvedCatalogRef"].as_str()?,
+            tools_digest: policy["approvedToolsDigest"].as_str()?,
+        })
+    }
+
     /// The grant scope decides with the member's classification first, then the hints of the
     /// list that was fetched with the same credential.
-    fn covers(&self, tool: &Value) -> bool {
+    pub(super) fn covers(&self, tool: &Value) -> bool {
         let name = tool["name"].as_str().unwrap_or_default();
         mcp_objects::tool_access(&tool["annotations"], self.classification(name))
             .is_ok_and(|access| mcp_objects::scope_includes(&self.grant_scope, name, access))
@@ -637,27 +658,6 @@ impl Opened {
             &headers,
         )?)
     }
-
-    /// The server's current tools that the grant covers and that a client may use. `protected` are
-    /// all secrets this process had for the server, which may know the earlier ones too.
-    pub(super) async fn offered_tools(
-        &self,
-        upstream: &mut UpstreamClient,
-        protected: &ProtectedLiterals,
-    ) -> Result<Vec<Value>, CallError> {
-        let pages = upstream
-            .list_tools()
-            .await
-            .map_err(|error| upstream_failure(error, &[protected]))?;
-        let mut list = ToolList::read(&pages)?;
-        list.retain(|tool| {
-            // A tool that shows a secret must not reach the model either.
-            has_valid_param_headers(&tool["inputSchema"])
-                && self.access.covers(tool)
-                && !protected.occur_in(tool)
-        });
-        Ok(list.into_tools())
-    }
 }
 
 /// Server text leaves this process only after the scan.
@@ -682,7 +682,10 @@ fn withheld() -> McpFailure {
 }
 
 /// Scans the text exactly as it will be shown, with the error code the server chose.
-fn upstream_failure(error: UpstreamError, protected: &[&ProtectedLiterals]) -> CallError {
+pub(super) fn upstream_failure(
+    error: UpstreamError,
+    protected: &[&ProtectedLiterals],
+) -> CallError {
     let UpstreamError::Rpc { code, message } = error else {
         return error.into();
     };

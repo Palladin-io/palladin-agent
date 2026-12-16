@@ -21,10 +21,16 @@ use crate::{RuntimeError, RuntimeOperation};
 
 const OTHER_IDENTITY: &str = "33333333333333333333333333333333";
 
+/// Long enough for a connection on a busy machine: a timeout before that would count as a lost
+/// answer. In production connecting has a shorter limit of its own.
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(1);
+/// More than two timeouts, so that a test can tell that the runtime waited.
+const RETRY_UNKNOWN_AFTER: Duration = Duration::from_secs(3);
+
 /// The memory of one process, with waits short enough for a test.
 fn process() -> McpServers {
     McpServers::with_timing(Timing {
-        retry_unknown_after: Duration::from_millis(1500),
+        retry_unknown_after: RETRY_UNKNOWN_AFTER,
         extend_before_expiry: Duration::from_millis(500),
         first_backoff: Duration::from_millis(50),
         ..Timing::default()
@@ -32,9 +38,7 @@ fn process() -> McpServers {
 }
 
 fn network(upstream: &FakeUpstream) -> Network {
-    upstream
-        .network()
-        .with_token_timeout(Duration::from_millis(400))
+    upstream.network().with_token_timeout(TOKEN_TIMEOUT)
 }
 
 async fn call_as(
@@ -317,21 +321,22 @@ async fn a_save_that_palladin_limits_is_repeated_with_the_same_bytes() {
 #[tokio::test]
 async fn the_lease_is_extended_for_as_long_as_the_save_takes() {
     let (palladin, upstream) = connected().await;
-    palladin.served().lease_life = Duration::from_secs(1);
+    palladin.served().lease_life = Duration::from_secs(4);
+    palladin.served().limit_saves = true;
     token_ends_in(&palladin, 60);
-    for _ in 0..3 {
-        let later = Reply::empty(429).with_header("Retry-After", "1");
-        palladin.served().overrides.push(("/token-state", later));
-    }
-    let process = process();
+    let process = McpServers::with_timing(Timing {
+        extend_before_expiry: Duration::from_secs(3),
+        ..Timing::default()
+    });
     completed(call(&process, &palladin, &upstream).await);
     let others = async {
-        for _ in 0..12 {
+        // Longer than one lease.
+        for _ in 0..30 {
             tokio::time::sleep(Duration::from_millis(200)).await;
-            if let Some(lease) = palladin.served().lease.as_ref() {
-                assert!(lease.expires_at > Instant::now());
-            }
+            let served = palladin.served();
+            assert!(served.lease.as_ref().expect("lease").expires_at > Instant::now());
         }
+        palladin.served().limit_saves = false;
     };
     tokio::join!(process.finish_renewals(), others);
     assert_eq!(palladin.served().state_revision, 8);
@@ -373,7 +378,7 @@ async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails()
         completed(call(&process, &palladin, &upstream).await);
     }
     assert_eq!(upstream.spent_refresh_tokens().len(), 1);
-    tokio::time::sleep(Duration::from_millis(1200).saturating_sub(started.elapsed())).await;
+    tokio::time::sleep(Duration::from_millis(2200).saturating_sub(started.elapsed())).await;
     // Another process finds the lease held.
     completed(call(&self::process(), &palladin, &upstream).await);
     assert_eq!(upstream.spent_refresh_tokens().len(), 1);
@@ -381,7 +386,7 @@ async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails()
 
     upstream.once("tools/call", |_| Reply::empty(401));
     completed(call(&process, &palladin, &upstream).await);
-    assert!(started.elapsed() >= Duration::from_millis(1500));
+    assert!(started.elapsed() >= RETRY_UNKNOWN_AFTER);
     process.finish_renewals().await;
     let spent = upstream.spent_refresh_tokens();
     assert_eq!(spent.len(), 2);
@@ -412,7 +417,7 @@ async fn after_a_lost_answer_the_provider_or_a_second_loss_decides() {
         let started = Instant::now();
         let outcome = failure(call(&process, &palladin, &upstream).await);
         assert_eq!(outcome.code, "mcp-reconnect-required");
-        assert!(started.elapsed() >= Duration::from_millis(1500));
+        assert!(started.elapsed() >= RETRY_UNKNOWN_AFTER);
         assert_eq!(upstream.spent_refresh_tokens().len(), 2);
         let reports = palladin.received("/reconnect-required");
         assert_eq!(reports.len(), 1);
