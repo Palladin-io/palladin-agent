@@ -693,3 +693,47 @@ async fn a_registered_client_authenticates_as_registered() {
     assert!(sent.contains("client_secret=synthetic-client-secret"));
     assert_eq!(sent.header("authorization"), None);
 }
+
+/// A registration made by a client does not come back, unlike a client document that the
+/// provider could not fetch for a moment.
+#[tokio::test]
+async fn a_lost_registration_needs_a_member_at_once() {
+    for error in ["invalid_client", "unauthorized_client"] {
+        let (palladin, upstream) = connected().await;
+        token_ends_in(&palladin, -5);
+        palladin.served().token_state.as_mut().expect("state")["clientId"] =
+            json!("synthetic-registered-client");
+        upstream.always("/token", move |_| {
+            Reply::json(401, &json!({ "error": error }))
+        });
+        let process = process();
+        for _ in 0..2 {
+            let outcome = failure(call(&process, &palladin, &upstream).await);
+            assert_eq!(outcome.code, "mcp-reconnect-required");
+        }
+        let reports = palladin.received("/reconnect-required");
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].body["reason"], "invalidGrant");
+        assert_eq!(upstream.spent_refresh_tokens().len(), 1);
+        assert_eq!(upstream.count("tools/call"), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_that_ended_is_reported_early_and_its_access_token_used_to_the_end() {
+    let (palladin, upstream) = connected().await;
+    token_ends_in(&palladin, 60);
+    upstream.always("/token", |_| {
+        Reply::json(400, &json!({ "error": "invalid_grant" }))
+    });
+    let process = process();
+    for _ in 0..2 {
+        completed(call(&process, &palladin, &upstream).await);
+    }
+    assert_eq!(palladin.received("/reconnect-required").len(), 1);
+    assert_eq!(upstream.spent_refresh_tokens().len(), 1);
+    upstream.once("tools/call", |_| Reply::empty(401));
+    let outcome = failure(call(&process, &palladin, &upstream).await);
+    assert_eq!(outcome.code, "mcp-reconnect-required");
+    assert_eq!(upstream.spent_refresh_tokens().len(), 1);
+}

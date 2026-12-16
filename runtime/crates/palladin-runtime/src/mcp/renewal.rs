@@ -319,6 +319,8 @@ impl RuntimeSession<'_> {
             match self.lease_and_renew(servers, connection, &opened).await {
                 Ok(Asked::Use(tokens)) => opened.tokens = Some(tokens),
                 Ok(Asked::NotNow) => {}
+                // The sign-in is over, but its last access token works to its end.
+                Ok(Asked::MustReconnect) if usable => return Ok(opened),
                 Ok(Asked::MustReconnect) => {
                     connection.forget();
                     return Err(McpFailure::reconnect_required().into());
@@ -585,6 +587,12 @@ impl Renewal {
                 self.report_invalid_grant().await;
                 return (Asked::MustReconnect, None);
             }
+            // The provider dropped the registration. A client document at an `https:` address
+            // may only have been out of reach for a moment.
+            RefreshFailure::Refused { client: true } if !self.has_client_document() => {
+                self.report_invalid_grant().await;
+                return (Asked::MustReconnect, None);
+            }
             RefreshFailure::Refused { client } => Refusal::Provider { client },
             RefreshFailure::NotSent(error) => Refusal::Unreachable(error.code()),
         };
@@ -592,6 +600,12 @@ impl Renewal {
             .renewal()
             .refuse(refusal, self.timing.first_refusal_wait);
         (Asked::NotNow, None)
+    }
+
+    fn has_client_document(&self) -> bool {
+        self.tokens
+            .text("clientId")
+            .is_some_and(|id| id.starts_with("https://"))
     }
 
     async fn report_invalid_grant(&self) {
