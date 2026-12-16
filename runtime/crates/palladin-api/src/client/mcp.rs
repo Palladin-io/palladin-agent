@@ -521,7 +521,7 @@ mod tests {
     /// One route of the shared HTTP contract.
     fn route(id: &str) -> Value {
         let fixture: Value = serde_json::from_str(include_str!(
-            "../../../../contracts/mcp-access/v1/http-fixture.json"
+            "../../../../contracts/mcp-access/client/http-fixture.json"
         ))
         .expect("HTTP fixture");
         let routes = fixture["routes"].as_array().expect("routes");

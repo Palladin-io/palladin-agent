@@ -788,6 +788,49 @@
                   "recipientKeySuiteId": "palladin-xwing-v1",
                   "mcpEntryId": "5a000000-0000-4000-8000-000000000003",
                   "packageRevision": "2",
+                  "needsRefresh": false,
+                  "memberScope": {
+                    "descriptor": {
+                      "protocolVersion": 2,
+                      "cryptoSuiteId": "palladin-vault-xchacha-v1",
+                      "purpose": "mcpGrantScope",
+                      "scope": {
+                        "organizationId": "5a000000-0000-4000-8000-000000000001",
+                        "vaultId": "5a000000-0000-4000-8000-000000000002",
+                        "entryId": "5a000000-0000-4000-8000-000000000003",
+                        "grantOrRequestId": "5a000000-0000-4000-8000-000000000005"
+                      },
+                      "resourceRevision": "2",
+                      "keyVersion": 1,
+                      "binding": {}
+                    },
+                    "encodedSuitePayload": "JkppIhqok5LOICTaNCO8J84mqlC_TkKRQE1UoNMY2HgJffMBJw3UyHG-rsrjWBfPK98p8rkKvCxMcCOFnvm-Rq-CUBtu63bK7oLH8ZsxrsoMB5JHPlOVrttkatHvUYPp8c-qz69IMtaemmAiWmXP7olWYRAqsECXu-QwSqgj2LCNbQ"
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "name": "after-restoring-the-entry",
+          "request": null,
+          "response": {
+            "status": 200,
+            "body": {
+              "mcpEntryIds": [
+                "5a000000-0000-4000-8000-000000000003"
+              ],
+              "grants": [
+                {
+                  "grantId": "5a000000-0000-4000-8000-000000000005",
+                  "agentId": "5a000000-0000-4000-8000-000000000006",
+                  "agentAccessEpoch": 1,
+                  "recipientKeyVersion": 2,
+                  "recipientPublicKey": "Rn49qvDxzHGMYIoa_BtPro88SwqclXMc6c3g9iOGB5yo_HPjN4WJ-76zJSB6pq_M2qbhTb8Smr6wssUNfrmYXTIGgdX6VZKDumlN9dnCA7ep0O6YxAe-8hDPSg-I7VsBHR9MBRKN-rWfR0hWalV7RKrPncTPGll7M8ISQz4GmfIp1oWjA5UT_2O3E-Y4UV8TUozEmJsn7ovqteDYKiPqm3UNQ8bxuX1oaDrt4AGQz4x0RLkWPASGz7xvlRAsi8K50-Xm6HsAJAs5v0VO-yV3DKmADIH2KMMHonKQZZwQU_-YJpBgjcAui8xZ_ev61-elq5MkLfCPG3_TieFm343T-dXNduzZAQA5KELFnkSbzEptNRsXZVlMHW3ng3c52O8bSEIPBnoAHIxPVreYJ5vQuvIdwGLQRwUFy7QBDg_8EBeo8P-s9MogMFm4xiK5DlwTZ1JTMQQB4FsjLUdjc6prc780Hp9YAwoE25n3g58wFq6UXBl3BYmrsShW1FPnBgj_WjA-1fy0T7CHWXIDIulzSWMabYY9UN_l8EQL26xqAvQEhz2iv5ib2pJ0uUxgU99TRbNhIub9_LCRNj_KWyKpLTTYCWpJD6-4HVSq5L1eboatNjOAYu89pCgG87K3ANPTP9oMn9p68fBrBLwxvYjgCfHdrgf9dBAvuHr3pkdoKKT4hYZH_n5iWwmOYFgOfKzP0LMGLMeexxzIDAnKGuJtujQPMBFBOeDxs25AV3Hm32bIZDC19htKmvyRbT01gbje8nQe0lx3Vok7nCooUFrO8Ue1D87m__kLOkRXiA-Z10vFFZvtXxEK09Mq9GPVOMUmF9iDjFMBFlf6X1D21mMdkgacF5jtbbbGjATbgnHnEY8HIDWvDTqbVcKPHdGXdgk20CL3zruXRdEtYuK0wJ2B5wl012k_Sj4dCm4P9PKcaANA9eGnrQtQbL9A97mA8oiyY_LeceGEIa5JWQKcJyhNAZpa2CH7Ym5v3gB4yDV48ntT5wlKBnozaPpv_xWSXO61L68klV6q304f3YPmvQotTFG0EETnT4Bc22XEsY3kdgP9cu8vDOtlBnvTi1nZaxlebNAg_GLTinXCJaGW44ELFOVelonDWARw_0rhLS-S_jPKefXOvN--7LkjGQn59Umt6KxpsAgbbSalWGKDfqihUZesm-HX0pSykRJ8moO1Dlc9rB5p6BUhuAAcLNsPII9-sS90rWlG9kmcRRjdChUJfG_HUgwRw4t6CYV2wb8aWQZ8Vw9wcvYXs8SDsLmeNF44NgjzrgvKrj30UScBQLCZ3znNf16J0DITXeTJV36U9Ygp1r3WKSzQ6_i47vDcgnIIaBTlb0jxnJzQ-3AkCIvdTwYY0Ab3ldvVQxA28rECTpwMCtjMqd-oJF6IVC2LCCxEg3jY1T5klZ1i3bzIcBaev83sTPuIKRWWv7pRfY39POMKH7_s2GrnTJbRSzjA3r0G50pq3QXuey34mPxrBSHvnwNh5Xviv_7-wH3zEXGOL8q5kTyGLP03BGDaXgLJGfRIBRmi36jiNcuQRzSjJps1ZD_6GlvmJbEexGE-11yKAGBu88ewcp1rfchHS_I_uZvZfCzhfl2KZE3wFg-oykNs4w",
+                  "recipientKeySuiteId": "palladin-xwing-v1",
+                  "mcpEntryId": "5a000000-0000-4000-8000-000000000003",
+                  "packageRevision": "2",
+                  "needsRefresh": true,
                   "memberScope": {
                     "descriptor": {
                       "protocolVersion": 2,
@@ -4126,6 +4169,7 @@
     "grantListFields": {
       "mcpEntryId": "5a000000-0000-4000-8000-000000000003",
       "mcpScopeKind": "selected",
+      "packageRevision": "2",
       "memberScope": {
         "descriptor": {
           "protocolVersion": 2,

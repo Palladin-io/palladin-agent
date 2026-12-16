@@ -277,16 +277,15 @@ sign-in form, which the Agent fills in with `palladin inject`.
 - Tokens for another account, or with scopes the members did not configure, are dropped and ended.
   Where the account is unknown, only a member can reconnect.
 
-`palladin --id <profile> mcp install --client claude|cursor|vscode|codex` adds one server to the
-client for each server the Agent has access to, and `uninstall` removes them. It asks first, or
-takes `--yes`. After that agreement, which counts for one client and one profile, the entries follow
-the access: at the start of `mcp serve`, after `mcp request` was granted, and when `mcp call` is
-refused. Claude Code and Codex change their configuration through their own commands; for Cursor
-(`~/.cursor/mcp.json`) and VS Code (`$COPILOT_HOME/mcp-config.json` or `~/.copilot/mcp-config.json`)
-the runtime replaces the file in one step and keeps every other value, link and permission. Only
-entries that Palladin wrote and that are still as it wrote them are ever changed or removed. The
-configuration holds the profile name and the two IDs, no secret. The agreement belongs to the
-configuration it was given for; with another `HOME` than that of the account nothing is changed.
+`palladin --id <profile> mcp install --client claude|vscode|codex` adds one server to the client for
+each server the Agent has access to, and `uninstall` removes them. It asks first, or takes `--yes`.
+After that agreement, which counts for one client and one profile, the entries follow the access: at
+the start of `mcp serve`, after `mcp request` was granted, and when `mcp call` is refused. Every
+change goes through the command of the client: `claude`, `codex`, and for VS Code `copilot`, the
+GitHub Copilot command line, whose configuration VS Code reads. Only entries that Palladin added and
+that are still as it added them are ever changed or removed. The configuration holds the profile name
+and the two IDs, no secret. The agreement belongs to the configuration it was given for; with another
+`HOME` than that of the account nothing is changed. Cursor is not supported yet.
 
 A serving process keeps the opened access material, also the credential, in memory only. It asks
 Palladin again after `recheckAfter` and, while Palladin cannot be reached, works until

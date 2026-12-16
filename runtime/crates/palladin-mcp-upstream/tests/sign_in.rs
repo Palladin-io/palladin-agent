@@ -27,7 +27,7 @@ fn authorization(server: AuthorizationServer, redirect_uri: &str) -> Authorizati
 #[tokio::test]
 async fn metadata_follows_the_shared_cases() {
     let cases: Value = serde_json::from_str(include_str!(
-        "../../../contracts/mcp-access/v1/oauth-cases.json"
+        "../../../contracts/mcp-access/client/oauth-cases.json"
     ))
     .expect("cases");
     for case in cases["authorizationServerMetadata"]
@@ -191,7 +191,7 @@ async fn discover(
 #[tokio::test]
 async fn discovery_follows_the_shared_flows() {
     let cases: Value = serde_json::from_str(include_str!(
-        "../../../contracts/mcp-access/v1/oauth-cases.json"
+        "../../../contracts/mcp-access/client/oauth-cases.json"
     ))
     .expect("cases");
     for case in cases["discoveryFlows"].as_array().expect("flows") {
@@ -259,7 +259,7 @@ async fn discovery_follows_the_shared_flows() {
 #[tokio::test]
 async fn scopes_follow_the_shared_cases() {
     let cases: Value = serde_json::from_str(include_str!(
-        "../../../contracts/mcp-access/v1/oauth-cases.json"
+        "../../../contracts/mcp-access/client/oauth-cases.json"
     ))
     .expect("cases");
     for case in cases["requestedScopes"].as_array().expect("cases") {

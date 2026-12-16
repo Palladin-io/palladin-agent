@@ -1,5 +1,6 @@
-//! Only temporary home directories and stand-ins for the commands of the clients. Their behaviour
-//! is that of Codex 0.177 and Claude Code 2.1.
+//! Only temporary home directories and stand-ins for the commands of the clients. They behave as
+//! Codex 0.177 and Claude Code 2.1 do. `copilot` follows its documentation; what it does with a
+//! name that exists is not documented, so here it does the worst and replaces the server.
 
 use std::sync::{Arc, Mutex};
 
@@ -25,12 +26,18 @@ impl Commands for FakeCommands {
         let call = format!("{program} {}", arguments.join(" "));
         self.calls.lock().expect("calls").push(call);
         let mut codex = self.codex.lock().expect("codex");
-        let claude = self.home.join(".claude.json");
-        let read = || -> Value {
-            let text = std::fs::read_to_string(&claude).unwrap_or_else(|_| "{}".to_owned());
-            serde_json::from_str(&text).expect("claude configuration")
+        let file = match program {
+            "copilot" => self.home.join(".copilot/mcp-config.json"),
+            _ => self.home.join(".claude.json"),
         };
-        let write = |config: &Value| std::fs::write(&claude, config.to_string()).expect("write");
+        let read = || -> Value {
+            let text = std::fs::read_to_string(&file).unwrap_or_else(|_| "{}".to_owned());
+            serde_json::from_str(&text).expect("configuration")
+        };
+        let write = |config: &Value| {
+            std::fs::create_dir_all(file.parent().expect("directory")).expect("directory");
+            std::fs::write(&file, config.to_string()).expect("write");
+        };
         Ok(match (program, arguments) {
             ("codex", ["mcp", "list", "--json"]) => {
                 Some(json!(codex.values().collect::<Vec<_>>()).to_string())
@@ -47,6 +54,21 @@ impl Commands for FakeCommands {
             ("codex", ["mcp", "remove", name]) => {
                 codex.remove(*name);
                 Some(String::new())
+            }
+            ("copilot", ["mcp", "add", name, "--", command, rest @ ..]) => {
+                let mut config = read();
+                config["mcpServers"][*name] = json!({
+                    "type": "local", "command": command, "args": rest, "tools": ["*"],
+                });
+                write(&config);
+                Some(String::new())
+            }
+            ("copilot", ["mcp", "remove", name]) => {
+                let mut config = read();
+                let servers = config["mcpServers"].as_object_mut().expect("servers");
+                let removed = servers.remove(*name).is_some();
+                write(&config);
+                removed.then(String::new)
             }
             ("claude", ["mcp", "add-json", name, server, "--scope", "user"]) => {
                 let mut config = read();
@@ -76,12 +98,7 @@ struct World {
     commands: FakeCommands,
 }
 
-const ALL: [Client; 4] = [
-    Client::Claude,
-    Client::Cursor,
-    Client::Vscode,
-    Client::Codex,
-];
+const ALL: [Client; 3] = [Client::Claude, Client::Vscode, Client::Codex];
 
 impl World {
     fn new() -> Self {
@@ -327,41 +344,8 @@ fn looking_for_an_agreement_creates_no_file() {
             .join(IDENTITY)
             .exists()
     );
-    world.install(Client::Cursor, &[]);
+    world.install(Client::Vscode, &[]);
     assert!(ClientBook::exists(&world.repository, IDENTITY));
-}
-
-#[test]
-fn every_other_byte_of_a_json_configuration_stays() {
-    let world = World::new();
-    let file = world.home.join(".cursor/mcp.json");
-    std::fs::create_dir_all(file.parent().expect("directory")).expect("directory");
-    let theirs = r#"{"zeta": 1.50, "mcpServers": {"b": {"command":"x",  "env":{"KEY":"vA"}}, "a": {"url":"https://x"}}, "alpha": [1,  2]}"#;
-    std::fs::write(&file, theirs).expect("write");
-    world.install(Client::Cursor, &[server_with("New", 1, Some(true))]);
-    let text = std::fs::read_to_string(&file).expect("read");
-    for part in [
-        r#""zeta": 1.50"#,
-        r#""b": {"command":"x",  "env":{"KEY":"vA"}}"#,
-        r#""a": {"url":"https://x"}"#,
-        r#""alpha": [1,  2]"#,
-    ] {
-        assert!(text.contains(part), "{part} in {text}");
-    }
-    let position = |part: &str| text.find(part).expect(part);
-    assert!(
-        position("zeta") < position("mcpServers") && position("mcpServers") < position("alpha")
-    );
-    assert!(position("\"b\"") < position("\"a\"") && position("\"a\"") < position("\"new\""));
-    let config: Value = serde_json::from_str(&text).expect("JSON");
-    assert_eq!(config["mcpServers"]["new"]["type"], "stdio");
-
-    let mut book = world.book();
-    book.uninstall(&world.machine(), Client::Cursor)
-        .expect("removed");
-    let after: Value =
-        serde_json::from_str(&std::fs::read_to_string(&file).expect("read")).expect("JSON");
-    assert_eq!(after, serde_json::from_str::<Value>(theirs).expect("JSON"));
 }
 
 #[test]
@@ -391,60 +375,9 @@ fn a_configuration_that_cannot_be_understood_is_left_alone() {
     }
 }
 
-#[cfg(unix)]
-#[test]
-fn links_and_permissions_survive_and_a_new_file_is_private() {
-    use std::os::unix::fs::PermissionsExt;
-    let world = World::new();
-    let mode = |file: &Path| std::fs::metadata(file).expect("file").permissions().mode() & 0o777;
-    let access = [server_with("Analytics", 1, Some(true))];
-    world.install(Client::Vscode, &access);
-    assert_eq!(mode(&world.home.join(".copilot/mcp-config.json")), 0o600);
-
-    let dotfiles = world.home.join("dotfiles.json");
-    std::fs::write(&dotfiles, "{}").expect("write");
-    std::fs::set_permissions(&dotfiles, std::fs::Permissions::from_mode(0o640)).expect("mode");
-    std::fs::create_dir(world.home.join(".cursor")).expect("directory");
-    let link = world.home.join(".cursor/mcp.json");
-    std::os::unix::fs::symlink(&dotfiles, &link).expect("link");
-    world.install(Client::Cursor, &access);
-    assert!(
-        std::fs::symlink_metadata(&link)
-            .expect("link")
-            .file_type()
-            .is_symlink()
-    );
-    assert_eq!(mode(&dotfiles), 0o640);
-    assert!(
-        std::fs::read_to_string(&dotfiles)
-            .expect("read")
-            .contains("analytics")
-    );
-    let left = std::fs::read_dir(&world.home).expect("home").count();
-    assert_eq!(left, 3, "no temporary file stays");
-}
-
-#[test]
-fn a_file_that_changes_during_the_write_is_not_overwritten() {
-    let world = World::new();
-    let file = world.home.join("mcp.json");
-    std::fs::write(&file, "{}").expect("write");
-    let mut config = JsonConfig::read(&file).expect("configuration");
-    config.change("ours", Some(&json!({}))).expect("change");
-    std::fs::write(&file, r#"{"theirs": 1}"#).expect("write");
-    assert!(matches!(
-        config.write(),
-        Err(ClientError::ChangedMeanwhile(_))
-    ));
-    assert_eq!(
-        std::fs::read_to_string(&file).expect("read"),
-        r#"{"theirs": 1}"#
-    );
-}
-
 #[test]
 fn a_command_that_fails_is_reported_and_leaves_no_wrong_record() {
-    for client in [Client::Claude, Client::Codex] {
+    for client in ALL {
         let mut world = World::new();
         world.commands.fails = true;
         let access = [server_with("Analytics", 1, Some(true))];
@@ -477,7 +410,7 @@ fn names_are_short_stable_and_differ_for_equal_labels() {
         server_with("Same", 1, Some(true)),
         server_with("same", 2, Some(true)),
     ];
-    let changes = world.install(Client::Cursor, &twins);
+    let changes = world.install(Client::Vscode, &twins);
     assert_eq!(changes.added, ["same", "same-000002"]);
     assert!(changes.taken.is_empty());
 }

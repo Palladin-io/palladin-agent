@@ -73,7 +73,7 @@
       "secretOutput": false
     },
     {
-      "argv": ["mcp", "install", "--client", "cursor"],
+      "argv": ["mcp", "install", "--client", "codex"],
       "name": "mcp",
       "secretOutput": false
     },

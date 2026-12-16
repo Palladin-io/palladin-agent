@@ -272,7 +272,7 @@ mod tests {
 
     fn cases(group: &str) -> Vec<Value> {
         let cases: Value = serde_json::from_str(include_str!(
-            "../../../contracts/mcp-access/v1/oauth-cases.json"
+            "../../../contracts/mcp-access/client/oauth-cases.json"
         ))
         .expect("cases");
         cases[group].as_array().expect(group).clone()

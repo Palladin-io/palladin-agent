@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
-use self::json_file::JsonConfig;
+use self::json_file::read_servers;
 pub use self::run::{install, synchronize_all, uninstall};
 
 const PROGRAM: &str = "palladin";
@@ -33,10 +33,6 @@ pub enum ClientError {
     Unreadable(PathBuf),
     #[error("{0:?} is not valid JSON, so it was left as it is")]
     InvalidJson(PathBuf),
-    #[error("{0:?} could not be written and is unchanged")]
-    NotWritten(PathBuf),
-    #[error("{0:?} was changed by another program at the same time; run the command again")]
-    ChangedMeanwhile(PathBuf),
     #[error("the command {0:?} is not installed or cannot be started")]
     NotInstalled(&'static str),
     #[error("{0:?} did not accept the change")]
@@ -57,7 +53,6 @@ pub enum ClientError {
 #[serde(rename_all = "lowercase")]
 pub enum Client {
     Claude,
-    Cursor,
     Vscode,
     Codex,
 }
@@ -68,7 +63,6 @@ impl Client {
     pub const fn argument(self) -> &'static str {
         match self {
             Self::Claude => "claude",
-            Self::Cursor => "cursor",
             Self::Vscode => "vscode",
             Self::Codex => "codex",
         }
@@ -78,7 +72,6 @@ impl Client {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Claude => "Claude Code",
-            Self::Cursor => "Cursor",
             Self::Vscode => "VS Code (GitHub Copilot)",
             Self::Codex => "Codex",
         }
@@ -192,7 +185,6 @@ impl Machine {
             Client::Claude => variable("CLAUDE_CONFIG_DIR")
                 .unwrap_or_else(|| self.home.clone())
                 .join(".claude.json"),
-            Client::Cursor => self.home.join(".cursor").join("mcp.json"),
             Client::Vscode => variable("COPILOT_HOME")
                 .unwrap_or_else(|| self.home.join(".copilot"))
                 .join("mcp-config.json"),
@@ -209,10 +201,9 @@ impl Machine {
         client: Client,
     ) -> Result<BTreeMap<String, Option<Vec<String>>>, ClientError> {
         if client != Client::Codex {
-            let config = JsonConfig::read(&self.file(client))?;
-            return Ok(config
-                .servers()
-                .map(|(name, server)| (name.to_owned(), command_line(&server)))
+            return Ok(read_servers(&self.file(client))?
+                .into_iter()
+                .map(|(name, server)| (name, command_line(&server)))
                 .collect());
         }
         let listed = self.commands.run("codex", &["mcp", "list", "--json"])?;
@@ -227,50 +218,37 @@ impl Machine {
             .collect())
     }
 
-    /// The caller checked that the name is free. Codex would replace a server without asking.
+    /// The caller checked that the name is free: Codex replaces a server without asking.
     fn add(&self, client: Client, name: &str, arguments: &[String]) -> Result<(), ClientError> {
-        match client {
-            Client::Codex => {
-                let mut command = vec!["mcp", "add", name, "--", PROGRAM];
-                command.extend(arguments.iter().map(String::as_str));
-                let added = self.commands.run("codex", &command)?;
-                added.map(|_| ()).ok_or(ClientError::Refused("codex"))
-            }
-            Client::Claude => {
-                let server = server(client, arguments).to_string();
-                let command = ["mcp", "add-json", name, &server, "--scope", "user"];
-                let added = self.commands.run("claude", &command)?;
-                added.map(|_| ()).ok_or(ClientError::Refused("claude"))
-            }
-            Client::Cursor | Client::Vscode => {
-                let mut config = JsonConfig::read(&self.file(client))?;
-                config.change(name, Some(&server(client, arguments)))?;
-                config.write()
-            }
+        if client == Client::Claude {
+            let server = json!({ "type": "stdio", "command": PROGRAM, "args": arguments });
+            let server = server.to_string();
+            let command = ["mcp", "add-json", name, &server, "--scope", "user"];
+            return self.change(client, &command);
         }
+        let mut command = vec!["mcp", "add", name, "--", PROGRAM];
+        command.extend(arguments.iter().map(String::as_str));
+        self.change(client, &command)
     }
 
     fn remove(&self, client: Client, name: &str) -> Result<(), ClientError> {
-        let (program, command) = match client {
-            Client::Codex => ("codex", vec!["mcp", "remove", name]),
-            Client::Claude => ("claude", vec!["mcp", "remove", name, "--scope", "user"]),
-            Client::Cursor | Client::Vscode => {
-                let mut config = JsonConfig::read(&self.file(client))?;
-                config.change(name, None)?;
-                return config.write();
-            }
-        };
-        let removed = self.commands.run(program, &command)?;
-        removed.map(|_| ()).ok_or(ClientError::Refused(program))
+        let mut command = vec!["mcp", "remove", name];
+        if client == Client::Claude {
+            command.extend(["--scope", "user"]);
+        }
+        self.change(client, &command)
     }
-}
 
-fn server(client: Client, arguments: &[String]) -> Value {
-    let mut server = json!({ "type": "stdio", "command": PROGRAM, "args": arguments });
-    if client == Client::Vscode {
-        server["tools"] = json!(["*"]);
+    /// Each client writes its own configuration and says with its exit code whether it did.
+    fn change(&self, client: Client, command: &[&str]) -> Result<(), ClientError> {
+        let program = match client {
+            Client::Claude => "claude",
+            Client::Vscode => "copilot",
+            Client::Codex => "codex",
+        };
+        let changed = self.commands.run(program, command)?;
+        changed.map(|_| ()).ok_or(ClientError::Refused(program))
     }
-    server
 }
 
 /// `None` also for an entry with more than a command: its user changed it.
