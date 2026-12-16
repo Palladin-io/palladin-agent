@@ -446,6 +446,11 @@ impl McpAccess {
                 issuer: issuer.to_owned(),
                 server_origin: mcp_objects::server_origin(url)?,
                 resource: resource.to_owned(),
+                registered: {
+                    let client = &auth["preRegisteredClient"];
+                    let text = |field: &str| client[field].as_str().map(str::to_owned);
+                    text("clientId").zip(text("tokenEndpointAuthMethod"))
+                },
             })),
             _ => None,
         };

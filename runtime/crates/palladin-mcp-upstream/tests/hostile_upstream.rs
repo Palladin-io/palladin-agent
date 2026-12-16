@@ -513,6 +513,15 @@ async fn renew(
     refresh_token: &str,
     client_secret: Option<&str>,
 ) -> Result<TokenGrant, RefreshFailure> {
+    renew_as(fake, refresh_token, client_secret, None).await
+}
+
+async fn renew_as(
+    fake: &FakeUpstream,
+    refresh_token: &str,
+    client_secret: Option<&str>,
+    auth_method: Option<&str>,
+) -> Result<TokenGrant, RefreshFailure> {
     let network = fake
         .network()
         .with_token_timeout(Duration::from_millis(500));
@@ -522,6 +531,7 @@ async fn renew(
     let request = RefreshRequest {
         client_id: "https://panel.example.invalid/client.json",
         client_secret,
+        auth_method,
         refresh_token,
         resource: MCP_URL,
     };
@@ -557,6 +567,18 @@ async fn a_refresh_sends_the_token_once_and_only_to_the_issuer() {
         "Basic aHR0cHMlM0ElMkYlMkZwYW5lbC5leGFtcGxlLmludmFsaWQlMkZjbGllbnQuanNvbjpzJTNBY3JldA==";
     assert_eq!(sent.header("authorization"), Some(basic));
     assert!(!sent.contains("client_secret"));
+
+    // A registered client authenticates as it was registered.
+    for (method, in_body) in [("client_secret_post", true), ("none", false)] {
+        let (_, token) = fake.sign_in();
+        renew_as(&fake, &token, Some("s:cret"), Some(method))
+            .await
+            .expect("grant");
+        let sent = fake.requests().pop().expect("request");
+        assert_eq!(sent.header("authorization"), None);
+        assert!(sent.contains("client_id="));
+        assert_eq!(sent.contains("client_secret=s%3Acret"), in_body);
+    }
 }
 
 #[tokio::test]
@@ -590,6 +612,7 @@ async fn a_lost_answer_is_unknown_and_a_redirect_is_not_followed() {
     let request = RefreshRequest {
         client_id: "c",
         client_secret: None,
+        auth_method: None,
         refresh_token: "r",
         resource: MCP_URL,
     };

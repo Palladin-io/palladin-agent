@@ -125,6 +125,8 @@ pub(super) struct StateKeys {
     pub(super) issuer: String,
     pub(super) server_origin: String,
     pub(super) resource: String,
+    /// The ID of a client that a member registered, and how it authenticates.
+    pub(super) registered: Option<(String, String)>,
 }
 
 impl StateKeys {
@@ -545,6 +547,12 @@ impl Renewal {
                 let request = RefreshRequest {
                     client_id: self.tokens.text("clientId").unwrap_or_default(),
                     client_secret: self.tokens.text("clientSecret"),
+                    auth_method: self
+                        .keys
+                        .registered
+                        .as_ref()
+                        .filter(|(id, _)| self.tokens.text("clientId") == Some(id))
+                        .map(|(_, method)| method.as_str()),
                     refresh_token: self.tokens.text("refreshToken").unwrap_or_default(),
                     resource: &self.keys.resource,
                 };

@@ -668,3 +668,23 @@ async fn listing_tools_renews_the_token_too() {
     process.finish_renewals().await;
     assert_eq!(palladin.served().state_revision, 8);
 }
+
+#[tokio::test]
+async fn a_registered_client_authenticates_as_registered() {
+    let (palladin, upstream) = connected().await;
+    token_ends_in(&palladin, 60);
+    let id = stored(&palladin, "clientId");
+    palladin.served().member_secret["content"]["auth"]["preRegisteredClient"] = json!({
+        "clientId": id,
+        "clientSecret": "synthetic-client-secret",
+        "tokenEndpointAuthMethod": "client_secret_post",
+    });
+    let process = process();
+    completed(call(&process, &palladin, &upstream).await);
+    process.finish_renewals().await;
+    let requests = upstream.requests();
+    let sent = requests.iter().find(|request| request.path == "/token");
+    let sent = sent.expect("renewal");
+    assert!(sent.contains("client_secret=synthetic-client-secret"));
+    assert_eq!(sent.header("authorization"), None);
+}

@@ -31,6 +31,8 @@ pub struct TokenEndpoint {
 pub struct RefreshRequest<'a> {
     pub client_id: &'a str,
     pub client_secret: Option<&'a str>,
+    /// The `token_endpoint_auth_method` the client was registered with, where it is known.
+    pub auth_method: Option<&'a str>,
     pub refresh_token: &'a str,
     pub resource: &'a str,
 }
@@ -198,8 +200,14 @@ fn encode(
         ("refresh_token", request.refresh_token),
         ("resource", request.resource),
     ];
-    match request.client_secret {
-        Some(secret) if !endpoint.secret_in_body => {
+    let (secret, in_body) = match request.auth_method {
+        Some("none") => (None, true),
+        Some("client_secret_post") => (request.client_secret, true),
+        Some("client_secret_basic") => (request.client_secret, false),
+        _ => (request.client_secret, endpoint.secret_in_body),
+    };
+    match secret {
+        Some(secret) if !in_body => {
             // RFC 6749 section 2.3.1: both parts are form-encoded first.
             let encode = |text: &str| {
                 url::form_urlencoded::byte_serialize(text.as_bytes()).collect::<String>()
