@@ -8,7 +8,8 @@ use std::time::{Duration, Instant, SystemTime};
 use palladin_api::McpAccessResponse;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-use super::access::{McpAccess, McpTarget, ProtectedLiterals};
+use super::access::{McpAccess, McpTarget, ProtectedLiterals, Revisions};
+use super::renewal::{RenewalMemory, Tokens, Unsaved};
 use super::{McpFailure, Stop};
 use crate::RuntimeSession;
 
@@ -17,13 +18,13 @@ const UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
 
 /// A moment after a wait that neither a suspended machine nor a changed clock can extend.
 #[derive(Clone, Copy)]
-struct Deadline {
+pub(super) struct Deadline {
     running: Instant,
     clock: SystemTime,
 }
 
 impl Deadline {
-    fn after(wait: Duration) -> Self {
+    pub(super) fn after(wait: Duration) -> Self {
         Self {
             running: Instant::now() + wait,
             clock: SystemTime::now() + wait,
@@ -31,7 +32,7 @@ impl Deadline {
     }
 
     /// `text` and `now` are both times of Palladin's clock.
-    fn at(text: &str, now: OffsetDateTime) -> Self {
+    pub(super) fn at(text: &str, now: OffsetDateTime) -> Self {
         let wait = OffsetDateTime::parse(text, &Rfc3339)
             .ok()
             .and_then(|at| Duration::try_from(at - now).ok())
@@ -39,8 +40,14 @@ impl Deadline {
         Self::after(wait.min(MAX_WAIT))
     }
 
-    fn passed(self) -> bool {
-        Instant::now() >= self.running || SystemTime::now() >= self.clock
+    pub(super) fn passed(self) -> bool {
+        self.remaining().is_zero()
+    }
+
+    pub(super) fn remaining(self) -> Duration {
+        let running = self.running.saturating_duration_since(Instant::now());
+        let clock = self.clock.duration_since(SystemTime::now());
+        running.min(clock.unwrap_or_default())
     }
 }
 
@@ -52,6 +59,8 @@ const MAX_WAIT: Duration = Duration::from_secs(60 * 60);
 pub(super) struct Opened {
     pub(super) target: Arc<McpTarget>,
     pub(super) access: Arc<McpAccess>,
+    /// `None` for a server with an API key and for one that nobody signed in to.
+    pub(super) tokens: Option<Arc<Tokens>>,
     recheck_after: Deadline,
     offline_until: Deadline,
     /// Palladin could not be asked when it should have been.
@@ -61,17 +70,23 @@ pub(super) struct Opened {
 impl Opened {
     fn new(
         target: Arc<McpTarget>,
-        access: McpAccess,
+        (access, tokens): (McpAccess, Option<Tokens>),
         response_times: (&str, &str),
         now: OffsetDateTime,
     ) -> Self {
         Self {
             target,
             access: Arc::new(access),
+            tokens: tokens.map(Arc::new),
             recheck_after: Deadline::at(response_times.0, now),
             offline_until: Deadline::at(response_times.1, now),
             offline: false,
         }
+    }
+
+    /// The revision of the tokens, zero without any.
+    fn state(&self) -> u64 {
+        self.tokens.as_ref().map_or(0, |tokens| tokens.revision)
     }
 
     fn may_be_used_offline(&self) -> bool {
@@ -79,11 +94,34 @@ impl Opened {
     }
 }
 
+/// The newest revisions and the grant whose package they count.
+type Newest = (String, Revisions);
+
 #[derive(Default)]
 struct Memory {
     opened: Option<Opened>,
     /// Outlives the material, so that Palladin cannot go back to older one in between.
-    newest: Option<(String, super::access::Revisions)>,
+    newest: Option<Newest>,
+    renewal: RenewalMemory,
+}
+
+impl Memory {
+    /// Palladin still has the state before the renewal, so its answer must not bring the old
+    /// tokens back.
+    fn with_unsaved(&self, mut opened: Opened) -> Opened {
+        if let Some(unsaved) = &self.renewal.unsaved
+            && unsaved.tokens.revision == opened.state() + 1
+        {
+            opened.tokens = Some(Arc::clone(&unsaved.tokens));
+        }
+        opened
+    }
+
+    fn advance_to(&mut self, tokens: &Tokens) {
+        if let Some((_, revisions)) = &mut self.newest {
+            revisions.state = revisions.state.max(tokens.revision);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -91,16 +129,72 @@ pub(super) struct Connection {
     memory: Mutex<Memory>,
     /// Parallel calls wait for one question to Palladin instead of asking it each.
     asking: tokio::sync::Mutex<()>,
+    /// One look at the stored tokens, and one renewal, at a time.
+    pub(super) leasing: tokio::sync::Mutex<()>,
+}
+
+/// The renewal part of the memory, locked for one short statement.
+pub(super) struct RenewalGuard<'a>(MutexGuard<'a, Memory>);
+
+impl std::ops::Deref for RenewalGuard<'_> {
+    type Target = RenewalMemory;
+
+    fn deref(&self) -> &RenewalMemory {
+        &self.0.renewal
+    }
+}
+
+impl std::ops::DerefMut for RenewalGuard<'_> {
+    fn deref_mut(&mut self) -> &mut RenewalMemory {
+        &mut self.0.renewal
+    }
+}
+
+/// Waits that the contract names. Tests shorten them.
+#[derive(Clone, Copy)]
+pub(super) struct Timing {
+    /// Before the one repetition after an unknown outcome.
+    pub(super) retry_unknown_after: Duration,
+    /// How long one lease can be extended and a save repeated.
+    pub(super) save_limit: Duration,
+    pub(super) extend_before_expiry: Duration,
+    pub(super) first_backoff: Duration,
+    pub(super) first_refusal_wait: Duration,
+    /// How long a call waits for another process: its provider timeout and its lease.
+    pub(super) held_limit: Duration,
+}
+
+impl Default for Timing {
+    fn default() -> Self {
+        Self {
+            retry_unknown_after: Duration::from_secs(30),
+            save_limit: Duration::from_secs(10 * 60),
+            extend_before_expiry: Duration::from_secs(20),
+            first_backoff: Duration::from_secs(1),
+            first_refusal_wait: Duration::from_secs(30),
+            held_limit: Duration::from_secs(80),
+        }
+    }
 }
 
 /// The Agent's identity, the server as the caller named it, and its Vault if it was named.
 type ServerKey = (String, String, Option<String>);
 
 /// The MCP servers a process works with and the secrets it released to the model itself.
-#[derive(Default)]
 pub struct McpServers {
     connections: Mutex<HashMap<ServerKey, Arc<Connection>>>,
     released: Mutex<ProtectedLiterals>,
+    /// Renewals that must not end with the process.
+    renewals: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    pub(super) timing: Timing,
+    /// 0.9 to 1.1, so that Agents with the same sign-in do not all renew it at once.
+    pub(super) jitter: f64,
+}
+
+impl Default for McpServers {
+    fn default() -> Self {
+        Self::with_timing(Timing::default())
+    }
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -108,6 +202,53 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl McpServers {
+    pub(super) fn with_timing(timing: Timing) -> Self {
+        let mut random = [0_u8; 1];
+        // Without randomness there is only no jitter.
+        let spread = match getrandom::fill(&mut random) {
+            Ok(()) => f64::from(random[0]) / 255.0,
+            Err(_) => 0.5,
+        };
+        Self {
+            connections: Mutex::default(),
+            released: Mutex::default(),
+            renewals: Mutex::default(),
+            timing,
+            jitter: 0.9 + 0.2 * spread,
+        }
+    }
+
+    pub(super) fn keep_until_exit(&self, renewal: tokio::task::JoinHandle<()>) {
+        let mut renewals = locked(&self.renewals);
+        renewals.retain(|renewal| !renewal.is_finished());
+        renewals.push(renewal);
+    }
+
+    /// Waits until renewed tokens are saved, at most ten minutes. A process that does not wait
+    /// may lose the sign-in of a server.
+    pub async fn finish_renewals(&self) {
+        loop {
+            let Some(renewal) = locked(&self.renewals).pop() else {
+                return;
+            };
+            // A renewal that panicked has nothing left to save.
+            let _ = renewal.await;
+        }
+    }
+
+    pub(super) fn connections_of(
+        &self,
+        identity_id: &str,
+    ) -> Vec<(String, Option<String>, Arc<Connection>)> {
+        locked(&self.connections)
+            .iter()
+            .filter(|((identity, _, _), _)| identity == identity_id)
+            .map(|((_, server, vault), connection)| {
+                (server.clone(), vault.clone(), Arc::clone(connection))
+            })
+            .collect()
+    }
+
     /// Remembers a secret that `get_credential` gave to the model, so that no MCP server gets it.
     pub fn protect_released_secret(&self, secret: &str) {
         locked(&self.released).add(&ProtectedLiterals::new([secret]));
@@ -137,21 +278,81 @@ impl Connection {
         locked(&self.memory).opened.clone()
     }
 
-    /// Keeps the material unless it is older than what this process already saw.
-    fn keep(&self, opened: Opened) -> Result<Opened, Stop> {
+    fn newest(&self) -> Option<Newest> {
+        locked(&self.memory).newest.clone()
+    }
+
+    pub(super) fn newest_state(&self) -> u64 {
+        self.newest().map_or(0, |(_, revisions)| revisions.state)
+    }
+
+    /// Keeps the material unless it is older than `seen`, what this process knew when it asked.
+    /// `None` when a renewal of this process was saved while the answer was on its way.
+    fn keep(&self, opened: Opened, seen: Option<&Newest>) -> Result<Option<Opened>, Stop> {
         let mut memory = locked(&self.memory);
         let access = &opened.access;
-        if let Some((grant_id, revisions)) = &memory.newest
-            && access
+        let older_than = |(grant_id, revisions): &Newest| {
+            access
                 .revisions
                 .went_back_from(revisions, *grant_id == access.grant_id)
-        {
+        };
+        if seen.is_some_and(older_than) {
             memory.opened = None;
             return Err(McpFailure::invalid_package().into());
         }
+        if memory.newest.as_ref().is_some_and(older_than) {
+            return Ok(None);
+        }
         memory.newest = Some((access.grant_id.clone(), access.revisions));
+        let opened = memory.with_unsaved(opened);
         memory.opened = Some(opened.clone());
-        Ok(opened)
+        Ok(Some(opened))
+    }
+
+    pub(super) fn renewal(&self) -> RenewalGuard<'_> {
+        RenewalGuard(locked(&self.memory))
+    }
+
+    /// What another call of this process may have learned since `opened`.
+    pub(super) fn newest_of(&self, opened: Opened) -> Opened {
+        let memory = locked(&self.memory);
+        let newer = memory.opened.as_ref().filter(|known| {
+            known.access.grant_id == opened.access.grant_id && known.state() > opened.state()
+        });
+        memory.with_unsaved(newer.cloned().unwrap_or(opened))
+    }
+
+    /// Tokens that somebody else saved.
+    pub(super) fn use_stored(&self, stored: &Arc<Tokens>) {
+        let mut memory = locked(&self.memory);
+        memory.renewal.start_again();
+        memory.advance_to(stored);
+        if let Some(opened) = &mut memory.opened {
+            opened.tokens = Some(Arc::clone(stored));
+        }
+    }
+
+    /// Tokens that only this process knows. They are used at once.
+    pub(super) fn use_unsaved(&self, unsaved: Unsaved) {
+        let mut memory = locked(&self.memory);
+        memory.renewal.start_again();
+        if let Some(opened) = &mut memory.opened {
+            opened.tokens = Some(Arc::clone(&unsaved.tokens));
+        }
+        memory.renewal.unsaved = Some(unsaved);
+    }
+
+    pub(super) fn saved(&self, unsaved: &Unsaved) {
+        let mut memory = locked(&self.memory);
+        memory.renewal.unsaved = None;
+        memory.advance_to(&unsaved.tokens);
+    }
+
+    /// The tokens are lost. The next call reads what Palladin has.
+    pub(super) fn abandon(&self) {
+        let mut memory = locked(&self.memory);
+        memory.renewal.unsaved = None;
+        memory.opened = None;
     }
 
     pub(super) fn forget(&self) {
@@ -171,7 +372,7 @@ impl RuntimeSession<'_> {
         let fresh = |opened: &Opened| {
             !opened.recheck_after.passed()
                 && !opened.offline_until.passed()
-                && opened.access.has_credential(self.palladin_time())
+                && opened.has_credential(self.palladin_time())
         };
         if let Some(opened) = connection.opened().filter(fresh) {
             return Ok(opened);
@@ -203,7 +404,7 @@ impl RuntimeSession<'_> {
         }
     }
 
-    /// After the server rejected the credential of `rejected`: newer access, or the same when
+    /// After the server rejected the API key of `rejected`: newer access, or the same when
     /// Palladin has none.
     pub(super) async fn renewed_mcp_access(
         &self,
@@ -213,7 +414,7 @@ impl RuntimeSession<'_> {
         let _asking = connection.asking.lock().await;
         if let Some(opened) = connection
             .opened()
-            .filter(|opened| !opened.access.same_credential(&rejected.access))
+            .filter(|opened| !opened.same_credential(rejected))
         {
             return Ok(opened);
         }
@@ -248,7 +449,9 @@ impl RuntimeSession<'_> {
         target: Arc<McpTarget>,
         has_usable: bool,
     ) -> Result<Opened, Stop> {
-        for _ in 0..2 {
+        let mut mismatched = 0;
+        while mismatched < 2 {
+            let seen = connection.newest();
             let response = self.fetch_mcp_access(&target, !has_usable).await?;
             let McpAccessResponse {
                 recheck_after,
@@ -256,9 +459,14 @@ impl RuntimeSession<'_> {
                 ..
             } = &response;
             let times = (recheck_after.clone(), offline_until.clone());
-            if let Some(access) = self.open_mcp_material(&target, response).await? {
-                let now = self.palladin_time();
-                return connection.keep(Opened::new(target, access, (&times.0, &times.1), now));
+            let Some(access) = self.open_mcp_material(&target, response).await? else {
+                mismatched += 1;
+                continue;
+            };
+            let now = self.palladin_time();
+            let opened = Opened::new(Arc::clone(&target), access, (&times.0, &times.1), now);
+            if let Some(opened) = connection.keep(opened, seen.as_ref())? {
+                return Ok(opened);
             }
         }
         Err(McpFailure::mismatched_connection().into())

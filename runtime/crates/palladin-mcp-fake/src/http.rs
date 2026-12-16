@@ -102,6 +102,13 @@ impl Reply {
         Self::empty(status).with_header("Location", location)
     }
 
+    /// Sends the headers at once and the body after a pause.
+    #[must_use]
+    pub fn after(mut self, pause: Duration) -> Self {
+        self.chunks.insert(0, Chunk::Pause(pause));
+        self
+    }
+
     /// An event stream that sends each chunk as it is.
     #[must_use]
     pub fn stream(chunks: Vec<Chunk>) -> Self {

@@ -10,6 +10,7 @@ use crate::UpstreamError;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(20);
 const STREAM_SILENCE: Duration = Duration::from_secs(60);
 const USER_AGENT: &str = concat!("palladin-cli/", env!("CARGO_PKG_VERSION"));
 
@@ -20,6 +21,7 @@ pub struct Network {
     resolver: Arc<PublicResolver>,
     pub(crate) operation_timeout: Duration,
     pub(crate) stream_silence: Duration,
+    pub(crate) token_timeout: Duration,
 }
 
 impl Network {
@@ -32,6 +34,7 @@ impl Network {
             resolver: Arc::new(PublicResolver::System),
             operation_timeout: OPERATION_TIMEOUT,
             stream_silence: STREAM_SILENCE,
+            token_timeout: TOKEN_TIMEOUT,
         }
     }
 
@@ -54,6 +57,7 @@ impl Network {
             }),
             operation_timeout: OPERATION_TIMEOUT,
             stream_silence: STREAM_SILENCE,
+            token_timeout: TOKEN_TIMEOUT,
         }
     }
 
@@ -62,6 +66,13 @@ impl Network {
     pub fn with_timeouts(mut self, operation: Duration, stream_silence: Duration) -> Self {
         self.operation_timeout = operation;
         self.stream_silence = stream_silence;
+        self
+    }
+
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn with_token_timeout(mut self, timeout: Duration) -> Self {
+        self.token_timeout = timeout;
         self
     }
 

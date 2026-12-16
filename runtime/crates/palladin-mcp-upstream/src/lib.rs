@@ -8,11 +8,15 @@
 
 mod client;
 mod network;
+mod oauth;
 mod param_headers;
 mod transport;
 
 pub use client::UpstreamClient;
 pub use network::Network;
+pub use oauth::{
+    RefreshFailure, RefreshRequest, TokenEndpoint, TokenGrant, discover_token_endpoint, refresh,
+};
 
 /// Whether the `x-mcp-header` annotations of a tool are valid. The MCP specification demands that
 /// a client hides a tool where they are not.

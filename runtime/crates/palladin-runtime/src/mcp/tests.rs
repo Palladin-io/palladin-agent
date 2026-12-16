@@ -2,6 +2,8 @@
 
 #[path = "fake_palladin.rs"]
 mod fake_palladin;
+#[path = "renewal_tests.rs"]
+mod renewal_tests;
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -60,7 +62,16 @@ fn session(
     network: Network,
     operation: RuntimeOperation,
 ) -> RuntimeSession<'static> {
-    let scope = OperationScope::new(IDENTITY_ID, std::iter::empty::<String>()).expect("scope");
+    session_of(IDENTITY_ID, palladin, network, operation)
+}
+
+fn session_of(
+    identity_id: &str,
+    palladin: &FakePalladin,
+    network: Network,
+    operation: RuntimeOperation,
+) -> RuntimeSession<'static> {
+    let scope = OperationScope::new(identity_id, std::iter::empty::<String>()).expect("scope");
     let lease = OperationAuthorization::for_current_platform(&scope, b"mcp-test-operation")
         .expect("authorization")
         .into_lease()
@@ -70,14 +81,14 @@ fn session(
     RuntimeSession {
         profile: PublicAgentEntry {
             name: "fixture".to_owned(),
-            identity_id: IDENTITY_ID.to_owned(),
+            identity_id: identity_id.to_owned(),
             created_at: "2026-01-01T00:00:00Z".to_owned(),
             agent_type: None,
             config_digest: None,
         },
         config: PublicProfileConfig {
             schema_version: HYBRID_PROFILE_SCHEMA_VERSION,
-            identity_id: IDENTITY_ID.to_owned(),
+            identity_id: identity_id.to_owned(),
             host: palladin.host.clone(),
             organization_credential_id: "22222222222222222222222222222222".to_owned(),
             retired_organization_credential_ids: Vec::new(),
@@ -97,7 +108,7 @@ fn session(
             }),
             binding_signature: String::new(),
         },
-        api: palladin.api(),
+        api: Arc::new(palladin.api()),
         encryption: FakePalladin::agent_keys(),
         lease,
         operation,
@@ -632,7 +643,9 @@ async fn a_401_is_repeated_once_and_only_with_a_renewed_token() {
     });
     completed(call(&palladin, &upstream, "query").await);
     assert_eq!(upstream.count("tools/call"), 2);
-    assert_eq!(palladin.received("/access").len(), 2);
+    // The lease shows the newest state, so nothing is asked of the provider.
+    assert_eq!(palladin.received("/refresh-lease").len(), 1);
+    assert!(upstream.spent_refresh_tokens().is_empty());
 
     // The same credential is not worth a second call.
     let (palladin, upstream) = connected_with_api_key().await;
@@ -675,9 +688,12 @@ async fn a_server_that_was_never_connected_needs_a_member() {
 #[tokio::test]
 async fn an_expired_token_is_not_sent_and_needs_a_member() {
     let (palladin, upstream) = connected().await;
+    palladin.served().token_state.as_mut().expect("state")["refreshToken"] = Value::Null;
     let expire = |at: &str| {
         let mut served = palladin.served();
         served.token_state.as_mut().expect("state")["accessTokenExpiresAt"] = json!(at);
+        served.connection_state = "connected";
+        served.lease = None;
     };
     expire("2026-01-01T00:00:00Z");
     assert_eq!(
@@ -852,16 +868,15 @@ async fn a_tool_gone_after_a_401_is_not_reported_as_never_sent() {
 }
 
 #[tokio::test]
-async fn a_rollback_between_two_reads_is_refused() {
+async fn a_rollback_of_the_tokens_after_a_401_is_refused() {
     let (palladin, upstream) = connected().await;
-    palladin.served().package_revision = 3;
     let served = Arc::clone(&palladin.served);
     let issuer = upstream.clone();
     upstream.always("tools/call", move |_| {
         let mut served = served.lock().expect("served");
         let (access, refresh) = issuer.sign_in();
         served.token_state = Some(token_state(&access, &refresh));
-        served.package_revision = 2;
+        served.state_revision -= 1;
         Reply::empty(401)
     });
     let shown = failure(call(&palladin, &upstream, "query").await);
@@ -882,20 +897,16 @@ async fn every_revision_that_went_back_is_refused() {
         |served| served.state_revision -= 1,
         |served| served.policy_revision -= 1,
     ];
-    for (index, lower) in lower.into_iter().enumerate() {
+    for lower in lower {
         let (palladin, upstream) = connected().await;
         palladin.served().package_revision = 3;
-        let served = Arc::clone(&palladin.served);
-        let issuer = upstream.clone();
-        upstream.always("tools/call", move |_| {
-            let mut served = served.lock().expect("served");
-            let (access, refresh) = issuer.sign_in();
-            served.token_state = Some(token_state(&access, &refresh));
-            lower(&mut served);
-            Reply::empty(401)
-        });
-        failure(call(&palladin, &upstream, "query").await);
-        assert_eq!(upstream.count("tools/call"), 1, "{index}");
+        palladin.served().recheck_seconds = 0;
+        let servers = McpServers::default();
+        completed(call_again(&servers, &palladin, &upstream, json!({})).await);
+        lower(&mut palladin.served());
+        let failure = failure(call_again(&servers, &palladin, &upstream, json!({})).await);
+        assert_eq!(failure.code, "invalid-package");
+        assert_eq!(upstream.count("tools/call"), 1);
     }
 }
 
@@ -1782,7 +1793,8 @@ async fn a_renewed_token_is_used_by_a_process_that_kept_the_old_one() {
     palladin.served().state_revision = 8;
     assert_eq!(listed(list(&servers, &palladin, &upstream).await).len(), 4);
     completed(call_again(&servers, &palladin, &upstream, json!({})).await);
-    assert_eq!(palladin.received("/access").len(), 2);
+    assert_eq!(palladin.received("/access").len(), 1);
+    assert_eq!(palladin.received("/refresh-lease").len(), 1);
 }
 
 #[tokio::test]

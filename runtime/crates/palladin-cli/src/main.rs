@@ -1043,12 +1043,9 @@ async fn mcp_call(
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
+    let servers = McpServers::default();
     let exit_code = match session
-        .call_mcp_tool(
-            &McpServers::default(),
-            request,
-            &signal_cancellation_token(),
-        )
+        .call_mcp_tool(&servers, request, &signal_cancellation_token())
         .await
     {
         Ok(McpCallOutcome::Completed(result)) => emit_output(render_mcp_result(&result, args.json)),
@@ -1056,6 +1053,7 @@ async fn mcp_call(
         Err(error) => fail(&error.to_string()),
     };
     send_mcp_audit(&session).await;
+    palladin_mcp::finish_renewals(&servers).await;
     exit_code
 }
 

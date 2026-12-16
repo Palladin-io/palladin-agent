@@ -74,6 +74,38 @@ const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.4/mcp-tools.
 /// Batched requests by their internal ID: `rmcp` does not know the IDs the client used.
 type BatchCancellations = Arc<Mutex<HashMap<String, CancellationToken>>>;
 
+/// Each look only checks ages; a sign-in is renewed after days.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+async fn keep_alive_regularly<F: Future<Output = ()>>(
+    stop: &CancellationToken,
+    keep_alive: impl Fn() -> F,
+) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(KEEP_ALIVE_INTERVAL) => keep_alive().await,
+        }
+    }
+}
+
+/// Waits until renewed sign-ins are saved. An interrupt ends the wait and may lose one.
+pub async fn finish_renewals(servers: &McpServers) {
+    let saved = servers.finish_renewals();
+    tokio::pin!(saved);
+    tokio::select! {
+        () = &mut saved => return,
+        () = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+    eprintln!(
+        "Note: saving the renewed sign-in of an MCP server; a member must reconnect it if this is interrupted."
+    );
+    tokio::select! {
+        () = saved => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
+
 type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'a>>;
 
 pub trait McpApplication: Send + Sync + 'static {
@@ -158,6 +190,11 @@ pub trait McpApplication: Send + Sync + 'static {
     fn maintain(&self, _stop: CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async {})
     }
+
+    /// What must not be lost when the process ends.
+    fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 pub struct NativeApplication<S> {
@@ -206,6 +243,20 @@ impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
                 descriptor,
             )
             .await
+    }
+
+    async fn keep_mcp_servers_alive(&self) {
+        for profile in self.unsent_mcp_calls.profiles() {
+            let descriptor = OperationDescriptor::McpTools {
+                surface: InvocationSurface::Mcp,
+                server: None,
+                vault: None,
+            };
+            // The next hour tries again.
+            if let Ok(session) = self.open(&profile, descriptor).await {
+                let _ = session.keep_mcp_servers_alive(&self.mcp_servers).await;
+            }
+        }
     }
 
     async fn send_mcp_audit(&self, profile: String) -> Result<McpAuditReport, RuntimeError> {
@@ -307,9 +358,16 @@ where
     fn maintain(&self, stop: CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             let send = |profile| self.send_mcp_audit(profile);
-            self.unsent_mcp_calls.send_regularly(&stop, send).await;
+            tokio::join!(
+                self.unsent_mcp_calls.send_regularly(&stop, send),
+                keep_alive_regularly(&stop, || self.keep_mcp_servers_alive()),
+            );
             self.unsent_mcp_calls.send(send).await;
         })
+    }
+
+    fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(finish_renewals(&self.mcp_servers))
     }
 
     fn list_browser_sessions<'a>(
@@ -981,11 +1039,13 @@ where
     let stop = CancellationToken::new();
     let maintenance = {
         let stop = stop.clone();
+        let application = Arc::clone(&application);
         tokio::spawn(async move { application.maintain(stop).await })
     };
     let served = serve_bridged(server, state, reader, writer, |_| {}).await;
     stop.cancel();
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, maintenance).await;
+    application.finish().await;
     served
 }
 

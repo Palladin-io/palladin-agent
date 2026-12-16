@@ -158,6 +158,28 @@ impl FakeUpstream {
         self.state().issuer.refresh(refresh_token)
     }
 
+    /// Every refresh token that reached the token endpoint, in order.
+    #[must_use]
+    pub fn spent_refresh_tokens(&self) -> Vec<String> {
+        self.requests()
+            .iter()
+            .filter(|request| request.path == "/token")
+            .filter_map(|request| oauth::form(request).remove("refresh_token"))
+            .collect()
+    }
+
+    /// Whether a used refresh token came back, which made the provider end the session.
+    #[must_use]
+    pub fn saw_reuse(&self) -> bool {
+        self.state().issuer.saw_reuse()
+    }
+
+    /// Answers like the token endpoint, so that a script can lose or delay the answer.
+    #[must_use]
+    pub fn token_answer(&self, request: &Request) -> Reply {
+        self.state().issuer.token_endpoint(request)
+    }
+
     /// Answers the next request of this JSON-RPC method (or any HTTP path) with `handler`.
     pub fn once(&self, method: &str, handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) {
         self.script(method, Script::Once(Arc::new(handler)));
@@ -234,6 +256,14 @@ impl State {
     fn answer(&mut self, request: &Request) -> Reply {
         let path = request.path.split('?').next().unwrap_or_default();
         match (request.host(), path) {
+            (AUTH_HOST, "/.well-known/oauth-authorization-server") => Reply::json(
+                200,
+                &json!({
+                    "issuer": format!("https://{AUTH_HOST}"),
+                    "token_endpoint": format!("https://{AUTH_HOST}/token"),
+                    "code_challenge_methods_supported": ["S256"],
+                }),
+            ),
             (AUTH_HOST, "/token") => self.issuer.token_endpoint(request),
             (MCP_HOST, "/mcp") if self.authorized(request) => self.mcp(request),
             (MCP_HOST, "/mcp") => Reply::json(401, &json!({ "error": "invalid_token" })),

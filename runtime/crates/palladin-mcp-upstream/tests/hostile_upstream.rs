@@ -7,7 +7,11 @@ use std::time::Duration;
 use palladin_mcp_fake::{
     Chunk, Era, FakeUpstream, MCP_HOST, MCP_URL, OTHER_HOST, Reply, SESSION_ID, tool, tool_result,
 };
-use palladin_mcp_upstream::{UpstreamClient, UpstreamError, has_valid_param_headers};
+use palladin_mcp_upstream::{
+    RefreshFailure, RefreshRequest, TokenGrant, UpstreamClient, UpstreamError,
+    discover_token_endpoint, has_valid_param_headers, refresh,
+};
+use secrecy::ExposeSecret;
 use serde_json::{Value, json};
 
 const API_KEY: &str = "Bearer synthetic-api-key";
@@ -499,4 +503,143 @@ async fn a_silent_server_times_out() {
         assert_eq!(code(result), "upstream-timeout");
         assert_eq!(fake.count("tools/call"), 1);
     }
+}
+
+const ISSUER: &str = "https://auth.example.com";
+const METADATA: &str = "/.well-known/oauth-authorization-server";
+
+async fn renew(
+    fake: &FakeUpstream,
+    refresh_token: &str,
+    client_secret: Option<&str>,
+) -> Result<TokenGrant, RefreshFailure> {
+    let network = fake
+        .network()
+        .with_token_timeout(Duration::from_millis(500));
+    let endpoint = discover_token_endpoint(&network, ISSUER)
+        .await
+        .map_err(RefreshFailure::NotSent)?;
+    let request = RefreshRequest {
+        client_id: "https://panel.example.invalid/client.json",
+        client_secret,
+        refresh_token,
+        resource: MCP_URL,
+    };
+    refresh(&network, &endpoint, &request).await
+}
+
+#[tokio::test]
+async fn a_refresh_sends_the_token_once_and_only_to_the_issuer() {
+    let fake = fake(Era::Modern).await;
+    let (_, old) = fake.sign_in();
+    let grant = renew(&fake, &old, None).await.expect("grant");
+    assert_ne!(grant.access_token.expose_secret(), "");
+    assert!(grant.refresh_token.is_some());
+    assert_eq!(grant.expires_in, Some(3600));
+    let requests = fake.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(!requests[0].contains(&old));
+    let sent = &requests[1];
+    assert_eq!(
+        (sent.host(), sent.path.as_str()),
+        ("auth.example.com", "/token")
+    );
+    assert!(sent.contains("resource=https%3A%2F%2Fmcp.example.com%2Fmcp"));
+    assert!(sent.contains("client_id=https%3A%2F%2Fpanel.example.invalid%2Fclient.json"));
+
+    // A confidential client authenticates with HTTP Basic unless the metadata rules it out.
+    let refresh = grant.refresh_token.expect("token");
+    renew(&fake, refresh.expose_secret(), Some("s:cret"))
+        .await
+        .expect("grant");
+    let sent = fake.requests().pop().expect("request");
+    let basic =
+        "Basic aHR0cHMlM0ElMkYlMkZwYW5lbC5leGFtcGxlLmludmFsaWQlMkZjbGllbnQuanNvbjpzJTNBY3JldA==";
+    assert_eq!(sent.header("authorization"), Some(basic));
+    assert!(!sent.contains("client_secret"));
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_unknown_and_a_redirect_is_not_followed() {
+    for (reply, unknown) in [
+        (Reply::hang_up(), true),
+        (
+            Reply::stream(vec![Chunk::Pause(Duration::from_secs(5))]),
+            true,
+        ),
+        (
+            Reply::new(200, "application/json", "x".repeat(65 * 1024)),
+            true,
+        ),
+        (
+            Reply::redirect(307, "https://auth.example.com/other"),
+            false,
+        ),
+    ] {
+        let fake = fake(Era::Modern).await;
+        let (_, token) = fake.sign_in();
+        fake.once("/token", move |_| reply.clone());
+        let failure = renew(&fake, &token, None).await.err().expect("failure");
+        assert_eq!(matches!(failure, RefreshFailure::Unknown), unknown);
+        assert_eq!(fake.spent_refresh_tokens(), [token]);
+    }
+    let fake = fake(Era::Modern).await;
+    let endpoint = discover_token_endpoint(&fake.network(), ISSUER)
+        .await
+        .expect("endpoint");
+    let request = RefreshRequest {
+        client_id: "c",
+        client_secret: None,
+        refresh_token: "r",
+        resource: MCP_URL,
+    };
+    let failure = refresh(&fake.unreachable_network(), &endpoint, &request).await;
+    assert!(matches!(failure, Err(RefreshFailure::NotSent(_))));
+}
+
+#[tokio::test]
+async fn metadata_of_another_issuer_or_with_an_unsafe_endpoint_is_refused() {
+    let metadata = |issuer: &str, endpoint: &str| {
+        Reply::json(
+            200,
+            &json!({ "issuer": issuer, "token_endpoint": endpoint }),
+        )
+    };
+    for reply in [
+        metadata(
+            "https://other.example.com",
+            "https://auth.example.com/token",
+        ),
+        metadata(
+            "https://auth.example.com/",
+            "https://auth.example.com/token",
+        ),
+        metadata(ISSUER, "http://auth.example.com/token"),
+        metadata(ISSUER, "https://127.0.0.1/token"),
+        Reply::redirect(302, "http://auth.example.com/metadata"),
+        Reply::new(200, "application/json", "x".repeat(257 * 1024)),
+    ] {
+        let fake = fake(Era::Modern).await;
+        fake.once(METADATA, move |_| reply.clone());
+        let (_, token) = fake.sign_in();
+        assert!(matches!(
+            renew(&fake, &token, None).await,
+            Err(RefreshFailure::NotSent(_))
+        ));
+        assert!(fake.spent_refresh_tokens().is_empty());
+    }
+
+    // The next well-known address is tried, and three redirects are followed.
+    let fake = fake(Era::Modern).await;
+    fake.once(METADATA, |_| Reply::empty(404));
+    fake.once("/.well-known/openid-configuration", |_| {
+        Reply::redirect(302, "/1")
+    });
+    fake.once("/1", |_| Reply::redirect(302, "/2"));
+    fake.once("/2", |_| Reply::redirect(302, "/3"));
+    fake.once("/3", move |_| {
+        metadata(ISSUER, "https://auth.example.com/token")
+    });
+    let (_, token) = fake.sign_in();
+    assert!(renew(&fake, &token, None).await.is_ok());
 }

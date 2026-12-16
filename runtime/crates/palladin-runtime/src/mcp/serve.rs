@@ -7,6 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
+use super::renewal::Why;
 use super::servers::{Connection, Opened};
 use super::{
     CallError, McpCallOutcome, McpCallRequest, McpFailure, McpServers, Stop, UpstreamTools,
@@ -50,7 +51,7 @@ impl RuntimeSession<'_> {
         let listed = tokio::select! {
             biased;
             () = operation.token().cancelled() => Err(RuntimeError::WaitCancelled.into()),
-            listed = self.granted_tools(&connection, server, vault) => listed,
+            listed = self.granted_tools(servers, &connection, server, vault) => listed,
         };
         self.ensure_authorized()?;
         match listed {
@@ -65,17 +66,30 @@ impl RuntimeSession<'_> {
 
     async fn granted_tools(
         &self,
-        connection: &Connection,
+        servers: &McpServers,
+        connection: &Arc<Connection>,
         server: &str,
         vault: Option<&str>,
     ) -> Result<Vec<Value>, Stop> {
-        let mut opened = self.current_mcp_access(connection, server, vault).await?;
+        let read = self.current_mcp_access(connection, server, vault).await?;
+        let mut opened = self
+            .with_fresh_tokens(servers, connection, read.clone(), Why::EndsSoon)
+            .await?;
         let mut found = self.upstream_tools(&opened).await;
-        if matches!(found, Err(CallError::Unauthorized)) {
-            let renewed = self.renewed_mcp_access(connection, &opened).await?;
-            if !renewed.access.same_credential(&opened.access) {
+        if matches!(found, Err(CallError::Unauthorized)) && opened.same_credential(&read) {
+            let renewed = match &opened.tokens {
+                Some(tokens) => {
+                    let why = Why::Rejected(tokens.access_token());
+                    self.with_fresh_tokens(servers, connection, opened.clone(), why)
+                        .await?
+                }
+                None => self.renewed_mcp_access(connection, &opened).await?,
+            };
+            if !renewed.same_credential(&opened) {
                 opened = renewed;
                 found = self.upstream_tools(&opened).await;
+            } else if opened.tokens.is_none() {
+                self.report_rejected_key(&opened).await;
             }
         }
         match found {
@@ -91,13 +105,12 @@ impl RuntimeSession<'_> {
     }
 
     pub(super) async fn upstream_tools(&self, opened: &Opened) -> Result<UpstreamTools, CallError> {
-        let access = &opened.access;
-        if access.requires_approval {
+        if opened.access.requires_approval {
             return Err(McpFailure::approval_pending().into());
         }
         let mut upstream: UpstreamClient =
-            access.connect(&self.mcp_network, self.palladin_time())?;
-        let tools = access.offered_tools(&mut upstream).await?;
+            opened.connect(&self.mcp_network, self.palladin_time())?;
+        let tools = opened.offered_tools(&mut upstream).await?;
         Ok(UpstreamTools { upstream, tools })
     }
 }
@@ -191,6 +204,20 @@ impl<S: SecretStore + Send + Sync + 'static> ServedMcpServer<S> {
             .await?
             .send_mcp_audit()
             .await
+    }
+
+    /// Renews the sign-in before it ends unused.
+    pub async fn keep_alive(&self) -> Result<(), RuntimeError> {
+        self.open(self.tools_descriptor())
+            .await?
+            .keep_mcp_servers_alive(&self.servers)
+            .await
+    }
+
+    /// The memory of this process, for the work that remains before it ends.
+    #[must_use]
+    pub fn servers(&self) -> &McpServers {
+        &self.servers
     }
 
     fn tools_descriptor(&self) -> OperationDescriptor {

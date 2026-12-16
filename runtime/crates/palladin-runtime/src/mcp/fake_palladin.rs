@@ -69,6 +69,16 @@ pub(super) struct Served {
     /// Every request fails as if Palladin had an outage.
     pub down: bool,
     pub grant: Uuid,
+    /// Every save is answered with the limiter until this is turned off.
+    pub limit_saves: bool,
+    pub lease: Option<Lease>,
+    pub leases_issued: u32,
+    pub lease_life: std::time::Duration,
+}
+
+pub(super) struct Lease {
+    pub token: String,
+    pub expires_at: std::time::Instant,
 }
 
 pub(super) struct FakePalladin {
@@ -263,6 +273,10 @@ impl FakePalladin {
             offline_seconds: 3600,
             down: false,
             grant: ids.grant,
+            limit_saves: false,
+            lease: None,
+            leases_issued: 0,
+            lease_life: std::time::Duration::from_secs(60),
         }));
         let (state, route_ids) = (Arc::clone(&served), ids.clone());
         let address = serve_plain(move |request| {
@@ -394,6 +408,12 @@ impl Served {
                     200,
                     &json!({ "grantId": ids.grant.to_string(), "status": "pending" }),
                 ),
+                Some("refresh-lease") => self.refresh_lease(ids, &request.body),
+                Some("token-state") if self.limit_saves => {
+                    Reply::empty(429).with_header("Retry-After", "1")
+                }
+                Some("token-state") => self.save_token_state(ids, &request.body),
+                Some("reconnect-required") => self.reconnect_required(&request.body),
                 Some("uses") => Reply::json(200, &json!({ "queryCount": 1, "remainingUses": 1 })),
                 _ => Reply::json(404, &Value::Null),
             },
@@ -410,14 +430,7 @@ impl Served {
             .expect("key");
             mcp_objects::seal_object(&key, context, document.clone()).expect("object")
         };
-        let token_state = self.token_state.as_ref().map(|state| {
-            let context = McpObjectContext::token_state(
-                ids.scope,
-                self.state_revision,
-                self.state_sealed_version,
-            );
-            seal("stateKey", &context, state)
-        });
+        let token_state = self.sealed_token_state(ids);
         let policy = seal(
             "policyKey",
             &McpObjectContext::tool_policy(ids.scope, self.policy_revision, 1),
@@ -458,6 +471,122 @@ impl Served {
             tamper(&mut response);
         }
         response
+    }
+
+    /// Section 2.6: one holder, extended only with its own token.
+    fn refresh_lease(&mut self, ids: &Ids, body: &Value) -> Reply {
+        if self.connection_state == "reconnectRequired" {
+            return refused(409, "mcp-reconnect-required");
+        }
+        let now = std::time::Instant::now();
+        if let Some(lease) = &self.lease {
+            let own = body["leaseToken"] == lease.token.as_str();
+            if !own && lease.expires_at > now {
+                return refused(409, "mcp-lease-held").with_header("Retry-After", "1");
+            }
+            if !own {
+                self.lease = None;
+            }
+        }
+        let lease = self.lease.get_or_insert_with(|| {
+            self.leases_issued += 1;
+            Lease {
+                token: format!("synthetic-lease-{}", self.leases_issued),
+                expires_at: now,
+            }
+        });
+        lease.expires_at = now + self.lease_life;
+        let token = lease.token.clone();
+        let life = i64::try_from(self.lease_life.as_secs()).expect("life");
+        Reply::json(
+            200,
+            &json!({
+                "leaseToken": token,
+                "expiresAt": self.time_in(life),
+                "stateRevision": self.state_revision.to_string(),
+                "stateKeyVersion": self.state_sealed_version,
+                "tokenState": self.sealed_token_state(ids),
+            }),
+        )
+    }
+
+    /// Accepts an expired lease nobody took over, and opens what it stores, as a reader would.
+    fn save_token_state(&mut self, ids: &Ids, body: &Value) -> Reply {
+        let context = |revision| {
+            McpObjectContext::token_state(ids.scope, revision, self.state_sealed_version)
+        };
+        let envelope: mcp_objects::McpObjectEnvelope =
+            serde_json::from_value(body["tokenState"].clone()).expect("envelope");
+        let open = |revision| {
+            mcp_objects::open_token_state(
+                &self.state_key(),
+                &context(revision),
+                &envelope,
+                mcp_objects::ExpectedTokenState {
+                    issuer: "https://auth.example.com",
+                    server_origin: "https://mcp.example.com",
+                },
+            )
+            .map(|state| state.as_value().clone())
+        };
+        if open(self.state_revision).ok() == self.token_state && self.token_state.is_some() {
+            return Reply::json(
+                200,
+                &json!({ "stateRevision": self.state_revision.to_string() }),
+            );
+        }
+        if self.connection_state == "reconnectRequired" {
+            return refused(409, "mcp-reconnect-required");
+        }
+        let held = self.lease.as_ref();
+        if held.is_none_or(|lease| body["leaseToken"] != lease.token.as_str()) {
+            return refused(409, "mcp-lease-lost");
+        }
+        let revision = self.state_revision.to_string();
+        if body["expectedStateRevision"] != revision.as_str() {
+            return refused(409, "mcp-state-stale");
+        }
+        let state = open(self.state_revision + 1).expect("the next revision, correctly sealed");
+        self.token_state = Some(state);
+        self.state_revision += 1;
+        self.lease = None;
+        Reply::json(
+            200,
+            &json!({ "stateRevision": self.state_revision.to_string() }),
+        )
+    }
+
+    fn reconnect_required(&mut self, body: &Value) -> Reply {
+        if body["reason"] == "invalidGrant" {
+            let held = self.lease.as_ref();
+            if held.is_none_or(|lease| body["leaseToken"] != lease.token.as_str()) {
+                return refused(409, "mcp-lease-lost");
+            }
+            let revision = self.state_revision.to_string();
+            if body["stateRevision"] != revision.as_str() {
+                return refused(409, "mcp-state-stale");
+            }
+        }
+        self.connection_state = "reconnectRequired";
+        Reply::empty(204)
+    }
+
+    fn state_key(&self) -> Vec<u8> {
+        let key = &self.member_secret["content"]["stateKey"]["value"];
+        mcp_objects::decode_key(key.as_str().expect("key"))
+            .expect("key")
+            .to_vec()
+    }
+
+    fn sealed_token_state(&self, ids: &Ids) -> Option<mcp_objects::McpObjectEnvelope> {
+        let context = McpObjectContext::token_state(
+            ids.scope,
+            self.state_revision,
+            self.state_sealed_version,
+        );
+        self.token_state.as_ref().map(|state| {
+            mcp_objects::seal_object(&self.state_key(), &context, state.clone()).expect("state")
+        })
     }
 
     fn time_in(&self, seconds: i64) -> String {
@@ -521,6 +650,10 @@ impl Served {
         }
         (wrapped_vault_key(ids), Value::Array(entries))
     }
+}
+
+fn refused(status: u16, code: &str) -> Reply {
+    Reply::json(status, &json!({ "code": code }))
 }
 
 fn synchronized(body: &Value) -> Reply {

@@ -23,7 +23,8 @@ use tokio_util::sync::CancellationToken;
 use crate::unsent::UnsentCalls;
 use crate::{
     BatchCancellations, MAX_PARALLEL_REQUESTS, McpServeError, ProtocolBridgeState, SHUTDOWN_GRACE,
-    ToolOutcome, request_cancellation, runtime_failure, serve_bridged,
+    ToolOutcome, finish_renewals, keep_alive_regularly, request_cancellation, runtime_failure,
+    serve_bridged,
 };
 
 const TOOLS_INTERVAL: Duration = Duration::from_secs(5 * 60);
@@ -47,6 +48,12 @@ pub trait ServedTools: Send + Sync + 'static {
     ) -> Served<'a, McpCallOutcome>;
 
     fn send_audit(&self) -> Served<'_, McpAuditReport>;
+
+    /// Renews the sign-in of the server before it ends unused.
+    fn keep_alive(&self) -> Served<'_, ()>;
+
+    /// What must not be lost when the process ends.
+    fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
 }
 
 impl<S: SecretStore + Send + Sync + 'static> ServedTools for ServedMcpServer<S> {
@@ -65,6 +72,14 @@ impl<S: SecretStore + Send + Sync + 'static> ServedTools for ServedMcpServer<S> 
 
     fn send_audit(&self) -> Served<'_, McpAuditReport> {
         Box::pin(self.send_audit())
+    }
+
+    fn keep_alive(&self) -> Served<'_, ()> {
+        Box::pin(self.keep_alive())
+    }
+
+    fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(finish_renewals(self.servers()))
     }
 }
 
@@ -224,6 +239,10 @@ impl<T: ServedTools> Shared<T> {
             self.unsent
                 .send_regularly(&self.stopping, |_| self.tools.send_audit()),
             self.watch_tools(&peer),
+            keep_alive_regularly(&self.stopping, || async {
+                // The next hour tries again.
+                let _ = self.tools.keep_alive().await;
+            }),
         );
     }
 
@@ -308,6 +327,7 @@ where
     let parallel = u32::try_from(MAX_PARALLEL_REQUESTS).unwrap_or(u32::MAX);
     let _ = tokio::time::timeout(SHUTDOWN_GRACE, shared.requests.acquire_many(parallel)).await;
     shared.unsent.send(|_| shared.tools.send_audit()).await;
+    shared.tools.finish().await;
     served
 }
 
@@ -326,6 +346,7 @@ mod tests {
         result: Value,
         interrupted: usize,
         audits: usize,
+        finished: bool,
     }
 
     #[derive(Clone, Default)]
@@ -385,6 +406,17 @@ mod tests {
                     complete: true,
                     ..McpAuditReport::default()
                 })
+            })
+        }
+
+        fn keep_alive(&self) -> Served<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+            Box::pin(async {
+                assert_eq!(self.state().interrupted, 1);
+                self.state().finished = true;
             })
         }
     }
@@ -568,6 +600,7 @@ mod tests {
             let _ = stopped.expect("in time").expect("task");
             assert_eq!(tools.state().interrupted, 1);
             assert!(tools.state().audits > before);
+            assert!(tools.state().finished);
             // Also the maintenance between requests has ended.
             let ended = async {
                 while Arc::strong_count(&tools.state) > 1 {

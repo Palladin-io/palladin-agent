@@ -1,6 +1,6 @@
 //! When a long-running server sends the audit events of MCP tool calls.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -16,6 +16,8 @@ const MANY: usize = 50;
 pub(crate) struct UnsentCalls {
     calls: Mutex<BTreeMap<String, usize>>,
     many: Notify,
+    /// Every profile that made a call.
+    profiles: Mutex<BTreeSet<String>>,
 }
 
 impl UnsentCalls {
@@ -23,7 +25,16 @@ impl UnsentCalls {
         self.calls.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn profiles(&self) -> BTreeSet<String> {
+        let profiles = self.profiles.lock();
+        profiles.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub(crate) fn add(&self, profile: &str) {
+        self.profiles
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(profile.to_owned());
         let many = {
             let mut calls = self.calls();
             let count = calls.entry(profile.to_owned()).or_default();

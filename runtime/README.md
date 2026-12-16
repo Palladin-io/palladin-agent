@@ -222,8 +222,18 @@ inside the encrypted reason, so Palladin does not see them.
   process, or when a member turned automatic approval of tool changes off. Checking an approved
   catalog is not implemented yet, so that mode offers no tools and denies every call.
 - A tool whose definition contains a secret of this server is hidden.
-- `tools/call` is sent once. Only after 401, and only if Palladin now has another credential, is
-  it sent a second time.
+- `tools/call` is sent once. Only after 401, and only with another credential, is it sent a second
+  time.
+- An access token with less than five minutes or a fifth of its life left, or one that the server
+  rejected, is renewed. The refresh token is sent under a lease of the Palladin server, only to
+  the token endpoint in the metadata of the configured issuer, and by a task that a cancelled call
+  cannot stop. New tokens are used at once and saved for up to ten minutes; the process does not
+  end before that unless it is interrupted. A crash in between loses the sign-in.
+- When the answer of the provider is lost, the old access token is used for as long as it works.
+  Then the same refresh token is sent once more, at the earliest after 30 seconds. Only an answer
+  of the provider, or a second loss, reports that a member must reconnect the server.
+- A serving process also renews a sign-in that nobody uses, at half the life of its refresh token
+  or after seven days.
 - A result or error that contains a secret of this server is withheld. The scan compares exact
   values; it does not recognise an encoded secret.
 
@@ -253,7 +263,7 @@ owner of the machine can still delete the file.
 
 The scope is a policy of this runtime, not a cryptographic boundary: an Agent with the package
 holds the credential. Hardened Linux and Windows brokers refuse `mcp call`, as they refuse every
-command they do not know. Token refresh, reconnecting and `mcp add` are not implemented.
+command they do not know. Reconnecting and `mcp add` are not implemented.
 
 Tests use `palladin-mcp-fake`, a local MCP and authorization server. The `test-support` feature of
 `palladin-mcp-upstream` replaces DNS and the dialled address, never the address check.

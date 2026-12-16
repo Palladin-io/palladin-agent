@@ -2212,12 +2212,14 @@ dependencies = [
  "palladin-mcp-fake",
  "reqwest",
  "rustls",
+ "secrecy",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
  "url",
  "webpki-roots",
+ "zeroize",
 ]
 
 [[package]]

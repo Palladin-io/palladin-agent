@@ -20,6 +20,10 @@ impl TokenIssuer {
         self.issue(self.issued + 1)
     }
 
+    pub(crate) fn saw_reuse(&self) -> bool {
+        !self.revoked_sessions.is_empty()
+    }
+
     pub(crate) fn accepts(&self, access_token: &str) -> bool {
         self.access_tokens.contains_key(access_token)
     }
@@ -44,9 +48,7 @@ impl TokenIssuer {
     }
 
     pub(crate) fn token_endpoint(&mut self, request: &Request) -> Reply {
-        let form = url::form_urlencoded::parse(&request.raw_body)
-            .into_owned()
-            .collect::<BTreeMap<_, _>>();
+        let form = form(request);
         if form.get("grant_type").map(String::as_str) != Some("refresh_token") {
             return Reply::json(400, &json!({ "error": "unsupported_grant_type" }));
         }
@@ -74,4 +76,10 @@ impl TokenIssuer {
             .insert(refresh_token.clone(), (session, false));
         (access_token, refresh_token)
     }
+}
+
+pub(crate) fn form(request: &Request) -> BTreeMap<String, String> {
+    url::form_urlencoded::parse(&request.raw_body)
+        .into_owned()
+        .collect()
 }

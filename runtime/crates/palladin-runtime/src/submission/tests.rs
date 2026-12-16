@@ -357,7 +357,7 @@ fn test_session<'a>(
             signing_key: None,
             binding_signature: String::new(),
         },
-        api,
+        api: std::sync::Arc::new(api),
         encryption,
         lease: lease(),
         operation,

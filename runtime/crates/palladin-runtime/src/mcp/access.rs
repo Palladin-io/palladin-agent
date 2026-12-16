@@ -1,6 +1,8 @@
 //! Opens the access material of one MCP server: whose it is, what the grant covers, the
 //! credential, and the values that must never leave this process.
 
+use std::sync::Arc;
+
 use palladin_api::{
     ApiError, McpAccessResponse, McpAuthorizationSource, McpConnectionState,
     McpEntryDeliveryPolicy, McpRejection,
@@ -8,8 +10,7 @@ use palladin_api::{
 use palladin_core::public_store::PublicVaultTrustAnchor;
 use palladin_crypto::mcp_access::{self, ExpectedMcpAccessContext};
 use palladin_crypto::mcp_objects::{
-    self, ExpectedTokenState, McpDocument, McpEntryScope, McpObjectContext, McpReferences,
-    McpToolAccess,
+    self, McpDocument, McpEntryScope, McpObjectContext, McpReferences, McpToolAccess,
 };
 use palladin_crypto::vault_plaintext::parse_member_secret;
 use palladin_crypto::{
@@ -19,11 +20,13 @@ use palladin_crypto::{
 use palladin_mcp_upstream::{Network, UpstreamClient, UpstreamError, has_valid_param_headers};
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
-use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::catalog::ToolList;
+use super::renewal::{StateKeys, Tokens};
+use super::servers::Opened;
 use super::{CallError, McpFailure, Stop};
 use crate::{RuntimeError, RuntimeSession, vault_signing_key};
 
@@ -45,7 +48,7 @@ pub(super) struct McpTarget {
 pub(super) struct Revisions {
     mcp: u64,
     package: u64,
-    state: u64,
+    pub(super) state: u64,
     policy: u64,
 }
 
@@ -70,9 +73,12 @@ pub(super) struct McpAccess {
     pub(super) requires_approval: bool,
     url: SecretString,
     pub(super) reconnect_required: bool,
-    /// The header that authenticates, or `None` without a token.
-    credential: Option<(String, SecretString)>,
-    credential_expires_at: Option<OffsetDateTime>,
+    /// The header with the API key, for a server without OAuth.
+    api_key: Option<(String, SecretString)>,
+    /// The revision of the Key Entry the API key is from.
+    pub(super) key_revision: Option<String>,
+    /// For a server with OAuth.
+    pub(super) state_keys: Option<Arc<StateKeys>>,
     extra_headers: Vec<(String, SecretString)>,
     pub(super) protected: ProtectedLiterals,
     pub(super) references: McpReferences,
@@ -83,6 +89,7 @@ struct Connection<'a> {
     content: &'a Value,
     grant_scope: Value,
     api_key: Option<&'a str>,
+    key_revision: Option<&'a str>,
     state_key: &'a [u8],
     state_key_version: u32,
     policy_key: &'a [u8],
@@ -203,7 +210,7 @@ impl RuntimeSession<'_> {
         &self,
         target: &McpTarget,
         response: McpAccessResponse,
-    ) -> Result<Option<McpAccess>, Stop> {
+    ) -> Result<Option<(McpAccess, Option<Tokens>)>, Stop> {
         match response.authorization_source {
             McpAuthorizationSource::McpAccess => self.open_mcp_package(target, response).await,
             McpAuthorizationSource::Full => self.open_full_mcp_material(target, response),
@@ -214,7 +221,7 @@ impl RuntimeSession<'_> {
         &self,
         target: &McpTarget,
         response: McpAccessResponse,
-    ) -> Result<Option<McpAccess>, Stop> {
+    ) -> Result<Option<(McpAccess, Option<Tokens>)>, Stop> {
         let package = response
             .package
             .as_ref()
@@ -247,6 +254,12 @@ impl RuntimeSession<'_> {
                 content: payload,
                 grant_scope: payload["scope"].clone(),
                 api_key: payload["auth"]["secret"].as_str(),
+                key_revision: payload["binding"]["scopes"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|scope| scope["isMcp"] == false)
+                    .and_then(|scope| scope["entryRevision"].as_str()),
                 state_key: opened
                     .state_key
                     .require(&[palladin_crypto::key_handle::KeyKind::McpStateKey])
@@ -282,7 +295,7 @@ impl RuntimeSession<'_> {
         &self,
         target: &McpTarget,
         response: McpAccessResponse,
-    ) -> Result<Option<McpAccess>, Stop> {
+    ) -> Result<Option<(McpAccess, Option<Tokens>)>, Stop> {
         let invalid = McpFailure::invalid_package;
         let vault_key = response
             .agent_wrapped_vault_key
@@ -351,6 +364,10 @@ impl RuntimeSession<'_> {
                 api_key: key
                     .as_ref()
                     .and_then(|key| key.as_value()["content"]["value"].as_str()),
+                key_revision: content["auth"]["keyEntryId"].as_str().and_then(|id| {
+                    let key = entries.iter().find(|entry| entry.entry_id == id)?;
+                    Some(key.entry_revision.as_str())
+                }),
                 state_key: &state_key,
                 state_key_version: content["stateKey"]["version"]
                     .as_u64()
@@ -391,14 +408,9 @@ impl McpAccess {
         response: &McpAccessResponse,
         package_revision: u64,
         connection: &Connection<'_>,
-    ) -> Result<Option<Self>, Stop> {
+    ) -> Result<Option<(Self, Option<Tokens>)>, Stop> {
         let key_version = connection.state_key_version;
-        let sealed_versions = [Some(&response.policy), response.token_state.as_ref()];
-        if sealed_versions
-            .into_iter()
-            .flatten()
-            .any(|envelope| envelope.descriptor.key_version != key_version)
-        {
+        if response.policy.descriptor.key_version != key_version {
             return Ok(None);
         }
         let policy_revision = revision(Some(&response.policy_revision))?;
@@ -415,34 +427,28 @@ impl McpAccess {
             .state_revision
             .as_deref()
             .map_or(Ok(0), |text| revision(Some(text)))?;
-        let token_state = match (&response.token_state, auth["issuer"].as_str()) {
-            (Some(envelope), Some(issuer)) => {
-                let opened = mcp_objects::open_token_state(
-                    connection.state_key,
-                    &McpObjectContext::token_state(target.scope, state_revision, key_version),
-                    envelope,
-                    ExpectedTokenState {
-                        issuer,
-                        server_origin: &mcp_objects::server_origin(url)?,
-                    },
-                );
-                match opened {
-                    Err(CryptoError::InvalidProfile) => return Ok(None),
-                    opened => Some(opened?),
-                }
-            }
+        let state_keys = match (auth["issuer"].as_str(), auth["resource"].as_str()) {
+            (Some(issuer), Some(resource)) => Some(Arc::new(StateKeys {
+                scope: target.scope,
+                key: Zeroizing::new(connection.state_key.to_vec()),
+                version: key_version,
+                issuer: issuer.to_owned(),
+                server_origin: mcp_objects::server_origin(url)?,
+                resource: resource.to_owned(),
+            })),
+            _ => None,
+        };
+        let tokens = match (&response.token_state, &state_keys) {
+            (Some(envelope), Some(keys)) => match keys.open(envelope, state_revision)? {
+                Some(tokens) => Some(tokens),
+                None => return Ok(None),
+            },
             (None, _) => None,
             (Some(_), None) => return Err(McpFailure::invalid_package().into()),
         };
-        let token = |field: &str| token_state.as_ref()?.as_value()[field].as_str();
         let secret = |text: &str| SecretString::from(text.to_owned());
-        // A time that cannot be read counts as passed.
-        let credential_expires_at = token("accessTokenExpiresAt").map(|expires_at| {
-            OffsetDateTime::parse(expires_at, &Rfc3339).unwrap_or(OffsetDateTime::UNIX_EPOCH)
-        });
-        let credential = match auth["kind"].as_str() {
-            Some("oauth") => token("accessToken")
-                .map(|token| ("Authorization".to_owned(), format!("Bearer {token}").into())),
+        let api_key = match auth["kind"].as_str() {
+            Some("oauth") if state_keys.is_some() => None,
             Some("header") => {
                 let name = auth["headerName"].as_str().unwrap_or_default().to_owned();
                 let prefix = auth["prefix"].as_str().unwrap_or_default();
@@ -467,9 +473,6 @@ impl McpAccess {
         let query_values = protected_query_values(url);
         let protected = ProtectedLiterals::new(
             [
-                token("accessToken"),
-                token("refreshToken"),
-                token("clientSecret"),
                 auth["preRegisteredClient"]["clientSecret"].as_str(),
                 connection.api_key,
             ]
@@ -479,7 +482,7 @@ impl McpAccess {
             .chain(extra_headers.iter().map(|(_, value)| value.expose_secret()))
             .chain(query_values.iter().map(|value| value.as_str())),
         );
-        Ok(Some(Self {
+        let access = Self {
             grant_id: response.grant_id.clone(),
             counts_uses: response.query_limit.is_some(),
             revisions: Revisions {
@@ -495,72 +498,17 @@ impl McpAccess {
             policy,
             reconnect_required: response.connection_state == McpConnectionState::ReconnectRequired,
             url: secret(url),
-            credential,
-            credential_expires_at,
+            api_key,
+            key_revision: connection.key_revision.map(str::to_owned),
+            state_keys,
             extra_headers,
             protected,
             references: McpReferences::new(
                 &mcp_key(&connection.content["catalogKey"])?,
                 &target.scope,
             )?,
-        }))
-    }
-
-    pub(super) fn same_credential(&self, other: &Self) -> bool {
-        let value = |access: &Self| {
-            access
-                .credential
-                .as_ref()
-                .map(|(name, value)| (name.clone(), value.expose_secret().to_owned()))
         };
-        value(self) == value(other)
-    }
-
-    pub(super) fn has_credential(&self, now: OffsetDateTime) -> bool {
-        self.credential.is_some()
-            && self
-                .credential_expires_at
-                .is_none_or(|expires_at| expires_at > now)
-    }
-
-    pub(super) fn connect(
-        &self,
-        network: &Network,
-        now: OffsetDateTime,
-    ) -> Result<UpstreamClient, CallError> {
-        let credential = self
-            .credential
-            .as_ref()
-            .filter(|_| self.has_credential(now))
-            .ok_or_else(McpFailure::reconnect_required)?;
-        let headers = std::iter::once(credential)
-            .chain(&self.extra_headers)
-            .map(|(name, value)| (name.as_str(), value.expose_secret()))
-            .collect::<Vec<_>>();
-        Ok(UpstreamClient::new(
-            network,
-            self.url.expose_secret(),
-            &headers,
-        )?)
-    }
-
-    /// The server's current tools that the grant covers and that a client may use.
-    pub(super) async fn offered_tools(
-        &self,
-        upstream: &mut UpstreamClient,
-    ) -> Result<Vec<Value>, CallError> {
-        let pages = upstream
-            .list_tools()
-            .await
-            .map_err(|error| upstream_failure(error, &[&self.protected]))?;
-        let mut list = ToolList::read(&pages)?;
-        list.retain(|tool| {
-            // A tool that shows a secret must not reach the model either.
-            has_valid_param_headers(&tool["inputSchema"])
-                && self.covers(tool)
-                && !self.protected.occur_in(tool)
-        });
-        Ok(list.into_tools())
+        Ok(Some((access, tokens)))
     }
 
     /// The grant scope decides with the member's classification first, then the hints of the
@@ -607,32 +555,113 @@ impl McpAccess {
         }
         tool
     }
+}
 
-    /// Server text leaves this process only after the scan, for `others` too.
-    pub(super) fn release<'a>(
-        &'a self,
-        result: Result<Value, UpstreamError>,
-        others: impl Iterator<Item = &'a ProtectedLiterals>,
-    ) -> Result<Value, CallError> {
-        let protected = [&self.protected]
-            .into_iter()
-            .chain(others)
-            .collect::<Vec<_>>();
-        match result {
-            Ok(result) if protected.iter().any(|literals| literals.occur_in(&result)) => {
-                Err(Self::withheld().into())
+impl Opened {
+    /// The header that authenticates, with the newest access token or the API key.
+    fn credential(&self) -> Option<(&str, Zeroizing<String>)> {
+        match (&self.access.api_key, &self.tokens) {
+            (Some((name, value)), _) => {
+                Some((name, Zeroizing::new(value.expose_secret().to_owned())))
             }
-            Ok(result) => Ok(result),
-            Err(error) => Err(upstream_failure(error, &protected)),
+            (None, Some(tokens)) => {
+                let bearer = Zeroizing::new(format!("Bearer {}", tokens.access_token()));
+                Some(("Authorization", bearer))
+            }
+            (None, None) => None,
         }
     }
 
-    fn withheld() -> McpFailure {
-        McpFailure::new(
-            "protected-literal-detected",
-            "the answer contains a secret of this MCP server and was withheld",
-        )
+    pub(super) fn has_credential(&self, now: OffsetDateTime) -> bool {
+        self.access.api_key.is_some()
+            || self
+                .tokens
+                .as_ref()
+                .is_some_and(|tokens| tokens.valid_at(now))
     }
+
+    pub(super) fn same_credential(&self, other: &Self) -> bool {
+        self.credential() == other.credential()
+    }
+
+    pub(super) fn holds_other_than(&self, tokens: &Tokens) -> bool {
+        self.tokens
+            .as_ref()
+            .is_some_and(|own| own.access_token() != tokens.access_token())
+    }
+
+    /// Every value of this server that must not leave the process.
+    pub(super) fn protected(&self) -> Vec<&ProtectedLiterals> {
+        let tokens = self.tokens.as_ref().map(|tokens| &tokens.protected);
+        std::iter::once(&self.access.protected)
+            .chain(tokens)
+            .collect()
+    }
+
+    pub(super) fn connect(
+        &self,
+        network: &Network,
+        now: OffsetDateTime,
+    ) -> Result<UpstreamClient, CallError> {
+        let (name, value) = self
+            .credential()
+            .filter(|_| self.has_credential(now))
+            .ok_or_else(McpFailure::reconnect_required)?;
+        let extra_headers = self
+            .access
+            .extra_headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.expose_secret()));
+        let headers = std::iter::once((name, value.as_str()))
+            .chain(extra_headers)
+            .collect::<Vec<_>>();
+        Ok(UpstreamClient::new(
+            network,
+            self.access.url.expose_secret(),
+            &headers,
+        )?)
+    }
+
+    /// The server's current tools that the grant covers and that a client may use.
+    pub(super) async fn offered_tools(
+        &self,
+        upstream: &mut UpstreamClient,
+    ) -> Result<Vec<Value>, CallError> {
+        let protected = self.protected();
+        let pages = upstream
+            .list_tools()
+            .await
+            .map_err(|error| upstream_failure(error, &protected))?;
+        let mut list = ToolList::read(&pages)?;
+        list.retain(|tool| {
+            // A tool that shows a secret must not reach the model either.
+            has_valid_param_headers(&tool["inputSchema"])
+                && self.access.covers(tool)
+                && !protected.iter().any(|literals| literals.occur_in(tool))
+        });
+        Ok(list.into_tools())
+    }
+}
+
+/// Server text leaves this process only after the scan.
+pub(super) fn release(
+    result: Result<Value, UpstreamError>,
+    protected: &[&ProtectedLiterals],
+) -> Result<Value, CallError> {
+    match result {
+        Ok(result) if protected.iter().any(|literals| literals.occur_in(&result)) => {
+            Err(withheld().into())
+        }
+        Ok(result) => Ok(result),
+        Err(error) => Err(upstream_failure(error, protected)),
+    }
+}
+
+fn withheld() -> McpFailure {
+    McpFailure::new(
+        "protected-literal-detected",
+        "the answer contains a secret of this MCP server and was withheld",
+    )
 }
 
 /// Scans the text exactly as it will be shown, with the error code the server chose.
@@ -645,7 +674,7 @@ fn upstream_failure(error: UpstreamError, protected: &[&ProtectedLiterals]) -> C
         .iter()
         .any(|literals| literals.occur_in_text(&shown))
     {
-        McpAccess::withheld().into()
+        withheld().into()
     } else {
         McpFailure::new("upstream-error", shown).into()
     }
@@ -667,7 +696,7 @@ fn protected_query_values(url: &str) -> Vec<Zeroizing<String>> {
         .collect()
 }
 
-fn revision(text: Option<&str>) -> Result<u64, Stop> {
+pub(super) fn revision(text: Option<&str>) -> Result<u64, Stop> {
     text.and_then(|text| text.parse().ok())
         .filter(|revision| *revision > 0)
         .ok_or_else(|| McpFailure::invalid_package().into())

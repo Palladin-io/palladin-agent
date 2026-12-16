@@ -73,7 +73,7 @@ async fn send(
 }
 
 /// The error itself is dropped: its text contains the URL, which may hold a secret.
-fn classify(error: &reqwest::Error) -> UpstreamError {
+pub(crate) fn classify(error: &reqwest::Error) -> UpstreamError {
     if error.is_connect() {
         UpstreamError::Unreachable
     } else if error.is_timeout() {
@@ -164,7 +164,7 @@ pub(crate) async fn read_rejection(response: Response) -> Option<Answer> {
 }
 
 /// Nothing asked for a compressed body, so one is an attempt to get past the limits.
-fn reject_encoded(response: &Response) -> Result<(), UpstreamError> {
+pub(crate) fn reject_encoded(response: &Response) -> Result<(), UpstreamError> {
     match response.headers().get(CONTENT_ENCODING) {
         Some(encoding) if encoding != "identity" => Err(UpstreamError::InvalidResponse),
         _ => Ok(()),
@@ -176,7 +176,10 @@ fn media_type(response: &Response) -> Option<String> {
     Some(value.split(';').next()?.trim().to_ascii_lowercase())
 }
 
-async fn read_body(mut response: Response, budget: &mut usize) -> Result<Vec<u8>, UpstreamError> {
+pub(crate) async fn read_body(
+    mut response: Response,
+    budget: &mut usize,
+) -> Result<Vec<u8>, UpstreamError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|error| classify(&error))? {
         spend(budget, chunk.len())?;

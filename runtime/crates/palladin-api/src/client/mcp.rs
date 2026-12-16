@@ -33,6 +33,14 @@ pub enum McpRejection {
     OverlappingGrants,
     #[error("the access package is out of date; a member must refresh it in Palladin")]
     InvalidPackage,
+    #[error("another process renews the sign-in of this MCP server")]
+    LeaseHeld { retry_after_seconds: u64 },
+    #[error("another process took over the sign-in of this MCP server")]
+    LeaseLost,
+    #[error("the sign-in of this MCP server changed in the meantime")]
+    StateStale,
+    #[error("a member must reconnect this MCP server")]
+    ReconnectRequired,
     #[error("Palladin limits how often this Agent may ask; try again in {retry_after_seconds} s")]
     RateLimited { retry_after_seconds: u64 },
 }
@@ -45,6 +53,12 @@ impl McpRejection {
             (StatusCode::TOO_MANY_REQUESTS, None) => Self::RateLimited {
                 retry_after_seconds,
             },
+            (_, Some("mcp-lease-held")) => Self::LeaseHeld {
+                retry_after_seconds,
+            },
+            (_, Some("mcp-lease-lost")) => Self::LeaseLost,
+            (_, Some("mcp-state-stale")) => Self::StateStale,
+            (_, Some("mcp-reconnect-required")) => Self::ReconnectRequired,
             (_, Some("not-granted")) => Self::NotGranted,
             (_, Some("method-not-allowed")) => Self::MethodNotAllowed,
             (_, Some("expired")) => Self::Expired,
@@ -113,6 +127,35 @@ pub struct McpAccessResponse {
     pub package: Option<McpAccessPackage>,
     pub agent_wrapped_vault_key: Option<AgentWrappedVaultKey>,
     pub vault_entries: Option<Vec<McpVaultEntry>>,
+}
+
+/// The right to renew the tokens of one server, with their newest state.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpRefreshLease {
+    pub lease_token: String,
+    pub expires_at: String,
+    /// The last revision, also when its state was removed.
+    pub state_revision: Option<String>,
+    pub state_key_version: u32,
+    pub token_state: Option<McpObjectEnvelope>,
+}
+
+/// Why a server needs a new sign-in or key.
+#[derive(Serialize)]
+#[serde(
+    tag = "reason",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum McpReconnectReason<'a> {
+    InvalidGrant {
+        state_revision: &'a str,
+        lease_token: &'a str,
+    },
+    CredentialRejected {
+        key_revision: &'a str,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -197,6 +240,57 @@ impl ApiClient {
             .map(|_| ())
     }
 
+    /// Takes the lease, or extends the one of `lease_token`.
+    pub async fn lease_mcp_refresh(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        lease_token: Option<&str>,
+    ) -> Result<McpRefreshLease, ApiError> {
+        let body = match lease_token {
+            Some(token) => serde_json::json!({ "leaseToken": token }),
+            None => serde_json::json!({}),
+        };
+        self.mcp_post(vault_id, entry_id, "refresh-lease", &body)
+            .await
+    }
+
+    /// Saves renewed tokens. Repeating the same bytes is safe.
+    pub async fn save_mcp_token_state(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        lease_token: &str,
+        expected_state_revision: Option<&str>,
+        token_state: &McpObjectEnvelope,
+    ) -> Result<(), ApiError> {
+        let body = serde_json::json!({
+            "leaseToken": lease_token,
+            "expectedStateRevision": expected_state_revision,
+            "tokenState": token_state,
+        });
+        self.mcp_send(Method::PUT, vault_id, entry_id, "token-state", &body)
+            .await
+            .map(|_| ())
+    }
+
+    pub async fn report_mcp_reconnect_required(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        reason: &McpReconnectReason<'_>,
+    ) -> Result<(), ApiError> {
+        self.mcp_send(
+            Method::POST,
+            vault_id,
+            entry_id,
+            "reconnect-required",
+            reason,
+        )
+        .await
+        .map(|_| ())
+    }
+
     async fn mcp_post<T: serde::de::DeserializeOwned>(
         &self,
         vault_id: &str,
@@ -204,13 +298,27 @@ impl ApiClient {
         action: &str,
         body: &impl Serialize,
     ) -> Result<T, ApiError> {
+        let body = self
+            .mcp_send(Method::POST, vault_id, entry_id, action, body)
+            .await?;
+        serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse)
+    }
+
+    async fn mcp_send(
+        &self,
+        method: Method,
+        vault_id: &str,
+        entry_id: &str,
+        action: &str,
+        body: &impl Serialize,
+    ) -> Result<Vec<u8>, ApiError> {
         let path = format!(
             "/api/agent/vaults/{}/mcp-servers/{}/{action}",
             encode_component(vault_id),
             encode_component(entry_id)
         );
         let body = serde_json::to_vec(body).map_err(|_| ApiError::InvalidInput)?;
-        let response = self.send(Method::POST, &path, Some(body), &[]).await?;
+        let response = self.send(method, &path, Some(body), &[]).await?;
         let retry_after_seconds = response
             .headers()
             .get(RETRY_AFTER)
@@ -220,7 +328,7 @@ impl ApiClient {
         let (status, body) =
             read_bounded_response_with_limit(response, MAX_MCP_RESPONSE_BYTES).await?;
         if status.is_success() {
-            return serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse);
+            return Ok(body);
         }
         #[derive(Deserialize)]
         struct Rejection {
@@ -280,6 +388,27 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_decodes_and_reconnect_reasons_have_exactly_the_contracts_fields() {
+        for case in route("agent-refresh-lease")["cases"]
+            .as_array()
+            .expect("cases")
+        {
+            let lease: McpRefreshLease =
+                serde_json::from_value(case["response"]["body"].clone()).expect("lease");
+            assert_eq!(lease.state_revision.as_deref(), Some("7"));
+        }
+        let cases = route("agent-reconnect-required")["cases"].clone();
+        let invalid_grant = McpReconnectReason::InvalidGrant {
+            state_revision: "7",
+            lease_token: cases[0]["request"]["leaseToken"].as_str().expect("token"),
+        };
+        let rejected = McpReconnectReason::CredentialRejected { key_revision: "5" };
+        for (case, reason) in [(&cases[0], invalid_grant), (&cases[1], rejected)] {
+            assert_eq!(serde_json::to_value(reason).expect("JSON"), case["request"]);
+        }
+    }
+
+    #[test]
     fn events_have_exactly_the_fields_of_the_contract() {
         let route = route("agent-events");
         let events = &route["cases"][0]["request"]["events"];
@@ -290,8 +419,19 @@ mod tests {
 
     #[test]
     fn every_refusal_of_the_contract_is_known_and_a_bare_429_is_the_limiter() {
-        for id in ["agent-access", "agent-uses", "agent-events"] {
-            for error in route(id)["errors"].as_array().expect("errors") {
+        for id in [
+            "agent-access",
+            "agent-uses",
+            "agent-events",
+            "agent-refresh-lease",
+            "agent-token-state",
+        ] {
+            let errors = route(id)["errors"].clone();
+            for error in errors.as_array().expect("errors") {
+                // The runtime does not sign in again yet.
+                if error["onlyForPurpose"] == "reconnect" {
+                    continue;
+                }
                 let status = error["status"].as_u64().expect("status");
                 let status = StatusCode::from_u16(status as u16).expect("status");
                 let code = error["code"].as_str();

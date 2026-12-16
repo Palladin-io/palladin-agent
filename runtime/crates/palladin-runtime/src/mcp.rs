@@ -3,9 +3,11 @@
 
 mod access;
 mod catalog;
+mod renewal;
 mod serve;
 mod servers;
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
@@ -20,7 +22,8 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use self::access::ProtectedLiterals;
+use self::access::release;
+use self::renewal::Why;
 pub use self::serve::{McpToolsOutcome, ServedMcpServer};
 pub use self::servers::McpServers;
 use self::servers::{Connection, Opened};
@@ -111,7 +114,9 @@ impl McpFailure {
 /// What the attempts of one call share.
 struct AuditedCall<'a> {
     servers: &'a McpServers,
-    connection: &'a Connection,
+    connection: &'a Arc<Connection>,
+    /// The token was renewed for this call, so another renewal would not help.
+    just_renewed: bool,
     audit: &'a McpAuditQueue,
     record: &'a McpCallRecord,
     /// Set while the server has the call and has not answered it.
@@ -299,10 +304,19 @@ impl RuntimeSession<'_> {
         audit.ensure_capacity().await?;
         let connection =
             servers.connection(&self.profile.identity_id, request.server, request.vault);
-        let opened = tokio::select! {
+        let (opened, just_renewed) = tokio::select! {
             biased;
             () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled.into()),
-            opened = self.current_mcp_access(&connection, request.server, request.vault) => opened?,
+            opened = async {
+                let read = self
+                    .current_mcp_access(&connection, request.server, request.vault)
+                    .await?;
+                let opened = self
+                    .with_fresh_tokens(servers, &connection, read.clone(), Why::EndsSoon)
+                    .await?;
+                let just_renewed = !opened.same_credential(&read);
+                Ok::<_, Stop>((opened, just_renewed))
+            } => opened?,
         };
         let access = &opened.access;
         let record = McpCallRecord::new(
@@ -316,6 +330,7 @@ impl RuntimeSession<'_> {
         let call = AuditedCall {
             servers,
             connection: &connection,
+            just_renewed,
             audit: &audit,
             record: &record,
             in_flight: &in_flight,
@@ -352,7 +367,10 @@ impl RuntimeSession<'_> {
             Err(Stop::Failed(failure))
                 if record.has_intent()
                     && !failure.code.starts_with("upstream-")
-                    && failure.code != "protected-literal-detected" =>
+                    && !matches!(
+                        failure.code,
+                        "protected-literal-detected" | "mcp-reconnect-required"
+                    ) =>
             {
                 Err(McpFailure::new(
                     UpstreamError::Unauthorized.code(),
@@ -374,32 +392,57 @@ impl RuntimeSession<'_> {
         if !matches!(first, Err(CallError::Unauthorized)) {
             return Ok(first?);
         }
-        // Another runtime may have refreshed the token since this one was read. Only a different
-        // credential is worth the single repetition the contract allows.
-        let renewed = self.renewed_mcp_access(call.connection, opened).await?;
-        // Another grant would need its own use and audit event.
-        if renewed.access.grant_id != opened.access.grant_id
-            || renewed.access.same_credential(&opened.access)
-        {
+        let Some(tokens) = &opened.tokens else {
+            let renewed = self.renewed_mcp_access(call.connection, opened).await?;
+            if renewed.same_credential(opened) {
+                self.report_rejected_key(opened).await;
+            }
+            return self.repeat(opened, &renewed, request, call).await;
+        };
+        if call.just_renewed {
             return Ok(first?);
         }
+        let why = Why::Rejected(tokens.access_token());
+        let renewed = self
+            .with_fresh_tokens(call.servers, call.connection, opened.clone(), why)
+            .await?;
+        self.repeat(opened, &renewed, request, call).await
+    }
+
+    /// Only a different credential of the same grant is worth the single repetition that the
+    /// contract allows. Another grant would need its own use and audit event.
+    async fn repeat(
+        &self,
+        rejected: &Opened,
+        renewed: &Opened,
+        request: &McpCallRequest<'_>,
+        call: &AuditedCall<'_>,
+    ) -> Result<Value, Stop> {
+        if renewed.access.grant_id != rejected.access.grant_id || renewed.same_credential(rejected)
+        {
+            return Err(Stop::Unauthorized);
+        }
         Ok(self
-            .call_upstream(&renewed, request, call, Some(&opened.access.protected))
+            .call_upstream(renewed, request, call, Some(rejected))
             .await?)
     }
 
-    /// `previous` are the protected values of an attempt with an older credential: the server
-    /// knows that one too and could return it now.
+    /// `previous` is the attempt with an older credential: the server knows that one too and could
+    /// return it now.
     async fn call_upstream(
         &self,
         opened: &Opened,
         request: &McpCallRequest<'_>,
         call: &AuditedCall<'_>,
-        previous: Option<&ProtectedLiterals>,
+        previous: Option<&Opened>,
     ) -> Result<Value, CallError> {
         let access = &opened.access;
         let secret_in = |text: &Value| {
-            access.protected.occur_in(text) || call.servers.released().occur_in(text)
+            opened
+                .protected()
+                .iter()
+                .any(|literals| literals.occur_in(text))
+                || call.servers.released().occur_in(text)
         };
         if secret_in(request.arguments) || secret_in(&Value::from(request.tool)) {
             return Err(McpFailure::new(
@@ -451,8 +494,10 @@ impl RuntimeSession<'_> {
             .await;
         call.in_flight.store(false, Ordering::Relaxed);
         let released = call.servers.released();
-        let others = [Some(&*released), previous];
-        access.release(result, others.into_iter().flatten())
+        let mut protected = opened.protected();
+        protected.extend(previous.into_iter().flat_map(Opened::protected));
+        protected.push(&released);
+        release(result, &protected)
     }
 }
 
