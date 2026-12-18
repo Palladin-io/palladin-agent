@@ -55,7 +55,7 @@ fn a_program_that_ignores_the_directory_is_refused() {
     std::fs::write(&other, b"some other program").expect("write");
     let refused = knows_the_account_directory(&other);
     println!("{refused:?}");
-    assert!(refused.is_err() || std::env::var_os("GITHUB_ACTIONS").is_some());
+    assert!(refused.is_err());
 }
 
 /// A test that starts the program by itself could reach the profiles of whoever runs it.

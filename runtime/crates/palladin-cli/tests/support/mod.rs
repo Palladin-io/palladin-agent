@@ -25,6 +25,13 @@ impl Sandbox {
         sandbox
     }
 
+    /// Without the guard, also in a release build: only for a program that ends before it looks
+    /// for an account directory. CI tests the Chrome parent rejection of the release build, which
+    /// `main.rs` runs before anything else.
+    pub fn before_any_account() -> Self {
+        Self(tempfile::tempdir().expect("sandbox"))
+    }
+
     pub fn home(&self) -> &Path {
         self.0.path()
     }
@@ -60,13 +67,13 @@ pub fn built_program() -> PathBuf {
 }
 
 /// Reads the file only. A release build does not know the variable and would use the directory of
-/// the account. CI tests one command of it, on a machine without profiles.
+/// the account.
 pub fn knows_the_account_directory(program: &Path) -> Result<(), String> {
     let bytes = std::fs::read(program).map_err(|error| error.to_string())?;
     let name = ACCOUNT_DIRECTORY.as_bytes();
-    let known = bytes.windows(name.len()).any(|window| window == name);
-    let is_ci_machine = std::env::var_os("GITHUB_ACTIONS").is_some();
-    (known || is_ci_machine)
+    bytes
+        .windows(name.len())
+        .any(|window| window == name)
         .then_some(())
         .ok_or_else(|| format!("it does not know {ACCOUNT_DIRECTORY}"))
 }

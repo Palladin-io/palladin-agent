@@ -873,7 +873,7 @@ fn submitted_flow_origin_change_has_neutral_success_exit_without_auth_claim() {
 #[test]
 fn browser_native_host_rejects_a_non_chrome_parent() {
     for origin in palladin_cli::browser::CHROME_EXTENSION_ORIGINS {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::before_any_account();
         let output = sandbox
             .command()
             .arg(origin)
