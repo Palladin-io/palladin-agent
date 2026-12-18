@@ -292,7 +292,7 @@ async function verifyStagedRelease(
     }
     try {
       const attestations = await fetchRegistryJson(
-        `${host.registry}/-/npm/v1/attestations/${name.replace('/', '%2f')}@${version}`,
+        `${host.registry}/-/npm/v1/attestations/${name.replaceAll('/', '%2f')}@${version}`,
         30_000,
         MAX_ATTESTATION_BYTES,
       );
@@ -352,7 +352,7 @@ export async function verifyProvenance(
   const subject: unknown = Array.isArray(subjects) && subjects.length === 1 ? subjects[0] : undefined;
   const digest = /^sha512-([A-Za-z0-9+/]{86}==)$/.exec(expected.integrity)?.[1];
   if (digest === undefined || !isRecord(subject) || !isRecord(subject.digest)
-    || subject.name !== `pkg:npm/${expected.name.replace('@', '%40')}@${expected.version}`
+    || subject.name !== `pkg:npm/${expected.name.replaceAll('@', '%40')}@${expected.version}`
     || subject.digest.sha512 !== Buffer.from(digest, 'base64').toString('hex')) {
     throw new Error('provenance describes another package');
   }

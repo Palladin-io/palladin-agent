@@ -103,6 +103,7 @@ describe.skipIf(process.platform === 'win32')('palladin update', () => {
     shared = realpathSync(mkdtempSync(join(tmpdir(), 'palladin-update-releases-')));
     goodReleases = build(join(shared, 'good'), NEW);
     server = createServer((request, response) => {
+      response.setHeader('content-type', 'application/json');
       const url = decodeURIComponent(request.url ?? '');
       if (url === '/-/package/@palladin/cli/dist-tags') {
         response.end(JSON.stringify({ latest }));
@@ -119,7 +120,7 @@ describe.skipIf(process.platform === 'win32')('palladin update', () => {
         response.end(JSON.stringify(provenance(name, {
           predicateType: 'https://slsa.dev/provenance/v1',
           subject: [{
-            name: `pkg:npm/${name.replace('@', '%40')}@${NEW}`,
+            name: `pkg:npm/${name.replaceAll('@', '%40')}@${NEW}`,
             digest: { sha512: createHash('sha512').update(release.tarball).digest('hex') },
           }],
         })));
