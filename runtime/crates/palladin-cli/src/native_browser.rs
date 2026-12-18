@@ -44,6 +44,9 @@ mod multiplex;
 mod negotiation;
 #[cfg(test)]
 mod test_peer;
+#[cfg(test)]
+#[path = "../../palladin-inject/src/transport/test_socket_root.rs"]
+mod test_socket_root;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1042,6 +1045,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
 
+    use super::test_socket_root::socket_root;
     use super::*;
 
     fn host_identity() -> BrowserHostIdentity {
@@ -1581,7 +1585,7 @@ mod tests {
 
     #[tokio::test]
     async fn cli_and_host_complete_mutually_authenticated_prepare_over_socket() {
-        let root = tempfile::tempdir().expect("root");
+        let root = socket_root();
         let identity = BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).unwrap();
         let (listener, _guard) = bind_local_listener(root.path()).await.expect("listener");
         let host_identity = BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).unwrap();
@@ -1671,7 +1675,7 @@ mod tests {
 
     #[tokio::test]
     async fn fake_socket_with_wrong_host_identity_is_rejected() {
-        let root = tempfile::tempdir().expect("root");
+        let root = socket_root();
         let identity = BrowserHostIdentity::from_secret_slice(&[43_u8; 64]).unwrap();
         let attacker = BrowserHostIdentity::from_secret_slice(&[47_u8; 64]).unwrap();
         let (listener, _guard) = bind_local_listener(root.path()).await.expect("listener");

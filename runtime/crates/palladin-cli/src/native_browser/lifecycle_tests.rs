@@ -1,4 +1,5 @@
 use super::test_peer::ExtensionPeer;
+use super::test_socket_root::socket_root;
 use super::*;
 use serde_json::json;
 
@@ -131,7 +132,7 @@ async fn inject_once(
 
 #[tokio::test]
 async fn sequential_injections_keep_the_authenticated_browser_connection() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (host, mut extension, peer) = start_host(root.path()).await;
     inject_once(root.path(), &mut extension, &peer, 1).await;
     inject_once(root.path(), &mut extension, &peer, 4).await;
@@ -145,7 +146,7 @@ async fn sequential_injections_keep_the_authenticated_browser_connection() {
 
 #[tokio::test]
 async fn unauthenticated_socket_probe_does_not_disconnect_the_browser() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (host, mut extension, peer) = start_host(root.path()).await;
     let probe = UnixStream::connect(socket_paths(root.path()).first().unwrap())
         .await
@@ -159,7 +160,7 @@ async fn unauthenticated_socket_probe_does_not_disconnect_the_browser() {
 
 #[tokio::test]
 async fn idle_browser_connection_survives_five_minutes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (host, mut extension, peer) = start_host(root.path()).await;
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(301)).await;
@@ -173,7 +174,7 @@ async fn idle_browser_connection_survives_five_minutes() {
 
 #[tokio::test]
 async fn wrong_local_identity_does_not_disconnect_the_browser() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (host, mut extension, peer) = start_host(root.path()).await;
     let wrong = BrowserHostIdentity::from_secret_slice(&[43; 64]).unwrap();
     assert!(ExtensionClient::connect(root.path(), &wrong).await.is_err());
@@ -187,7 +188,7 @@ async fn reset_authorization_ends_the_old_host_when_a_new_identity_connects() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let revoked = Arc::new(AtomicBool::new(false));
     let guard = Arc::clone(&revoked);
     let (host, _extension, _) = start_host_with(root.path(), move |_| {
@@ -221,7 +222,7 @@ async fn revoked_host_process_exits_while_the_browser_keeps_its_port_open() {
     use std::os::fd::OwnedFd;
     use std::process::{Command, Stdio};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (browser, host) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
@@ -308,7 +309,7 @@ async fn unverifiable_authorization_denies_the_client_but_keeps_the_connection()
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let unavailable = Arc::new(AtomicBool::new(false));
     let guard = Arc::clone(&unavailable);
     let (host, mut extension, peer) = start_host_with(root.path(), move |_| {
@@ -336,7 +337,7 @@ async fn unverifiable_authorization_denies_the_client_but_keeps_the_connection()
 
 #[tokio::test]
 async fn browser_disconnect_removes_idle_socket() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (host, extension, _) = start_host(root.path()).await;
     drop(extension);
     timeout(Duration::from_secs(1), host)
@@ -349,7 +350,7 @@ async fn browser_disconnect_removes_idle_socket() {
 
 #[tokio::test]
 async fn unsolicited_browser_frame_is_not_reused_for_a_new_operation() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (host, mut extension, peer) = start_host(root.path()).await;
     write_message(
         &mut extension,
@@ -370,7 +371,7 @@ async fn unsolicited_browser_frame_is_not_reused_for_a_new_operation() {
 
 #[tokio::test]
 async fn two_browser_profiles_publish_independent_authenticated_routes() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let (first, mut first_extension, first_peer) = start_host(root.path()).await;
     let first_paths = socket_paths(root.path());
     let (second, mut second_extension, second_peer) = start_host(root.path()).await;
