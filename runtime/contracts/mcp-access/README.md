@@ -2,18 +2,15 @@
 
 Byte-identical vendored copies from `contracts/mcp-access` of the public
 [palladin-protocol](https://github.com/Palladin-io/palladin-protocol) repository, branch
-`feat/cvt-865-mcp-entry`, commit `5af6eadcdb5de8b2be9f2aaa6c5e0914d1f18e71`. Replace them from the merged
-upstream commit before this runtime is released.
+`feat/cvt-865-mcp-entry`, commit `7efdacab9b206f97c0d03277416eb1cdae64ec4c`. They match palladin-crypto `97a6a09`. Replace
+them from the merged upstream commit before this runtime is released.
 
 | File | SHA-256 |
 | --- | --- |
-| `v1/fixture.json` (from `5b99686`) | `222d8d0d4b8cd2aa19eb35044fba0b1dd35290cdc555af34f0653671afa0203c` |
-| `v1/tools-list.json` | `b0f58517e363d32f8bf511aaa932f09cf1f9816b117541390089a286285d42b2` |
-| `client/http-fixture.json` | `5d4e12f6a87b6d474b0f06f6638d7e6f354b7ce63d39e17579b1179f79a6d322` |
+| `v1/fixture.json` | `121bed4f8449b69704f357f55051868b5f5caf68abd7ac7decd83980ffb247ae` |
+| `v1/tools-list.json` | `ed6fa0f6910a7edb7799b7c475dd232c213c70ee436a0c325e06e5facaf8aa2d` |
+| `client/http-fixture.json` | `fa18731cb64973648de87613c3939d5f44f0638e957f9754aedbd7c2d33410ce` |
 | `client/oauth-cases.json` | `ff896cf93d7894f8966117ae068ba2472b0ff97880e0c6c60fb415f4a8289cd9` |
-
-`v1/fixture.json` moves together with the pinned palladin-crypto: newer vectors have a limit for host
-names that the pinned core does not check yet.
 
 `palladin-api` decodes every Agent response and error of the HTTP fixture. `palladin-runtime`
 checks the Discovery vectors, reads every tool list and seals its test packages with the fixture

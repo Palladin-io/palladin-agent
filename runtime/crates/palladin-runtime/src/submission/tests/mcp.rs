@@ -286,6 +286,11 @@ async fn a_server_that_cannot_be_protected_is_explained() {
         "https://localhost/mcp",
         "https://user@mcp.example.com/mcp",
         "mcp.example.com",
+        // Forms that parsers read differently: the core accepts exactly one.
+        "https://mcp.example.com\\@evil.example/mcp",
+        "https://mcp.example.com%2F@evil.example/mcp",
+        "https://mcp.example.com/mcp\u{feff}",
+        &format!("https://{}.example/mcp", "a".repeat(250)),
     ] {
         let proposal = McpServerProposal {
             url,

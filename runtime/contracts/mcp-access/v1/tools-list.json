@@ -645,6 +645,139 @@
       }
     },
     {
+      "name": "repeated-key-inside-a-list",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"inputSchema\":{\"anyOf\":[{\"type\":\"string\",\"type\":\"number\"}]}},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 1,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "number-outside-ieee-754-inside-a-list",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"inputSchema\":{\"enum\":[1,[1e999]]}},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 1,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "unpaired-surrogate-inside-a-list",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"x\",\"inputSchema\":{\"enum\":[\"a\",\"\\ud800\"]}},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 1,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "punctuation-inside-texts",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"a:b\":\"}\",\"name\":\"good\",\"description\":\"say \\\"no}]\\\", then {[: or \\\\\",\"inputSchema\":{\"a\\\",{\":\"say \\\"no}]\\\", then {[: or \\\\\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 0,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "say \"no}]\", then {[: or \\",
+            "inputSchema": {
+              "a\",{": "say \"no}]\", then {[: or \\"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "two-tools-with-the-same-texts",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"a\",\"title\":\"Run\"},{\"name\":\"b\",\"title\":\"Run\"}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "a",
+          "b"
+        ],
+        "skippedToolCount": 0
+      }
+    },
+    {
+      "name": "two-names-that-are-null",
+      "messages": [
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":null},{\"name\":null},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+      ],
+      "expected": {
+        "toolNames": [
+          "good"
+        ],
+        "skippedToolCount": 2,
+        "tools": [
+          {
+            "name": "good",
+            "title": null,
+            "description": "Lists rows.",
+            "inputSchema": {
+              "type": "object"
+            },
+            "outputSchema": null,
+            "annotations": null
+          }
+        ]
+      }
+    },
+    {
       "name": "repeated-name",
       "messages": [
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"good\",\"description\":\"Lists rows.\",\"inputSchema\":{\"type\":\"object\"}}]}}"

@@ -10,7 +10,7 @@ use palladin_core::host::ApiHost;
 use palladin_core::secret::OrganizationApiKey;
 use palladin_crypto::mcp_access::McpAccessPackage;
 use palladin_crypto::mcp_access_producer::{
-    McpAccessGrant, McpKeyEntry, SealMcpAccessInput, VaultSigner, seal_package,
+    McpAccessGrant, McpKeyEntry, SealBasis, SealMcpAccessInput, VaultSigner, seal_package,
 };
 use palladin_crypto::mcp_objects::{self, McpEntryScope, McpObjectContext};
 use palladin_crypto::vault_plaintext::encode_member_secret;
@@ -225,6 +225,15 @@ fn vault_signing() -> (SigningKeyPublication, SecretSlice<u8>) {
     )
 }
 
+/// Moves a server to `url`. Like the client of a member, it names the same server as the resource:
+/// the core refuses any other.
+pub(super) fn serve_at(secret: &mut Value, url: &str) {
+    secret["content"]["server"]["url"] = json!(url);
+    if secret["content"]["auth"]["kind"] == "oauth" {
+        secret["content"]["auth"]["resource"] = json!(url);
+    }
+}
+
 pub(super) fn member_secret(kind: &str) -> Value {
     fixture()["entry"]["memberSecrets"][kind].clone()
 }
@@ -261,7 +270,7 @@ impl FakePalladin {
     /// An OAuth server with a grant for every tool.
     pub(super) async fn start() -> Self {
         let mut secret = member_secret("oauth");
-        secret["content"]["server"]["url"] = json!(palladin_mcp_fake::MCP_URL);
+        serve_at(&mut secret, palladin_mcp_fake::MCP_URL);
         let ids = ids();
         let served = Arc::new(Mutex::new(Served {
             member_secret: secret,
@@ -327,7 +336,7 @@ impl FakePalladin {
     pub(super) fn use_api_key(&self, key: &str) {
         let mut served = self.served();
         let mut secret = member_secret("header");
-        secret["content"]["server"]["url"] = json!(palladin_mcp_fake::MCP_URL);
+        serve_at(&mut secret, palladin_mcp_fake::MCP_URL);
         served.member_secret = secret;
         served.key_entry_secret["content"]["value"] = json!(key);
         served.token_state = None;
@@ -767,6 +776,7 @@ impl Served {
             encoded_member_secret: &encoded,
             key_entry: key_entry.as_ref(),
             scope: &self.grant_scope,
+            basis: SealBasis::NewDecision,
         };
         seal_package(&input, &signer, self.package_revision).expect("package")
     }

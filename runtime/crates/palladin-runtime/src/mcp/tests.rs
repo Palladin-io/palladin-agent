@@ -552,7 +552,7 @@ async fn an_error_message_is_shown_only_after_the_scan() {
 async fn long_query_values_of_the_server_url_are_protected() {
     let (palladin, upstream) = connected().await;
     let url = "https://mcp.example.com/mcp?region=eu-central-1&key=query%2Bsecret-value-1";
-    palladin.served().member_secret["content"]["server"]["url"] = json!(url);
+    fake_palladin::serve_at(&mut palladin.served().member_secret, url);
     for secret in ["query%2Bsecret-value-1", "query+secret-value-1"] {
         let arguments = json!({ "text": format!("see {secret}") });
         let outcome = call_with(&palladin, &upstream, "query", arguments).await;
@@ -733,6 +733,35 @@ async fn a_server_that_needs_reconnecting_works_until_it_answers_401() {
     );
     // Only a provider's invalid_grant may change the state in Palladin.
     assert!(palladin.received("/reconnect-required").is_empty());
+}
+
+/// The signed package vector of the contract named `name`, as `access` would carry it.
+fn contract_package(access: &mut Value, positive: bool, name: &str) {
+    let group = if positive { "positive" } else { "negative" };
+    let packages = fake_palladin::fixture()["packages"][group].clone();
+    let packages = packages.as_array().expect("packages").clone();
+    let vector = packages.into_iter().find(|vector| vector["name"] == name);
+    let package = vector.expect(name)["package"].clone();
+    access["mcpRevision"] = package["mcpRevision"].clone();
+    access["packageRevision"] = package["packageRevision"].clone();
+    access["package"] = package;
+}
+
+#[tokio::test]
+async fn a_package_for_a_token_of_another_service_is_refused() {
+    // A package of a member whose client did not check: the Vault signed it, and only the rule
+    // that `auth.resource` names this server stops it.
+    let (palladin, upstream) = connected().await;
+    palladin.served().tamper =
+        Some(|access| contract_package(access, false, "payload-resource-of-another-server"));
+    let failure = failure(call(&palladin, &upstream, "query").await);
+    assert_eq!(failure.code, "invalid-package");
+    assert!(upstream.requests().is_empty());
+
+    // The same way of serving a package works for a correct one.
+    let (palladin, upstream) = connected().await;
+    palladin.served().tamper = Some(|access| contract_package(access, true, "oauth-all"));
+    completed(call(&palladin, &upstream, "query").await);
 }
 
 #[tokio::test]

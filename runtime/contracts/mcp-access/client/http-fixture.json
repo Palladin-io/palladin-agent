@@ -528,6 +528,93 @@
       ]
     },
     {
+      "id": "agent-list-servers",
+      "method": "GET",
+      "path": "api/agent/mcp-servers?afterVaultId={vaultId}&afterEntryId={entryId}",
+      "caller": "agent",
+      "permissions": [],
+      "cases": [
+        {
+          "name": "page",
+          "request": null,
+          "response": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "vaultId": "5a000000-0000-4000-8000-000000000002",
+                  "entryId": "5a000000-0000-4000-8000-000000000003",
+                  "grantId": "5a000000-0000-4000-8000-000000000005",
+                  "scopeKind": "selected",
+                  "expiresAt": "2026-12-31T12:00:00Z",
+                  "connectionState": "connected"
+                },
+                {
+                  "vaultId": "5a000000-0000-4000-8000-000000000002",
+                  "entryId": "5a000000-0000-4000-8000-000000000009",
+                  "grantId": "5a000000-0000-4000-8000-000000000007",
+                  "scopeKind": "all",
+                  "expiresAt": null,
+                  "connectionState": "reconnectRequired"
+                }
+              ],
+              "hasMore": false
+            }
+          }
+        },
+        {
+          "name": "empty",
+          "request": null,
+          "response": {
+            "status": 200,
+            "body": {
+              "items": [],
+              "hasMore": false
+            }
+          }
+        },
+        {
+          "name": "more",
+          "request": null,
+          "response": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "vaultId": "5a000000-0000-4000-8000-000000000002",
+                  "entryId": "5a000000-0000-4000-8000-000000000003",
+                  "grantId": "5a000000-0000-4000-8000-000000000005",
+                  "scopeKind": "readOnly",
+                  "expiresAt": null,
+                  "connectionState": "connected"
+                }
+              ],
+              "hasMore": true
+            }
+          }
+        }
+      ],
+      "rejectedCases": [
+        {
+          "name": "only-one-cursor-parameter",
+          "request": {
+            "query": {
+              "afterVaultId": "5a000000-0000-4000-8000-000000000002"
+            }
+          },
+          "response": {
+            "status": 400
+          }
+        }
+      ],
+      "errors": [
+        {
+          "status": 403,
+          "code": "not-granted"
+        }
+      ]
+    },
+    {
       "id": "list-servers",
       "method": "GET",
       "path": "api/mcp-servers?afterVaultId={vaultId}&afterEntryId={entryId}",
@@ -4148,7 +4235,7 @@
     }
   ],
   "agentRateLimit": {
-    "appliesTo": "every Agent route under mcp-servers; a fixed one-minute window per Agent identified by its verified signature",
+    "appliesTo": "every Agent route under mcp-servers, also GET api/agent/mcp-servers, which counts against otherMcpServersRoutes; a fixed one-minute window per Agent identified by its verified signature",
     "requestsPerMinute": {
       "events": 60,
       "tokenStateAndReconnection": 30,

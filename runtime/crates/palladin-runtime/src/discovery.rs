@@ -164,10 +164,19 @@ impl DiscoveryPlaintext {
                     ("mcp.authKind", "oauth" | "header"),
                     (MCP_CATALOG_KEY_FIELD_ID, key),
                     (MCP_HOST_FIELD_ID, host),
-                ] if !host.is_empty()
+                ] if is_stored_host(host)
                     && URL_SAFE_NO_PAD.decode(key).is_ok_and(|key| key.len() == 32)
             )
     }
+}
+
+/// The host in the one form the core stores: what the URL standard gives for it, in ASCII and
+/// without port or path. The core decides, so every client reads the same host.
+fn is_stored_host(host: &str) -> bool {
+    let address = format!("https://{host}");
+    !host.contains(':')
+        && palladin_crypto::mcp_objects::server_origin(&address)
+            .is_ok_and(|origin| origin == address)
 }
 
 #[derive(Clone)]

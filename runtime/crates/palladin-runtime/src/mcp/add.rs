@@ -5,10 +5,11 @@
 use std::sync::Arc;
 
 use palladin_crypto::SubmissionKind;
+use palladin_crypto::mcp_json;
 use palladin_crypto::mcp_objects::server_origin;
 use palladin_mcp_upstream::{
-    Authorization, ProtectedResource, TokenGrant, UpstreamClient, UpstreamError, account_name_of,
-    account_of,
+    Authorization, ProtectedResource, SignInError, TokenGrant, UpstreamClient, UpstreamError,
+    account_name_of, account_of,
 };
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
@@ -217,6 +218,11 @@ impl RuntimeSession<'_> {
             .into());
         };
         let resource = ProtectedResource::discover(network, &proposed.url, &challenge).await?;
+        // The rule every client and the members' review apply, before anybody signs in.
+        let server = json!({ "url": proposed.url, "host": proposed.host });
+        if mcp_json::resource_matches(&server, &resource.resource) != Ok(true) {
+            return Err(SignInError::ResourceMismatch.into());
+        }
         let server = resource.authorization_server(network).await?;
         let scopes = resource.requested_scopes(&server);
         let (authorization, code) = self
@@ -326,5 +332,39 @@ fn unreadable(error: UpstreamError) -> Stop {
     match CallError::from(error) {
         CallError::Unauthorized => Stop::Unauthorized,
         CallError::Stopped(stop) => stop,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The discovery of `mcp add` accepts a resource only from the right document; the core does
+    /// not know the document. Every resource that discovery accepts must pass the core as well.
+    #[test]
+    fn the_core_accepts_every_resource_that_discovery_accepts() {
+        let cases: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/mcp-access/client/oauth-cases.json"
+        ))
+        .expect("cases");
+        let groups = ["protectedResourceMetadata", "discoveryFlows"];
+        let accepted = groups.iter().flat_map(|group| {
+            let cases = cases[group].as_array().expect(group).clone();
+            cases.into_iter().filter(|case| case["accepted"] == true)
+        });
+        let mut count = 0;
+        for case in accepted {
+            let url = case["serverUrl"].as_str().expect("URL");
+            let resource = case["resource"]
+                .as_str()
+                .or_else(|| case["metadata"]["resource"].as_str())
+                .expect("resource");
+            let host = mcp_server_host(url).expect("host");
+            let server = json!({ "url": url, "host": host });
+            let matches = mcp_json::resource_matches(&server, resource);
+            assert_eq!(matches.ok(), Some(true), "{}", case["name"]);
+            count += 1;
+        }
+        assert!(count > 10);
     }
 }
