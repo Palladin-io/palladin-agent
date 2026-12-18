@@ -26,6 +26,8 @@ pub enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Install the newest verified npm release after the user confirms it in a terminal.
+    Update,
     /// Check the native runtime boundary without opening Agent Identity.
     Doctor,
     /// Connect an Agent using a masked prompt or protected standard input.

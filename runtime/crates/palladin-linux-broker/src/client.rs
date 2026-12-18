@@ -56,6 +56,7 @@ const SAFE_CLIENT_ENVIRONMENT: &[&str] = &[
 #[cfg(target_os = "linux")]
 const SAFE_CONVENIENCE_WORKER_ENVIRONMENT: &[&str] = &[
     palladin_platform::convenience_file_store::KEY_PROTECTION_ENVIRONMENT,
+    "PALLADIN_UPDATE_STATE_FILE",
     "HOME",
     "USER",
     "LOGNAME",
