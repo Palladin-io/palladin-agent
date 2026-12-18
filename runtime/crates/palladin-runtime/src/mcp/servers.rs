@@ -21,6 +21,8 @@ use crate::RuntimeSession;
 /// JSON takes some 40 times its size, so eight such lists or results at once stay under 400 MB.
 /// Ordinary answers of a few kilobytes never wait.
 const MAX_ANSWER_BYTES_TOGETHER: usize = 10 * 1024 * 1024;
+/// What one server may hold of that. It is one complete tool list; the rest is for the others.
+const MAX_ANSWER_BYTES_OF_ONE: usize = 8 * 1024 * 1024;
 /// How soon Palladin is asked again after it could not be reached.
 const UNAVAILABLE_RETRY: Duration = Duration::from_secs(30);
 
@@ -152,9 +154,19 @@ impl Memory {
     }
 }
 
+/// The part of the answer budget that one server may take.
+struct AnswerShare(AnswerBudget);
+
+impl Default for AnswerShare {
+    fn default() -> Self {
+        Self(AnswerBudget::new(MAX_ANSWER_BYTES_OF_ONE))
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Connection {
     memory: Mutex<Memory>,
+    answers: AnswerShare,
     /// Parallel calls wait for one question to Palladin instead of asking it each.
     asking: tokio::sync::Mutex<()>,
     /// One look at the stored tokens, and one renewal, at a time.
@@ -315,9 +327,10 @@ impl McpServers {
             .collect()
     }
 
-    /// A network whose answers count against the budget of this process.
-    pub(super) fn network(&self, network: &Network) -> Network {
-        network.clone().with_answer_budget(self.answers.clone())
+    /// A network whose answers count against the share of this server and the budget of the process.
+    pub(super) fn network(&self, network: &Network, connection: &Connection) -> Network {
+        let answers = connection.answers.0.as_share_of(&self.answers);
+        network.clone().with_answer_budget(answers)
     }
 
     /// Remembers a secret that `get_credential` gave to the model, so that no MCP server gets it.

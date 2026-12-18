@@ -303,7 +303,9 @@ mark in everything an MCP server sends. Letters that only look alike are not rec
 or tool list is passed on up to 8 MiB and 100 levels, otherwise that one request fails with
 `upstream-response-too-large`; outgoing frames may therefore have 16 MiB. Eight requests run at
 once, and the answers that are read and processed at the same time share 10 MiB. An answer that
-finds no room within five seconds fails with a message that says so. Eight of the densest results
+finds no room within five seconds fails with a message that says so. One server gets at most 8 MiB of
+it, so that a slow one cannot stop the others. After a call was sent, every lost answer says that the
+call may have run. Eight of the densest results
 of 4 MiB then take about 230 MB of live memory, eight of the densest lists of 8 MiB about 390 MB.
 
 Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` in the profile

@@ -11,14 +11,22 @@ const UNIT_BYTES: usize = 1024;
 /// Other answers are read and processed within moments, unless a server sends slowly on purpose.
 const MAX_WAIT: Duration = Duration::from_secs(5);
 
-/// The bytes that all answers of one process share while they are read and processed.
+/// The bytes that answers share while they are read and processed. An answer has to fit into every
+/// limit of its budget.
 #[derive(Clone)]
-pub struct AnswerBudget(Arc<Semaphore>);
+pub struct AnswerBudget(Vec<Arc<Semaphore>>);
 
 impl AnswerBudget {
     #[must_use]
     pub fn new(bytes: usize) -> Self {
-        Self(Arc::new(Semaphore::new(bytes / UNIT_BYTES)))
+        Self(vec![Arc::new(Semaphore::new(bytes / UNIT_BYTES))])
+    }
+
+    /// For the answers of one server: they first need room in `self`, its own share, and only then
+    /// take some of `all`. A server that sends slowly thus cannot hold all of it.
+    #[must_use]
+    pub fn as_share_of(&self, all: &Self) -> Self {
+        Self(self.0.iter().chain(&all.0).map(Arc::clone).collect())
     }
 }
 
@@ -27,7 +35,8 @@ pub(crate) struct Allowance {
     left: usize,
     used: usize,
     shared: Option<AnswerBudget>,
-    held: Option<OwnedSemaphorePermit>,
+    /// One for each limit of the budget.
+    held: Vec<OwnedSemaphorePermit>,
 }
 
 impl Allowance {
@@ -36,7 +45,7 @@ impl Allowance {
             left: 0,
             used: 0,
             shared,
-            held: None,
+            held: Vec::new(),
         }
     }
 
@@ -61,23 +70,26 @@ impl Allowance {
         let Some(shared) = &self.shared else {
             return Ok(());
         };
-        let held = self
-            .held
-            .as_ref()
-            .map_or(0, OwnedSemaphorePermit::num_permits);
-        let missing = self.used.div_ceil(UNIT_BYTES).saturating_sub(held);
-        if missing == 0 {
-            return Ok(());
-        }
-        let missing = u32::try_from(missing).map_err(|_| UpstreamError::ResponseTooLarge)?;
-        let more = Arc::clone(&shared.0).acquire_many_owned(missing);
-        let more = tokio::time::timeout(MAX_WAIT, more)
-            .await
-            .map_err(|_| UpstreamError::Overloaded)?
-            .map_err(|_| UpstreamError::Overloaded)?;
-        match &mut self.held {
-            Some(held) => held.merge(more),
-            None => self.held = Some(more),
+        let needed = self.used.div_ceil(UNIT_BYTES);
+        for (index, limit) in shared.0.iter().enumerate() {
+            let held = self
+                .held
+                .get(index)
+                .map_or(0, OwnedSemaphorePermit::num_permits);
+            let missing = needed.saturating_sub(held);
+            if missing == 0 {
+                continue;
+            }
+            let missing = u32::try_from(missing).map_err(|_| UpstreamError::ResponseTooLarge)?;
+            let more = Arc::clone(limit).acquire_many_owned(missing);
+            let more = tokio::time::timeout(MAX_WAIT, more)
+                .await
+                .map_err(|_| UpstreamError::Overloaded)?
+                .map_err(|_| UpstreamError::Overloaded)?;
+            match self.held.get_mut(index) {
+                Some(held) => held.merge(more),
+                None => self.held.push(more),
+            }
         }
         Ok(())
     }
@@ -89,7 +101,7 @@ impl Allowance {
     /// The answer was processed.
     pub(crate) fn release(&mut self) {
         self.used = 0;
-        self.held = None;
+        self.held.clear();
     }
 }
 
@@ -118,5 +130,30 @@ mod tests {
             large.release();
         });
         taken.expect("room after the release");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_server_cannot_hold_the_room_of_the_others() {
+        let all = AnswerBudget::new(10 * UNIT_BYTES);
+        let slow = AnswerBudget::new(8 * UNIT_BYTES).as_share_of(&all);
+        let answer = |budget: &AnswerBudget| {
+            let mut answer = Allowance::new(Some(budget.clone()));
+            answer.start(usize::MAX);
+            answer
+        };
+        let (mut list, mut result) = (answer(&slow), answer(&slow));
+        list.take(6 * UNIT_BYTES).await.expect("fits");
+        let refused = result.take(4 * UNIT_BYTES).await;
+        assert!(matches!(refused, Err(UpstreamError::Overloaded)));
+
+        let other = AnswerBudget::new(8 * UNIT_BYTES).as_share_of(&all);
+        let mut other = answer(&other);
+        other
+            .take(4 * UNIT_BYTES)
+            .await
+            .expect("room for another server");
+        list.release();
+        drop(result);
+        assert_eq!(all.0[0].available_permits(), 6);
     }
 }

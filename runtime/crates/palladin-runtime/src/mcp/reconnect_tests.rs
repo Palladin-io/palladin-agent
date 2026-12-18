@@ -454,3 +454,23 @@ async fn nothing_shown_or_reported_contains_a_secret() {
         assert!(!shown.contains(secret), "{secret}");
     }
 }
+
+#[tokio::test]
+async fn only_the_configured_scopes_are_asked_for() {
+    let (palladin, upstream) = signed_out().await;
+    // The provider offers more than when the members configured the server.
+    let metadata = json!({
+        "issuer": format!("https://{AUTH_HOST}"),
+        "authorization_endpoint": format!("https://{AUTH_HOST}/authorize"),
+        "token_endpoint": format!("https://{AUTH_HOST}/token"),
+        "registration_endpoint": format!("https://{AUTH_HOST}/register"),
+        "code_challenge_methods_supported": ["S256"],
+        "scopes_supported": ["events", "mcp", "offline_access", "openid"],
+    });
+    upstream.always(METADATA, move |_| Reply::json(200, &metadata));
+    connected_again(reconnect(&palladin, &upstream).await);
+    assert_eq!(
+        state(&palladin)["scopes"],
+        json!(["events", "mcp", "openid"])
+    );
+}

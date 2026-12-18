@@ -532,11 +532,30 @@ impl RuntimeSession<'_> {
         call.in_flight.store(false, Ordering::Relaxed);
         protected = call.connection.protected(opened);
         let released = call.servers.released().clone();
+        let is_lost = matches!(
+            result,
+            Err(UpstreamError::Overloaded
+                | UpstreamError::Timeout
+                | UpstreamError::ResponseTooLarge
+                | UpstreamError::InvalidResponse
+                | UpstreamError::RedirectRejected)
+        );
         // The client holds the share of the budget until the result is ready.
-        off_thread(upstream.answer_bytes(), move || {
+        let released = off_thread(upstream.answer_bytes(), move || {
             release(result, &[&protected, &released])
+        });
+        released.await.map_err(|error| match error {
+            // The tool may have done its work, so the caller must not simply call it again.
+            CallError::Stopped(Stop::Failed(mut failure))
+                if is_lost || failure.code == UpstreamError::ResponseTooLarge.code() =>
+            {
+                failure
+                    .message
+                    .push_str("; the call was sent and may have run");
+                failure.into()
+            }
+            error => error,
         })
-        .await
     }
 }
 

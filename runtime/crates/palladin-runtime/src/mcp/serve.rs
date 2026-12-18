@@ -236,7 +236,7 @@ impl RuntimeSession<'_> {
         } else {
             None
         };
-        let network = servers.network(&self.mcp_network);
+        let network = servers.network(&self.mcp_network, connection);
         let mut upstream: UpstreamClient = opened.connect(&network, self.palladin_time())?;
         let pages = upstream
             .list_tools()

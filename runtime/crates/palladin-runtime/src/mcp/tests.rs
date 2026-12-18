@@ -1967,6 +1967,11 @@ async fn foreign_text_cannot_pass_for_palladin_or_grow_without_limit() {
         });
         let shown = failure(call(&palladin, &upstream, "query").await);
         assert_eq!(shown.code, "upstream-response-too-large");
+        assert!(
+            shown
+                .message
+                .ends_with("the call was sent and may have run")
+        );
         let last = queued(&palladin).pop().expect("event");
         assert_eq!(last["event"]["outcome"], "failed");
     }

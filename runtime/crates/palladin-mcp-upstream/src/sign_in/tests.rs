@@ -177,3 +177,68 @@ fn a_repeated_or_foreign_answer_gives_no_code() {
         assert!(answer.expect("ours").is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn only_a_complete_https_address_is_a_client_document() {
+    let server = server(&json!({
+        "client_id_metadata_document_supported": true,
+        "authorization_response_iss_parameter_supported": true,
+        "registration_endpoint": format!("{ISSUER}/register"),
+    }));
+    let server = server.expect("server");
+    let document = "https://panel.example.invalid/oauth/mcp/client.json";
+    let kind = server.client_kind(Some(document));
+    assert_eq!(
+        kind,
+        Some(ClientKind::MetadataDocument(document.to_owned()))
+    );
+    for unusable in [
+        "http://panel.example.invalid/client.json",
+        "https://panel.example.invalid",
+        "https://panel.example.invalid/",
+        "https://panel.example.invalid/client.json?x=1",
+        "https://panel.example.invalid/client.json#x",
+        "https://user@panel.example.invalid/client.json",
+        "https://127.0.0.1/client.json",
+        "client.json",
+        "",
+    ] {
+        let kind = server.client_kind(Some(unusable));
+        assert_eq!(kind, Some(ClientKind::Registration), "{unusable}");
+    }
+}
+
+#[test]
+fn an_unchecked_address_does_not_name_the_account() {
+    let name = |claims: Value, scopes: &[&str]| {
+        let token = format!("e30.{}.x", URL_SAFE_NO_PAD.encode(claims.to_string()));
+        let grant = TokenGrant {
+            access_token: "opaque".into(),
+            expires_in: None,
+            refresh_token: None,
+            refresh_expires_in: None,
+            scopes: None,
+            id_token: Some(token.into()),
+        };
+        let scopes = scopes
+            .iter()
+            .map(|scope| (*scope).to_owned())
+            .collect::<Vec<_>>();
+        account_name_of(&grant, &scopes)
+    };
+    let claims = |verified: Value| json!({ "email": "a@example.invalid", "email_verified": verified, "preferred_username": "b", "name": "c" });
+    let openid = ["openid"];
+    assert_eq!(
+        name(claims(json!(true)), &openid).as_deref(),
+        Some("a@example.invalid")
+    );
+    for verified in [json!(false), json!("true"), Value::Null] {
+        assert_eq!(name(claims(verified), &openid).as_deref(), Some("b"));
+    }
+    assert_eq!(name(json!({ "email": "a@example.invalid" }), &openid), None);
+    assert_eq!(
+        name(json!({ "preferred_username": "", "name": "c" }), &openid).as_deref(),
+        Some("c")
+    );
+    assert_eq!(name(claims(json!(true)), &[]), None);
+}

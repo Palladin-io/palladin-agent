@@ -157,7 +157,11 @@ impl AuthorizationServer {
     /// `None` when this server offers no sign-in for a client it does not know.
     #[must_use]
     pub fn client_kind(&self, document: Option<&str>) -> Option<ClientKind> {
-        match document {
+        let is_usable = |document: &&str| {
+            transport::endpoint(document)
+                .is_ok_and(|address| address.path() != "/" && address.query().is_none())
+        };
+        match document.filter(is_usable) {
             // Without `iss` the public ID of the document could be used to steal a sign-in.
             Some(document) if self.takes_documents && self.names_itself => {
                 Some(ClientKind::MetadataDocument(document.to_owned()))
@@ -389,7 +393,8 @@ pub fn account_of(grant: &TokenGrant, granted_scopes: &[String]) -> Option<Strin
         .or_else(|| subject(&grant.access_token))
 }
 
-/// How the provider calls this user, for people to read.
+/// How the provider calls this user, for people to read. An address counts only when the provider
+/// checked it: a user could have entered that of somebody else.
 #[must_use]
 pub fn account_name_of(grant: &TokenGrant, granted_scopes: &[String]) -> Option<String> {
     let claims = claims_of(
@@ -399,8 +404,10 @@ pub fn account_name_of(grant: &TokenGrant, granted_scopes: &[String]) -> Option<
             .filter(|_| is_openid(granted_scopes))?,
     )?;
     let name = |claim| claims[claim].as_str().filter(|name| !name.is_empty());
-    ["email", "preferred_username", "name"]
+    let email = (claims["email_verified"] == true).then_some("email");
+    email
         .into_iter()
+        .chain(["preferred_username", "name"])
         .find_map(name)
         .map(str::to_owned)
 }

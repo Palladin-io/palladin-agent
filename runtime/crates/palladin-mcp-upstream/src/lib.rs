@@ -54,9 +54,7 @@ pub enum UpstreamError {
     RedirectRejected,
     #[error("the MCP server response exceeds the size limit")]
     ResponseTooLarge,
-    #[error(
-        "this process handles too many large answers of MCP servers at once; try again in a moment"
-    )]
+    #[error("this process handles too many large answers of MCP servers at once")]
     Overloaded,
     #[error("the MCP server asked for input that Palladin does not support")]
     InputRequired,

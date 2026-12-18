@@ -143,7 +143,9 @@ impl RuntimeSession<'_> {
             .sign_in_entry_id
             .clone()
             .map(|entry_id| (keys.scope.vault_id.to_string(), entry_id));
-        let scopes = server.with_session_scopes(&account.scopes);
+        // Nothing that the members did not configure, also when the provider offers it: such a
+        // sign-in would be dropped, and by then the old one is already over.
+        let scopes = account.scopes.clone();
         let (authorization, code) = self
             .sign_in_with_browser(
                 servers,
