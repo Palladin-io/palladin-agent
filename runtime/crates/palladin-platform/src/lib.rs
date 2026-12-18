@@ -127,6 +127,21 @@ fn account_home() -> Result<PathBuf, PlatformError> {
     )
 }
 
+/// Whether the key store of the operating-system account may be used. Not for a test that named its
+/// own account directory: the store belongs to the account, not to the directory.
+#[must_use]
+pub(crate) fn account_key_store_allowed() -> bool {
+    #[cfg(debug_assertions)]
+    return key_store_allowed_with(std::env::var_os(TEST_ACCOUNT_DIRECTORY).as_deref());
+    #[cfg(not(debug_assertions))]
+    true
+}
+
+#[cfg(debug_assertions)]
+fn key_store_allowed_with(test_directory: Option<&std::ffi::OsStr>) -> bool {
+    test_directory.is_none()
+}
+
 /// Where a debug build given these two variables would look for its profiles. The tests ask before
 /// they start the program.
 #[cfg(debug_assertions)]
@@ -261,6 +276,10 @@ mod tests {
         );
         assert_eq!(home(None, Some(other.path())), None);
         assert_eq!(home(None, None), None);
+        assert!(super::key_store_allowed_with(None));
+        assert!(!super::key_store_allowed_with(Some(
+            other.path().as_os_str()
+        )));
         assert_eq!(home(Some(account.path()), None), None);
         assert_eq!(home(Some(&other.path().join("missing")), None), None);
         for named in [Some(account.path()), None] {
