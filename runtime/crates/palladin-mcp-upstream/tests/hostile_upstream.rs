@@ -541,7 +541,7 @@ async fn a_refresh_sends_the_token_once_and_only_to_the_issuer() {
     let fake = fake(Era::Modern).await;
     let (_, old) = fake.sign_in();
     let grant = renew(&fake, &old, None).await.expect("grant");
-    assert_ne!(grant.access_token.expose_secret(), "");
+    assert!(!grant.access_token.expose_secret().is_empty());
     assert!(grant.refresh_token.is_some());
     assert_eq!(grant.expires_in, Some(3600));
     let requests = fake.requests();
@@ -564,7 +564,8 @@ async fn a_refresh_sends_the_token_once_and_only_to_the_issuer() {
     let basic =
         "Basic aHR0cHMlM0ElMkYlMkZwYW5lbC5leGFtcGxlLmludmFsaWQlMkZjbGllbnQuanNvbjpzJTNBY3JldA==";
     assert_eq!(sent.header("authorization"), Some(basic));
-    assert!(!sent.contains("client_secret"));
+    let has_secret_in_body = sent.contains("client_secret");
+    assert!(!has_secret_in_body);
 
     // A registered client authenticates as it was registered.
     for (method, in_body) in [("client_secret_post", true), ("none", false)] {

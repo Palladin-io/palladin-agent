@@ -697,7 +697,8 @@ async fn a_registered_client_authenticates_as_registered() {
     let requests = upstream.requests();
     let sent = requests.iter().find(|request| request.path == "/token");
     let sent = sent.expect("renewal");
-    assert!(sent.contains("client_secret=synthetic-client-secret"));
+    let has_secret_in_body = sent.contains("client_secret=synthetic-client-secret");
+    assert!(has_secret_in_body);
     assert_eq!(sent.header("authorization"), None);
 }
 
