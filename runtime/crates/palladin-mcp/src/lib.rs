@@ -210,9 +210,6 @@ pub struct NativeApplication<S> {
     pairing_host: ApiHost,
     mcp_servers: McpServers,
     unsent_mcp_calls: UnsentCalls,
-    /// Opening a session blocks a thread on the profile lock. MCP operations run in parallel, so
-    /// they take turns; the other tools already exclude each other.
-    opening: tokio::sync::Mutex<()>,
 }
 
 impl<S> NativeApplication<S> {
@@ -230,7 +227,6 @@ impl<S> NativeApplication<S> {
             pairing_host,
             mcp_servers: McpServers::default(),
             unsent_mcp_calls: UnsentCalls::default(),
-            opening: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -242,17 +238,13 @@ impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
         descriptor: OperationDescriptor,
         cancellation: &CancellationToken,
     ) -> Result<RuntimeSession<'_>, RuntimeError> {
-        let _opening = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled),
-            opening = self.opening.lock() => opening,
-        };
         self.service
-            .open_session(
+            .open_session_unless_cancelled(
                 Some(profile.trim()),
                 &self.hostname,
                 &self.connection,
                 descriptor,
+                cancellation,
             )
             .await
     }

@@ -140,6 +140,10 @@ pub struct RuntimeService<S> {
     repository: ProfileRepository,
     secrets: S,
     discovery: Arc<tokio::sync::Mutex<LocalDiscoveryIndex>>,
+    /// One opening at a time in this process. An opening blocks its thread on the profile lock,
+    /// and the holder awaits the backend during a key migration; with every worker blocked by
+    /// openings it could never continue.
+    opening: tokio::sync::Mutex<()>,
 }
 
 const OPERATION_BINDING_DOMAIN: &[u8] = b"palladin.runtime.exact-operation.v1";
@@ -913,6 +917,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             repository,
             secrets,
             discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
+            opening: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -2720,6 +2725,26 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         connection: &OperationConnection,
         descriptor: OperationDescriptor,
     ) -> Result<RuntimeSession<'_>, RuntimeError> {
+        let never = CancellationToken::new();
+        self.open_session_unless_cancelled(profile_name, hostname, connection, descriptor, &never)
+            .await
+    }
+
+    /// Like `open_session`, but `cancellation` ends the wait for another opening. An opening
+    /// that began is never cut off: it may be in the middle of a key migration.
+    pub async fn open_session_unless_cancelled(
+        &self,
+        profile_name: Option<&str>,
+        hostname: &str,
+        connection: &OperationConnection,
+        descriptor: OperationDescriptor,
+        cancellation: &CancellationToken,
+    ) -> Result<RuntimeSession<'_>, RuntimeError> {
+        let _opening = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled),
+            opening = self.opening.lock() => opening,
+        };
         let _lock = self.repository.acquire_transaction_lock()?;
         self.recover_pending_operations_locked()?;
         let state = self.verified_state_locked()?;

@@ -87,8 +87,8 @@ const LINUX_BROWSER_HOST_NOTICE: &str = "Linux launch check: Chrome or Chromium 
 #[cfg(target_os = "linux")]
 const LINUX_HARDENED_TIER: &str = "Hardened - dedicated Agent UID, authenticated Unix broker, encrypted broker-owned store, and separate executor UID";
 
-/// Opening a session blocks a thread on the profile lock. With one thread, as on a single-core
-/// machine, its holder could then never finish.
+/// A session that opens blocks its thread while another process holds the profile lock. A second
+/// thread keeps the other operations of this process going meanwhile.
 const MIN_WORKER_THREADS: usize = 2;
 
 fn main() -> ExitCode {
