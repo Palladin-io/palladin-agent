@@ -90,12 +90,27 @@ fn protected_totp_source_never_enters_mcp_get_result_or_inject_errors() {
 
 use super::{
     AccessResult, ApplicationFuture, BoundedLineReader, ExecInput, ExecToolResult, GetInput,
-    InjectInput, InjectToolResult, MAX_BATCH_ITEMS, MAX_FRAME_BYTES, McpApplication,
-    PairAgentInput, PalladinMcpServer, ProtocolBridgeState, ReportStaleInput, ScriptExecToolResult,
-    SearchInput, ToolOutcome, access_name, collect_batch_response, load_tools, parse_input,
-    prepare_incoming_message, pretty_result, serve_io, validate_exec, validate_get,
-    validate_inject, validate_pair_agent, validate_search, wait_options,
+    InjectInput, InjectToolResult, MAX_BATCH_ITEMS, MAX_FRAME_BYTES, McpApplication, McpCallInput,
+    McpServersInput, McpToolsInput, PairAgentInput, PalladinMcpServer, ProtocolBridgeState,
+    ReportStaleInput, ScriptExecToolResult, SearchInput, ToolOutcome, access_name,
+    collect_batch_response, load_tools, parse_input, prepare_incoming_message, pretty_result,
+    serve_until, validate_exec, validate_get, validate_inject, validate_pair_agent,
+    validate_search, wait_options,
 };
+
+/// Serves until the client leaves.
+async fn serve_io<A, R, W>(
+    server: PalladinMcpServer<A>,
+    reader: R,
+    writer: W,
+) -> Result<(), super::McpServeError>
+where
+    A: McpApplication,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_until(server, CancellationToken::new(), reader, writer).await
+}
 
 #[derive(Clone, Default)]
 struct FakeApplication {
@@ -104,6 +119,45 @@ struct FakeApplication {
 }
 
 impl McpApplication for FakeApplication {
+    fn mcp_servers<'a>(
+        &'a self,
+        input: McpServersInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.profiles.lock().await.push(input.profile);
+            ToolOutcome::success("synthetic-servers")
+        })
+    }
+
+    fn mcp_tools<'a>(
+        &'a self,
+        input: McpToolsInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.profiles.lock().await.push(input.profile);
+            ToolOutcome::success("synthetic-tools")
+        })
+    }
+
+    fn mcp_call<'a>(
+        &'a self,
+        input: McpCallInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.profiles.lock().await.push(input.profile);
+            assert!(input.arguments.is_empty());
+            if input.tool == "large" {
+                // Unknown content becomes text, whose quotes are escaped once more.
+                let content = json!([{ "type": "hologram", "data": "\"".repeat(1024 * 1024) }]);
+                return ToolOutcome::foreign(json!({ "content": content }));
+            }
+            ToolOutcome::success("synthetic-call")
+        })
+    }
+
     fn list_browser_sessions<'a>(
         &'a self,
         input: BrowserSessionsInput,
@@ -199,7 +253,7 @@ impl McpApplication for FakeApplication {
 }
 
 #[test]
-fn frozen_contract_exposes_browser_discovery_and_existing_tools() {
+fn the_contract_exposes_the_mcp_server_tools_and_the_existing_ones() {
     let tools = load_tools().expect("contract");
     assert_eq!(
         tools
@@ -214,6 +268,9 @@ fn frozen_contract_exposes_browser_discovery_and_existing_tools() {
             "inject_credential",
             "report_credential_stale",
             "list_browser_sessions",
+            "mcp_servers",
+            "mcp_tools",
+            "mcp_call",
         ]
     );
     for tool in &tools {
@@ -636,7 +693,7 @@ async fn declared_protocol_versions_complete_the_raw_stdio_lifecycle() {
         assert_eq!(listed["id"], 2);
         assert_eq!(
             listed["result"]["tools"].as_array().expect("tools").len(),
-            7
+            10
         );
 
         send(
@@ -1429,7 +1486,8 @@ async fn send(writer: &mut (impl AsyncWrite + Unpin), value: &Value) {
 
 async fn receive(reader: &mut BufReader<impl AsyncRead + Unpin>) -> Value {
     let mut line = String::new();
-    tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+    // Only against a hang: the largest answers take seconds on a busy machine.
+    tokio::time::timeout(Duration::from_secs(60), reader.read_line(&mut line))
         .await
         .expect("response timeout")
         .expect("read response");
@@ -1514,6 +1572,9 @@ async fn assert_connection_profiles(authorized_profile: Option<&str>) {
             "report_credential_stale",
             json!({"vaultId":"vault","entryId":"entry"}),
         ),
+        ("mcp_servers", json!({})),
+        ("mcp_tools", json!({"server":"analytics"})),
+        ("mcp_call", json!({"server":"analytics","tool":"query"})),
     ];
     let mut id = 2;
     let mut expected = Vec::new();
@@ -1621,5 +1682,200 @@ fn browser_discovery_accepts_only_an_explicit_agent_profile() {
         json!({"profile":"fixture", "token":"synthetic-canary"}),
     ] {
         assert!(parse_input::<BrowserSessionsInput>(invalid).is_err());
+    }
+}
+
+#[test]
+fn a_foreign_result_keeps_its_content_or_becomes_text() {
+    let result = json!({
+        "content": [{ "type": "text", "text": "ok" }],
+        "structuredContent": { "rows": 1 },
+        "isError": true,
+    });
+    let passed = ToolOutcome::foreign(result.clone()).into_mcp();
+    let mut passed = serde_json::to_value(passed).expect("JSON");
+    passed.as_object_mut().expect("object").remove("resultType");
+    assert_eq!(passed, result);
+
+    let unknown = json!({ "content": [{ "type": "hologram" }], "isError": true });
+    let passed = ToolOutcome::foreign(unknown).into_mcp();
+    assert_eq!(passed.is_error, Some(true));
+    let text = serde_json::to_string(&passed.content).expect("JSON");
+    assert!(text.contains("hologram"));
+}
+
+#[test]
+fn released_secrets_are_values_and_not_account_names() {
+    let secret = json!({
+        "username": "person@example.com",
+        "password": "synthetic-password",
+        "url": "https://service.example.com",
+        "apiToken": "synthetic-token",
+        "fields": [
+            { "id": "a", "label": "PIN", "type": "concealed", "value": "synthetic-pin" },
+        ],
+    });
+    let parsed =
+        palladin_credential::secret::parse_secret(secret.to_string().as_bytes()).expect("secret");
+    let released = super::released_secrets(&parsed);
+    for value in ["synthetic-password", "synthetic-token", "synthetic-pin"] {
+        assert!(released.contains(&value), "{value}");
+    }
+    for value in ["person@example.com", "https://service.example.com"] {
+        assert!(!released.contains(&value), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_large_foreign_answer_does_not_silence_the_other_tools() {
+    let application = FakeApplication::default();
+    let server = PalladinMcpServer::new(application).expect("server");
+    let (client, transport) = tokio::io::duplex(128 * 1024);
+    let (read, write) = tokio::io::split(transport);
+    let task = tokio::spawn(serve_io(server, read, write));
+    let (read, mut write) = tokio::io::split(client);
+    let mut read = BufReader::new(read);
+    let hello = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" },
+        },
+    });
+    send(&mut write, &hello).await;
+    receive(&mut read).await;
+    let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    send(&mut write, &initialized).await;
+    let arguments = json!({ "profile": "first", "server": "analytics", "tool": "large" });
+    for (id, name, arguments) in [
+        (2, "mcp_call", arguments),
+        (
+            3,
+            "search_entries",
+            json!({ "profile": "first", "query": "fixture" }),
+        ),
+    ] {
+        let call = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": name, "arguments": arguments },
+        });
+        send(&mut write, &call).await;
+        let answer = receive(&mut read).await;
+        assert_eq!(answer["id"], id);
+        let text = answer["result"]["content"][0]["text"]
+            .as_str()
+            .expect("text");
+        assert_eq!(text.len() > MAX_FRAME_BYTES, name == "mcp_call");
+    }
+    write.shutdown().await.expect("shutdown");
+    drop(write);
+    task.await.expect("server task").expect("server result");
+}
+
+#[test]
+fn only_palladin_writes_its_mark() {
+    let failure = palladin_runtime::McpFailure {
+        code: "not-granted",
+        message: "synthetic".to_owned(),
+    };
+    let text = ToolOutcome::mcp_failure(&failure).text;
+    assert_eq!(text, "[Palladin] synthetic (not-granted)");
+}
+
+/// A tool that runs until it is cancelled, and a sign-in that still has to be saved.
+#[derive(Clone, Default)]
+struct BusyApplication {
+    steps: Arc<std::sync::Mutex<Vec<&'static str>>>,
+    started: Arc<Notify>,
+}
+
+impl McpApplication for BusyApplication {
+    fn search<'a>(
+        &'a self,
+        _input: SearchInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            self.started.notify_one();
+            cancellation.cancelled().await;
+            // A call still has to write its audit event.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.steps.lock().expect("steps").push("tool ended");
+            ToolOutcome::error("cancelled")
+        })
+    }
+
+    fn get<'a>(&'a self, _: GetInput, _: CancellationToken) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::success("unused") })
+    }
+
+    fn report_stale<'a>(
+        &'a self,
+        _: ReportStaleInput,
+        _: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::success("unused") })
+    }
+
+    fn maintain(
+        &self,
+        stop: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            stop.cancelled().await;
+            self.steps.lock().expect("steps").push("audit sent");
+        })
+    }
+
+    fn finish(&self) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {
+            // Longer than the grace for tools would allow in a real save.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            self.steps.lock().expect("steps").push("sign-in saved");
+        })
+    }
+}
+
+#[tokio::test]
+async fn stopping_cancels_tools_then_sends_the_audit_then_saves_sign_ins() {
+    // `rmcp` cancels single requests by itself, but knows nothing about a batch.
+    for (signal, batch) in [(true, false), (false, false), (true, true), (false, true)] {
+        let application = BusyApplication::default();
+        let server = PalladinMcpServer::new(application.clone()).expect("server");
+        let stop = CancellationToken::new();
+        let (client, transport) = tokio::io::duplex(128 * 1024);
+        let (read, write) = tokio::io::split(transport);
+        let task = tokio::spawn(serve_until(server, stop.clone(), read, write));
+        let (read, mut write) = tokio::io::split(client);
+        let mut read = BufReader::new(read);
+        let hello = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-03-26", "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1" },
+            },
+        });
+        send(&mut write, &hello).await;
+        receive(&mut read).await;
+        let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        send(&mut write, &initialized).await;
+        let call = json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+                "name": "search_entries",
+                "arguments": { "profile": "first", "query": "fixture" },
+            },
+        });
+        send(&mut write, &if batch { json!([call]) } else { call }).await;
+        application.started.notified().await;
+        if signal {
+            stop.cancel();
+        } else {
+            write.shutdown().await.expect("shutdown");
+            drop((read, write));
+        }
+        let ended = tokio::time::timeout(Duration::from_secs(10), task).await;
+        let _ = ended.expect("in time").expect("server task");
+        assert_eq!(
+            *application.steps.lock().expect("steps"),
+            ["tool ended", "audit sent", "sign-in saved"]
+        );
     }
 }

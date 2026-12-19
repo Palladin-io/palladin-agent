@@ -189,6 +189,7 @@ API keys in argv or environment variables are rejected. Connecting a second prof
 | `palladin exec <vaultId> <entryId> -- <program>` | Run an allowlisted program with delivered values in a sanitized child environment. |
 | `palladin inject <vaultId> <entryId> --provider extension --target-tab-id <id> --page-url <URL> --form-json <JSON>` | Use the code-enabled authenticated Chrome extension route on macOS, or Chrome/Chromium on Linux Convenience, and bind a framework-prepared operation to one exact WebExtensions tab. Other providers and platforms fail closed before profile, grant, or credential access. Release acceptance remains gated on the signed/notarized package and real Chrome E2E. |
 | `palladin mcp serve` | Serve Palladin tools over MCP stdio. |
+| `palladin --id <profile> mcp serve --entry <id> --vault <id>` | Serve the tools of one stored MCP server under their own names. |
 | `palladin security upgrade` | Explicitly migrate pre-production schema v2 state and secret slots to integrity-bound schema v3. |
 | `palladin security legacy-status` | Inspect legacy TypeScript state without opening config or private-key contents. |
 | `palladin security legacy-cutover --confirm-pre-production-reset` | In a dev build, archive legacy TypeScript profiles and generate fresh native X-Wing/Ed25519 identities. |
@@ -266,6 +267,9 @@ validated profile, including separate profiles within an MCP batch.
 | `exec_with_credential` | Execute without returning child stdout/stderr to the model. |
 | `inject_credential` | Invoke the same native Inject service as the CLI, through the authenticated extension provider, without returning the credential to the model. MCP contract v1.1 adds the paired `targetTabId`/`targetUrl` routing hints. |
 | `report_credential_stale` | Report a stale credential without sending its value. |
+| `mcp_servers` | List the remote MCP servers that the Agent can discover. |
+| `mcp_tools` | List the tools of one server that the grant covers. |
+| `mcp_call` | Call one of these tools without returning the credential of the server. |
 
 ## Credential delivery methods
 

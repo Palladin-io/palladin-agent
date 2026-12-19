@@ -32,6 +32,24 @@ pub fn safe_terminal_text(value: &str) -> String {
         .collect()
 }
 
+/// Serialized JSON with every control and direction character as a `\u` escape. JSON itself
+/// escapes only those below U+0020. The value stays the same.
+#[must_use]
+pub fn safe_terminal_json(json: &str) -> String {
+    let mut safe = String::with_capacity(json.len());
+    for character in json.chars() {
+        // Outside strings the only unsafe character is the line break of the pretty form.
+        if character != '\n' && is_unsafe_terminal_character(character) {
+            for unit in character.encode_utf16(&mut [0; 2]) {
+                safe.push_str(&format!("\\u{unit:04x}"));
+            }
+        } else {
+            safe.push(character);
+        }
+    }
+    safe
+}
+
 #[must_use]
 pub fn is_safe_terminal_text(value: &str) -> bool {
     !value.chars().any(is_unsafe_terminal_character)

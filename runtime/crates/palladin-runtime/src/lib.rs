@@ -10,6 +10,8 @@ mod discovery;
 mod form_map_cache;
 mod integrity;
 mod local_cache;
+mod mcp;
+mod mcp_audit;
 mod submission;
 pub mod version_policy;
 
@@ -18,6 +20,13 @@ use browser_pairing::{
     MAX_PENDING_BROWSER_PAIRING_STATE_BYTES, PendingBrowserPairingState,
     PendingBrowserPairingStateError,
 };
+pub use mcp::{
+    MAX_FOREIGN_BYTES, McpAccessDecision, McpAccessRequest, McpAddOutcome, McpApiKey,
+    McpCallOutcome, McpCallRequest, McpFailure, McpReconnectOutcome, McpServer, McpServerAccess,
+    McpServerProposal, McpServers, McpSignIn, McpToolsOutcome, PALLADIN_MARK, ServedMcpServer,
+    mcp_server_host,
+};
+pub use mcp_audit::McpAuditReport;
 pub use submission::{
     ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
     SubmissionRequestTarget, SubmissionResult, SubmissionSaved, SubmissionSecret,
@@ -77,6 +86,7 @@ use palladin_exec::{
     CapturedScriptResult, EnvironmentError, SecretEnvironment, resolve_interpreter, run_command,
     run_script_captured, validate_command, validate_reference_name,
 };
+use palladin_mcp_upstream::Network;
 pub use palladin_platform::secure_store::SecretStore;
 use palladin_platform::secure_store::{
     AuthorizationPrompt, BROWSER_HOST_IDENTITY_OWNER_ID, OperationAuthorization, OperationLease,
@@ -130,6 +140,10 @@ pub struct RuntimeService<S> {
     repository: ProfileRepository,
     secrets: S,
     discovery: Arc<tokio::sync::Mutex<LocalDiscoveryIndex>>,
+    /// One opening at a time in this process. An opening blocks its thread on the profile lock,
+    /// and the holder awaits the backend during a key migration; with every worker blocked by
+    /// openings it could never continue.
+    opening: tokio::sync::Mutex<()>,
 }
 
 const OPERATION_BINDING_DOMAIN: &[u8] = b"palladin.runtime.exact-operation.v1";
@@ -224,6 +238,11 @@ pub enum RuntimeOperation {
     GetCredential,
     InjectCredential,
     ExecWithCredential,
+    McpTools,
+    McpCall,
+    McpRequest,
+    McpReconnect,
+    McpAdd,
     ReportCredentialStale,
     SubmitEntry,
     SubmissionStatus,
@@ -245,6 +264,11 @@ impl RuntimeOperation {
             Self::GetCredential => "get_credential",
             Self::InjectCredential => "inject_credential",
             Self::ExecWithCredential => "exec_with_credential",
+            Self::McpTools => "mcp_tools",
+            Self::McpCall => "mcp_call",
+            Self::McpRequest => "mcp_request",
+            Self::McpReconnect => "mcp_reconnect",
+            Self::McpAdd => "mcp_add",
             Self::ReportCredentialStale => "report_credential_stale",
             Self::SubmitEntry => "submit_entry",
             Self::SubmissionStatus => "submission_status",
@@ -266,6 +290,11 @@ impl RuntimeOperation {
             Self::GetCredential => AuthorizationPrompt::GetCredential,
             Self::InjectCredential => AuthorizationPrompt::InjectCredential,
             Self::ExecWithCredential => AuthorizationPrompt::ExecWithCredential,
+            Self::McpTools => AuthorizationPrompt::McpTools,
+            Self::McpCall => AuthorizationPrompt::McpCall,
+            Self::McpRequest => AuthorizationPrompt::McpRequest,
+            Self::McpReconnect => AuthorizationPrompt::McpReconnect,
+            Self::McpAdd => AuthorizationPrompt::McpAdd,
             Self::ReportCredentialStale => AuthorizationPrompt::ReportCredentialStale,
             Self::SubmitEntry => AuthorizationPrompt::SubmitEntry,
             Self::SubmissionStatus => AuthorizationPrompt::Status,
@@ -344,6 +373,41 @@ pub enum OperationDescriptor {
         parameters_digest: [u8; 32],
         output: CredentialOutputPolicy,
     },
+    /// Lists the tools of one MCP server, or the servers.
+    McpTools {
+        surface: InvocationSurface,
+        server: Option<String>,
+        vault: Option<String>,
+    },
+    McpCall {
+        surface: InvocationSurface,
+        server: String,
+        vault: Option<String>,
+        tool: String,
+        arguments_digest: [u8; 32],
+    },
+    McpRequest {
+        surface: InvocationSurface,
+        server: String,
+        vault: Option<String>,
+        /// The requested scope as JSON.
+        scope: String,
+        reason: String,
+        wait: WaitOptions,
+    },
+    McpReconnect {
+        surface: InvocationSurface,
+        server: String,
+        vault: Option<String>,
+    },
+    McpAdd {
+        surface: InvocationSurface,
+        url: String,
+        label: Option<String>,
+        /// The header of an API key; without one somebody signs in.
+        key_header: Option<String>,
+        suggested_vault: Option<String>,
+    },
     ReportCredentialStale {
         surface: InvocationSurface,
         vault_id: String,
@@ -399,6 +463,11 @@ impl OperationDescriptor {
             Self::GetCredential { .. } => RuntimeOperation::GetCredential,
             Self::InjectCredential { .. } => RuntimeOperation::InjectCredential,
             Self::ExecWithCredential { .. } => RuntimeOperation::ExecWithCredential,
+            Self::McpTools { .. } => RuntimeOperation::McpTools,
+            Self::McpCall { .. } => RuntimeOperation::McpCall,
+            Self::McpRequest { .. } => RuntimeOperation::McpRequest,
+            Self::McpReconnect { .. } => RuntimeOperation::McpReconnect,
+            Self::McpAdd { .. } => RuntimeOperation::McpAdd,
             Self::ReportCredentialStale { .. } => RuntimeOperation::ReportCredentialStale,
             Self::SubmitEntry { .. } => RuntimeOperation::SubmitEntry,
             Self::SubmissionStatus { .. } => RuntimeOperation::SubmissionStatus,
@@ -513,6 +582,65 @@ impl OperationDescriptor {
                 encoder.strings(env_mappings);
                 encoder.field(parameters_digest);
                 encoder.output(*output);
+            }
+            Self::McpTools {
+                surface,
+                server,
+                vault,
+            } => {
+                encoder.surface(*surface);
+                encoder.optional(server.as_deref());
+                encoder.optional(vault.as_deref());
+            }
+            Self::McpCall {
+                surface,
+                server,
+                vault,
+                tool,
+                arguments_digest,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(server.as_bytes());
+                encoder.optional(vault.as_deref());
+                encoder.field(tool.as_bytes());
+                encoder.field(arguments_digest);
+            }
+            Self::McpAdd {
+                surface,
+                url,
+                label,
+                key_header,
+                suggested_vault,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(url.as_bytes());
+                encoder.optional(label.as_deref());
+                encoder.optional(key_header.as_deref());
+                encoder.optional(suggested_vault.as_deref());
+            }
+            Self::McpReconnect {
+                surface,
+                server,
+                vault,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(server.as_bytes());
+                encoder.optional(vault.as_deref());
+            }
+            Self::McpRequest {
+                surface,
+                server,
+                vault,
+                scope,
+                reason,
+                wait,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(server.as_bytes());
+                encoder.optional(vault.as_deref());
+                encoder.field(scope.as_bytes());
+                encoder.field(reason.as_bytes());
+                encoder.wait(*wait);
             }
             Self::ReportCredentialStale {
                 surface,
@@ -789,6 +917,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             repository,
             secrets,
             discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
+            opening: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -2596,6 +2725,26 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         connection: &OperationConnection,
         descriptor: OperationDescriptor,
     ) -> Result<RuntimeSession<'_>, RuntimeError> {
+        let never = CancellationToken::new();
+        self.open_session_unless_cancelled(profile_name, hostname, connection, descriptor, &never)
+            .await
+    }
+
+    /// Like `open_session`, but `cancellation` ends the wait for another opening. An opening
+    /// that began is never cut off: it may be in the middle of a key migration.
+    pub async fn open_session_unless_cancelled(
+        &self,
+        profile_name: Option<&str>,
+        hostname: &str,
+        connection: &OperationConnection,
+        descriptor: OperationDescriptor,
+        cancellation: &CancellationToken,
+    ) -> Result<RuntimeSession<'_>, RuntimeError> {
+        let _opening = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(RuntimeError::WaitCancelled),
+            opening = self.opening.lock() => opening,
+        };
         let _lock = self.repository.acquire_transaction_lock()?;
         self.recover_pending_operations_locked()?;
         let state = self.verified_state_locked()?;
@@ -2711,7 +2860,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         Ok(RuntimeSession {
             profile,
             config,
-            api,
+            api: Arc::new(api),
             encryption,
             lease,
             operation,
@@ -2719,7 +2868,8 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             discovery: Arc::clone(&self.discovery),
             manifest_persistence: Some(self),
             profile_signing: Some(profile_signing),
-            form_map_root: self.repository.root().to_path_buf(),
+            profile_root: self.repository.root().to_path_buf(),
+            mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         })
     }
@@ -4350,7 +4500,7 @@ struct StoredIdentity {
 pub struct RuntimeSession<'a> {
     profile: PublicAgentEntry,
     config: PublicProfileConfig,
-    api: ApiClient,
+    api: Arc<ApiClient>,
     encryption: AgentEncryptionKeys,
     lease: OperationLease,
     operation: RuntimeOperation,
@@ -4358,7 +4508,8 @@ pub struct RuntimeSession<'a> {
     discovery: Arc<tokio::sync::Mutex<LocalDiscoveryIndex>>,
     manifest_persistence: Option<&'a dyn ManifestRevisionPersistence>,
     profile_signing: Option<AgentSigningIdentity>,
-    form_map_root: std::path::PathBuf,
+    profile_root: std::path::PathBuf,
+    mcp_network: Network,
     /// Approver pin committed by this session, newer than the `config` snapshot.
     approver_anchor: std::sync::Mutex<Option<PublicApproverTrustAnchor>>,
 }
@@ -4662,14 +4813,14 @@ impl RuntimeSession<'_> {
                 .validate(domain, provider)
                 .map_err(|_| RuntimeError::FormMapCache)?;
             FormMapCache::invalidate_matching_serialized(
-                &self.form_map_root,
+                &self.profile_root,
                 api_origin,
                 domain,
                 provider,
                 rejected,
             )?;
         } else if let Some(map) =
-            FormMapCache::get_serialized(&self.form_map_root, api_origin, domain, provider)?
+            FormMapCache::get_serialized(&self.profile_root, api_origin, domain, provider)?
         {
             self.ensure_authorized()?;
             return Ok(Some(map));
@@ -4685,7 +4836,7 @@ impl RuntimeSession<'_> {
             // flight. Remove only that exact revision and never delete a concurrently published
             // replacement.
             FormMapCache::invalidate_matching_serialized(
-                &self.form_map_root,
+                &self.profile_root,
                 api_origin,
                 domain,
                 provider,
@@ -4694,7 +4845,7 @@ impl RuntimeSession<'_> {
             return Ok(None);
         }
         let map = if let Some(map) = map {
-            FormMapCache::put_serialized(&self.form_map_root, api_origin, map)?
+            FormMapCache::put_serialized(&self.profile_root, api_origin, map)?
         } else {
             None
         };
@@ -4762,7 +4913,6 @@ impl RuntimeSession<'_> {
             .ok_or(RuntimeError::UntrustedVaultManifest)?
             .manifest
             .clone();
-        let identity = self.agent_identity_binding_for_organization(&manifest.organization_id)?;
         let trusted_agent_access_epoch = batch
             .next_anchors
             .iter()
@@ -4777,7 +4927,32 @@ impl RuntimeSession<'_> {
         self.persist_prepared_manifest_batch(&batch)?;
 
         let reason = reason.ok_or(RuntimeError::UntrustedVaultManifest)?;
+        let context = self.access_reason_context(
+            &manifest,
+            request.entry_id,
+            credential_method_mask(method),
+        )?;
+        let organization_id = context.organization_id.to_string();
+        let encrypted_reason = self.api.encrypt_access_reason(reason, context)?;
+        Ok(PreparedCredentialOptions {
+            options: GetCredentialOptions {
+                encrypted_reason: Some(encrypted_reason),
+                method: Some(method),
+                requested_methods,
+            },
+            organization_id: Some(organization_id),
+            trusted_agent_access_epoch: Some(trusted_agent_access_epoch),
+        })
+    }
 
+    /// A new access request to the members of the Vault whose verified manifest this is.
+    fn access_reason_context(
+        &self,
+        manifest: &VaultManifestV2,
+        entry_id: &str,
+        requested_methods: u16,
+    ) -> Result<EncryptedReasonContext, RuntimeError> {
+        let identity = self.agent_identity_binding_for_organization(&manifest.organization_id)?;
         let mut request_id = [0_u8; 16];
         getrandom::fill(&mut request_id).map_err(|_| RuntimeError::RandomGenerationFailed)?;
         request_id[6] = (request_id[6] & 0x0f) | 0x40;
@@ -4791,33 +4966,20 @@ impl RuntimeSession<'_> {
             return Err(RuntimeError::KeyMigrationPending);
         }
         let recipient_fingerprint = decode_32_url(&manifest.vault_agent_message_key_fingerprint)?;
-        let encrypted_reason = self.api.encrypt_access_reason(
-            reason,
-            EncryptedReasonContext {
-                organization_id: identity.organization_id,
-                vault_id: Uuid::parse_str(request.vault_id)
-                    .map_err(|_| RuntimeError::InvalidPublicConfig)?,
-                entry_id: Uuid::parse_str(request.entry_id)
-                    .map_err(|_| RuntimeError::InvalidPublicConfig)?,
-                grant_request_id: Uuid::from_bytes(request_id),
-                agent_id: identity.agent_id,
-                request_revision: 1,
-                reason_key_version: 1,
-                agent_message_key_version: manifest.agent_message_key_version,
-                member_key_generation: manifest.agent_message_key_version,
-                requested_methods: credential_method_mask(method),
-                recipient_agent_message_public_key: recipient_key,
-                recipient_agent_message_key_fingerprint: recipient_fingerprint,
-            },
-        )?;
-        Ok(PreparedCredentialOptions {
-            options: GetCredentialOptions {
-                encrypted_reason: Some(encrypted_reason),
-                method: Some(method),
-                requested_methods,
-            },
-            organization_id: Some(identity.organization_id.to_string()),
-            trusted_agent_access_epoch: Some(trusted_agent_access_epoch),
+        Ok(EncryptedReasonContext {
+            organization_id: identity.organization_id,
+            vault_id: Uuid::parse_str(&manifest.vault_id)
+                .map_err(|_| RuntimeError::InvalidPublicConfig)?,
+            entry_id: Uuid::parse_str(entry_id).map_err(|_| RuntimeError::InvalidPublicConfig)?,
+            grant_request_id: Uuid::from_bytes(request_id),
+            agent_id: identity.agent_id,
+            request_revision: 1,
+            reason_key_version: 1,
+            agent_message_key_version: manifest.agent_message_key_version,
+            member_key_generation: manifest.agent_message_key_version,
+            requested_methods,
+            recipient_agent_message_public_key: recipient_key,
+            recipient_agent_message_key_fingerprint: recipient_fingerprint,
         })
     }
 
@@ -5044,17 +5206,45 @@ impl RuntimeSession<'_> {
         cursor: Option<&str>,
         page_size: Option<u32>,
     ) -> Result<EntrySearchResult, RuntimeError> {
-        self.sync_local_discovery().await?;
-        self.discovery.lock().await.search(query, cursor, page_size)
+        let (_, found) = self
+            .read_synced_discovery(|index| index.search(query, cursor, page_size))
+            .await?;
+        found
     }
 
-    async fn sync_local_discovery(&self) -> Result<(), RuntimeError> {
+    /// Reads the index of this Agent. Operations of other profiles in this process share the
+    /// memory and may have replaced it since the synchronization.
+    async fn read_synced_discovery<T>(
+        &self,
+        read: impl Fn(&mut LocalDiscoveryIndex) -> T,
+    ) -> Result<(PreparedManifestBatch, T), RuntimeError> {
+        let agent_id = self
+            .config
+            .agent_id
+            .as_deref()
+            .ok_or(RuntimeError::MissingAgentId)?;
+        for _ in 0..3 {
+            let batch = self.sync_local_discovery().await?;
+            let mut index = self.discovery.lock().await;
+            if index.is_scoped_to(&self.profile.identity_id, agent_id) {
+                return Ok((batch, read(&mut index)));
+            }
+        }
+        Err(RuntimeError::IntegrityViolation)
+    }
+
+    /// Returns the verified manifests of the synchronized Vaults. Their anchors are newer than
+    /// this session's `config` snapshot.
+    async fn sync_local_discovery(&self) -> Result<PreparedManifestBatch, RuntimeError> {
         self.sync_discovery_index(true).await
     }
 
     /// `commit` writes the anchors and the cache to disk. A session can do that once: its signed
     /// profile snapshot is the expected state of the next commit.
-    async fn sync_discovery_index(&self, commit: bool) -> Result<(), RuntimeError> {
+    async fn sync_discovery_index(
+        &self,
+        commit: bool,
+    ) -> Result<PreparedManifestBatch, RuntimeError> {
         let result = retry_sync_state_changed(|| self.sync_local_discovery_attempt(commit)).await;
         if result.is_err() {
             self.discovery.lock().await.clear_live_heads_and_cursors();
@@ -5062,7 +5252,10 @@ impl RuntimeSession<'_> {
         result
     }
 
-    async fn sync_local_discovery_attempt(&self, commit: bool) -> Result<(), RuntimeError> {
+    async fn sync_local_discovery_attempt(
+        &self,
+        commit: bool,
+    ) -> Result<PreparedManifestBatch, RuntimeError> {
         self.ensure_discovery_cache_loaded().await?;
         let manifests = self.api.list_vault_manifests().await?;
         let batch = self.prepare_manifest_batch(manifests)?;
@@ -5116,7 +5309,8 @@ impl RuntimeSession<'_> {
                 Some(cache) => self.persist_prepared_discovery_batch(&batch, cache),
                 None => Ok(()),
             }
-        })
+        })?;
+        Ok(batch)
     }
 
     async fn ensure_discovery_cache_loaded(&self) -> Result<(), RuntimeError> {
@@ -5524,14 +5718,12 @@ impl RuntimeSession<'_> {
         entry_revision: u64,
     ) -> Result<Option<Zeroizing<String>>, RuntimeError> {
         self.ensure_operation(RuntimeOperation::InjectCredential)?;
-        self.sync_local_discovery().await?;
-        self.ensure_operation(RuntimeOperation::InjectCredential)?;
-        let value = self.discovery.lock().await.field_at_revision(
-            vault_id,
-            entry_id,
-            entry_revision,
-            "credential.username",
-        )?;
+        let (_, value) = self
+            .read_synced_discovery(|index| {
+                index.field_at_revision(vault_id, entry_id, entry_revision, "credential.username")
+            })
+            .await?;
+        let value = value?;
         self.ensure_operation(RuntimeOperation::InjectCredential)?;
         Ok(value.map(Zeroizing::new))
     }
@@ -6961,6 +7153,32 @@ pub enum RuntimeError {
     StaleScriptDiscovery,
     #[error("the atomic Script execution package is invalid, stale or substituted")]
     InvalidScriptExecutionPackage,
+    #[error(
+        "no MCP server with this Entry ID or label is visible to this Agent; find it with palladin search, or add --vault <vaultId> to the Entry ID of a server that is not discoverable"
+    )]
+    McpServerNotFound,
+    #[error("several MCP servers have this label; use one of these Entry IDs: {}", .0.join(", "))]
+    AmbiguousMcpServer(Vec<String>),
+    #[error("--vault needs the Vault ID, and the server must then be an Entry ID")]
+    McpVaultNeedsEntryId,
+    #[error(
+        "mcp-scope-too-large: the reason and the tool list do not fit one request; name fewer tools or ask with --read-only"
+    )]
+    McpScopeTooLarge,
+    #[error(
+        "the access request is invalid; the reason must have 1 to 4096 characters and tool names only letters, digits, '_', '-' and '.'"
+    )]
+    InvalidMcpAccessRequest,
+    #[error("this Agent must finish its signing key upgrade first; run palladin status")]
+    SigningKeyUpgradeRequired,
+    #[error(
+        "too many MCP tool calls wait for the Palladin audit log, so no new call is made; restore the connection to Palladin and try again"
+    )]
+    McpAuditQueueFull,
+    #[error(
+        "the MCP audit queue (mcp-audit-queue.jsonl in this Agent's profile directory) cannot be used, so nothing was sent"
+    )]
+    McpAuditQueueUnusable,
     #[error("Agent Submission verification failed: {0}")]
     Submission(#[from] palladin_crypto::SubmissionError),
     #[error(
@@ -7846,7 +8064,7 @@ mod tests {
             .expect("accepted initial revision");
         let mut session = runtime_session(host.clone(), api, encryption);
         session.operation = RuntimeOperation::InjectCredential;
-        session.form_map_root = root.path().to_path_buf();
+        session.profile_root = root.path().to_path_buf();
 
         assert!(
             session
@@ -9365,7 +9583,10 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct CountingManifestPersistence(AtomicU64, /* committed cache generation */ AtomicU64);
+    pub(crate) struct CountingManifestPersistence(
+        AtomicU64,
+        /* committed cache generation */ AtomicU64,
+    );
 
     impl ManifestRevisionPersistence for CountingManifestPersistence {
         fn persist_approver_anchor(
@@ -9498,7 +9719,8 @@ mod tests {
         let error = session
             .sync_local_discovery()
             .await
-            .expect_err("epoch mismatch");
+            .err()
+            .expect("epoch mismatch");
 
         assert!(matches!(error, RuntimeError::UntrustedVaultManifest));
         assert_eq!(persistence.0.load(Ordering::SeqCst), 0);
@@ -9916,7 +10138,7 @@ mod tests {
                 signing_key: None,
                 binding_signature: STANDARD.encode([0_u8; 64]),
             },
-            api,
+            api: Arc::new(api),
             encryption,
             lease: test_lease(),
             operation: RuntimeOperation::GetCredential,
@@ -9924,7 +10146,8 @@ mod tests {
             discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
             manifest_persistence: None,
             profile_signing: None,
-            form_map_root: std::path::PathBuf::new(),
+            profile_root: std::path::PathBuf::new(),
+            mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         };
 
@@ -10770,7 +10993,7 @@ mod tests {
                 signing_key: None,
                 binding_signature: STANDARD.encode([0_u8; 64]),
             },
-            api,
+            api: Arc::new(api),
             encryption,
             lease: test_lease(),
             operation: RuntimeOperation::ExecWithCredential,
@@ -10778,7 +11001,8 @@ mod tests {
             discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
             manifest_persistence: None,
             profile_signing: None,
-            form_map_root: std::path::PathBuf::new(),
+            profile_root: std::path::PathBuf::new(),
+            mcp_network: Network::public(),
             approver_anchor: std::sync::Mutex::new(None),
         }
     }

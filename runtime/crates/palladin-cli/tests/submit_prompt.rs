@@ -1,6 +1,10 @@
+mod support;
+
 use std::io::Write as _;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
+
+use support::Sandbox;
 
 const SECRET_CANARY: &str = "piped-model-secret-canary-7f3a";
 
@@ -8,7 +12,7 @@ const SECRET_CANARY: &str = "piped-model-secret-canary-7f3a";
 /// carry model output, an environment variable or a file, which the contract forbids.
 #[test]
 fn from_prompt_with_non_terminal_stdin_is_refused_before_reading_or_any_request() {
-    let home = tempfile::tempdir().expect("home");
+    let home = Sandbox::new();
     for json in [true, false] {
         let mut arguments = vec![
             "submit",
@@ -24,9 +28,8 @@ fn from_prompt_with_non_terminal_stdin_is_refused_before_reading_or_any_request(
         if json {
             arguments.push("--json");
         }
-        let mut child = Command::new(env!("CARGO_BIN_EXE_palladin"))
-            .env_clear()
-            .env("HOME", home.path())
+        let mut child = home
+            .command()
             .args(&arguments)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -60,15 +63,14 @@ fn from_prompt_with_non_terminal_stdin_is_refused_before_reading_or_any_request(
             assert_eq!(result["code"], "invalid-input");
         }
         assert!(
-            !home.path().join(".palladin").exists(),
+            !home.home().join(".palladin").exists(),
             "no profile state is opened or created"
         );
     }
 
     // A value that was already written to the pipe is never consumed or echoed either.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_palladin"))
-        .env_clear()
-        .env("HOME", home.path())
+    let mut child = home
+        .command()
         .args([
             "submit",
             "update",

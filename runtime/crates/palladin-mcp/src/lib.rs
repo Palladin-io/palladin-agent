@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod transparent;
+mod unsent;
+
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
@@ -18,7 +21,7 @@ use palladin_credential::access::access_message;
 use palladin_credential::fields::{
     FieldSelector, ResolvedField, redact_totp_secrets, resolve_field,
 };
-use palladin_credential::secret::parse_secret;
+use palladin_credential::secret::{CustomFieldType, ParsedSecret, parse_secret};
 use palladin_credential::wait::{
     DurationParseError, ProgressMode, WaitOptions, heartbeat_line, parse_duration,
     parse_wait_duration,
@@ -27,16 +30,17 @@ use palladin_crypto::ScriptExecutionParameters;
 use palladin_inject::{BrowserTarget, InjectExecution, InjectOperation, InjectServiceError};
 use palladin_runtime::{
     BrowserPairingMetadata, CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome,
-    CredentialExecRequest, CredentialOutputPolicy, InvocationSurface, OperationConnection,
-    OperationDescriptor, OperatorOutput, RuntimeError, RuntimeService, SecretStore,
-    open_system_browser,
+    CredentialExecRequest, CredentialOutputPolicy, InvocationSurface, MAX_FOREIGN_BYTES,
+    McpAuditReport, McpCallOutcome, McpCallRequest, McpFailure, McpServers, McpToolsOutcome,
+    OperationConnection, OperationDescriptor, OperatorOutput, PALLADIN_MARK, RuntimeError,
+    RuntimeService, RuntimeSession, SecretStore, open_system_browser,
 };
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
     Tool,
 };
-use rmcp::service::{RequestContext, RoleServer};
+use rmcp::service::{Peer, RequestContext, RoleServer, Service};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -47,8 +51,16 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub use transparent::{ServedTools, serve_entry_stdio};
+
+use crate::unsent::UnsentCalls;
+
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+/// An answer of an MCP server may become text inside this server's JSON, which at most doubles it.
+const MAX_OUTGOING_FRAME_BYTES: usize = 2 * MAX_FOREIGN_BYTES + 64 * 1024;
 const MAX_PARALLEL_REQUESTS: usize = 8;
+/// How long calls in progress may take to leave their audit event when the client is gone.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MAX_PARALLEL_SECRET_OPERATIONS: usize = 1;
 const MAX_BATCH_ITEMS: usize = 32;
 const MAX_PENDING_BATCHES: usize = 8;
@@ -59,7 +71,42 @@ const UNSUPPORTED_VERSION_SENTINEL: &str = "palladin-unsupported-version";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
     ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const GET_EXPOSURE_WARNING: &str = "Note: this secret is now in the Agent's context. On a hosted LLM it may leave your machine. Prefer exec_with_credential or inject_credential when the credential only needs to authenticate another operation.";
-const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.3/mcp-tools.json");
+const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.4/mcp-tools.json");
+
+/// Batched requests by their internal ID: `rmcp` does not know the IDs the client used.
+type BatchCancellations = Arc<Mutex<HashMap<String, CancellationToken>>>;
+
+/// Each look only checks ages; a sign-in is renewed after days.
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
+async fn keep_alive_regularly<F: Future<Output = ()>>(
+    stop: &CancellationToken,
+    keep_alive: impl Fn() -> F,
+) {
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(KEEP_ALIVE_INTERVAL) => keep_alive().await,
+        }
+    }
+}
+
+/// Waits until renewed sign-ins are saved. An interrupt ends the wait and may lose one.
+pub async fn finish_renewals(servers: &McpServers) {
+    let saved = servers.finish_renewals();
+    tokio::pin!(saved);
+    tokio::select! {
+        () = &mut saved => return,
+        () = tokio::time::sleep(Duration::from_secs(2)) => {}
+    }
+    eprintln!(
+        "Note: saving the renewed sign-in of an MCP server; a member must reconnect it if this is interrupted."
+    );
+    tokio::select! {
+        () = saved => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+}
 
 type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'a>>;
 
@@ -120,6 +167,40 @@ pub trait McpApplication: Send + Sync + 'static {
         input: ReportStaleInput,
         cancellation: CancellationToken,
     ) -> ApplicationFuture<'a>;
+
+    fn mcp_servers<'a>(
+        &'a self,
+        _input: McpServersInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::error("MCP servers are unavailable in this runtime.") })
+    }
+
+    fn mcp_tools<'a>(
+        &'a self,
+        _input: McpToolsInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::error("MCP servers are unavailable in this runtime.") })
+    }
+
+    fn mcp_call<'a>(
+        &'a self,
+        _input: McpCallInput,
+        _cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async { ToolOutcome::error("MCP servers are unavailable in this runtime.") })
+    }
+
+    /// Work between requests. Ends soon after `stop`.
+    fn maintain(&self, _stop: CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
+
+    /// What must not be lost when the process ends.
+    fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async {})
+    }
 }
 
 pub struct NativeApplication<S> {
@@ -127,6 +208,8 @@ pub struct NativeApplication<S> {
     hostname: String,
     connection: OperationConnection,
     pairing_host: ApiHost,
+    mcp_servers: McpServers,
+    unsent_mcp_calls: UnsentCalls,
 }
 
 impl<S> NativeApplication<S> {
@@ -142,7 +225,57 @@ impl<S> NativeApplication<S> {
             hostname,
             connection,
             pairing_host,
+            mcp_servers: McpServers::default(),
+            unsent_mcp_calls: UnsentCalls::default(),
         }
+    }
+}
+
+impl<S: SecretStore + Send + Sync + 'static> NativeApplication<S> {
+    async fn open_mcp_session(
+        &self,
+        profile: &str,
+        descriptor: OperationDescriptor,
+        cancellation: &CancellationToken,
+    ) -> Result<RuntimeSession<'_>, RuntimeError> {
+        self.service
+            .open_session_unless_cancelled(
+                Some(profile.trim()),
+                &self.hostname,
+                &self.connection,
+                descriptor,
+                cancellation,
+            )
+            .await
+    }
+
+    async fn keep_mcp_servers_alive(&self) {
+        for profile in self.unsent_mcp_calls.profiles() {
+            let descriptor = OperationDescriptor::McpTools {
+                surface: InvocationSurface::Mcp,
+                server: None,
+                vault: None,
+            };
+            // The next hour tries again.
+            if let Ok(session) = self
+                .open_mcp_session(&profile, descriptor, &CancellationToken::new())
+                .await
+            {
+                let _ = session.keep_mcp_servers_alive(&self.mcp_servers).await;
+            }
+        }
+    }
+
+    async fn send_mcp_audit(&self, profile: String) -> Result<McpAuditReport, RuntimeError> {
+        let descriptor = OperationDescriptor::McpTools {
+            surface: InvocationSurface::Mcp,
+            server: None,
+            vault: None,
+        };
+        self.open_mcp_session(&profile, descriptor, &CancellationToken::new())
+            .await?
+            .report_mcp_activity(&self.mcp_servers)
+            .await
     }
 }
 
@@ -150,6 +283,116 @@ impl<S> McpApplication for NativeApplication<S>
 where
     S: SecretStore + Send + Sync + 'static,
 {
+    fn mcp_servers<'a>(
+        &'a self,
+        input: McpServersInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let descriptor = OperationDescriptor::McpTools {
+                surface: InvocationSurface::Mcp,
+                server: None,
+                vault: None,
+            };
+            let servers = match self
+                .open_mcp_session(&input.profile, descriptor, &cancellation)
+                .await
+            {
+                Ok(session) => session.list_mcp_servers().await,
+                Err(error) => Err(error),
+            };
+            match servers {
+                Ok(servers) => pretty_result(&serde_json::json!({ "servers": servers })),
+                Err(error) => runtime_failure(&error).marked(),
+            }
+        })
+    }
+
+    fn mcp_tools<'a>(
+        &'a self,
+        input: McpToolsInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let descriptor = OperationDescriptor::McpTools {
+                surface: InvocationSurface::Mcp,
+                server: Some(input.server.clone()),
+                vault: input.vault_id.clone(),
+            };
+            let (server, vault) = (&input.server, input.vault_id.as_deref());
+            let tools = match self
+                .open_mcp_session(&input.profile, descriptor, &cancellation)
+                .await
+            {
+                Ok(session) => {
+                    session
+                        .list_mcp_tools(&self.mcp_servers, server, vault, &cancellation)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            // The list may differ from the catalog of the members.
+            self.unsent_mcp_calls.add(input.profile.trim());
+            match tools {
+                // Compact: indentation could make a nested schema many times larger.
+                Ok(McpToolsOutcome::Listed(tools)) => {
+                    ToolOutcome::success(serde_json::json!({ "tools": tools }).to_string())
+                }
+                Ok(McpToolsOutcome::Failed(failure)) => ToolOutcome::mcp_failure(&failure),
+                Err(error) => runtime_failure(&error).marked(),
+            }
+        })
+    }
+
+    fn mcp_call<'a>(
+        &'a self,
+        input: McpCallInput,
+        cancellation: CancellationToken,
+    ) -> ApplicationFuture<'a> {
+        Box::pin(async move {
+            let arguments = Value::Object(input.arguments);
+            let request = McpCallRequest {
+                server: &input.server,
+                vault: input.vault_id.as_deref(),
+                tool: &input.tool,
+                arguments: &arguments,
+            };
+            let descriptor = request.descriptor(InvocationSurface::Mcp);
+            let called = match self
+                .open_mcp_session(&input.profile, descriptor, &cancellation)
+                .await
+            {
+                Ok(session) => {
+                    session
+                        .call_mcp_tool(&self.mcp_servers, request, &cancellation)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            self.unsent_mcp_calls.add(input.profile.trim());
+            match called {
+                Ok(McpCallOutcome::Completed(result)) => ToolOutcome::foreign(result),
+                Ok(McpCallOutcome::Failed(failure)) => ToolOutcome::mcp_failure(&failure),
+                Err(error) => runtime_failure(&error).marked(),
+            }
+        })
+    }
+
+    fn maintain(&self, stop: CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            let send = |profile| self.send_mcp_audit(profile);
+            tokio::join!(
+                self.unsent_mcp_calls.send_regularly(&stop, send),
+                keep_alive_regularly(&stop, || self.keep_mcp_servers_alive()),
+            );
+            self.unsent_mcp_calls.send(send).await;
+        })
+    }
+
+    fn finish(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(finish_renewals(&self.mcp_servers))
+    }
+
     fn list_browser_sessions<'a>(
         &'a self,
         _input: BrowserSessionsInput,
@@ -317,6 +560,12 @@ where
                             Ok(selected) => selected,
                             Err(error) => return ToolOutcome::error(error.to_string()),
                         };
+                        if let ResolvedField::Value { label, value, .. } = &selected
+                            && !OPEN_FIELDS.contains(&label.as_str())
+                        {
+                            self.mcp_servers
+                                .protect_released_secret(value.expose_secret());
+                        }
                         match selected {
                             ResolvedField::Value {
                                 label: field,
@@ -343,6 +592,13 @@ where
                             }),
                         }
                     } else {
+                        let Ok(parsed) = parse_secret(credential.expose_for_authorized_operation())
+                        else {
+                            return ToolOutcome::error("The credential payload is invalid.");
+                        };
+                        for secret in released_secrets(&parsed) {
+                            self.mcp_servers.protect_released_secret(secret);
+                        }
                         let unix_seconds =
                             u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp())
                                 .unwrap_or(0);
@@ -603,6 +859,28 @@ where
     }
 }
 
+/// Identify an account or a place. A model may need them in the arguments of an MCP tool.
+const OPEN_FIELDS: [&str; 4] = ["username", "url", "notes", "label"];
+
+/// What `get_credential` just gave to the model and no MCP server may get from it.
+fn released_secrets(secret: &ParsedSecret) -> Vec<&str> {
+    let fields = secret
+        .fields
+        .iter()
+        .filter(|(name, _)| !OPEN_FIELDS.contains(&name.as_str()))
+        .map(|(_, value)| value);
+    let custom = secret
+        .custom_fields
+        .iter()
+        .filter(|field| field.field_type != CustomFieldType::Totp)
+        .map(|field| &field.value);
+    std::iter::once(&secret.password)
+        .chain(fields)
+        .chain(custom)
+        .map(ExposeSecret::expose_secret)
+        .collect()
+}
+
 #[derive(Clone)]
 pub struct PalladinMcpServer<A: McpApplication> {
     application: Arc<A>,
@@ -610,8 +888,10 @@ pub struct PalladinMcpServer<A: McpApplication> {
     authorized_profile: Option<palladin_core::profiles::ProfileName>,
     global_limit: Arc<Semaphore>,
     secret_limit: Arc<Semaphore>,
-    batch_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    batch_cancellations: BatchCancellations,
     next_internal_request_id: Arc<AtomicU64>,
+    /// Ends the running tools with the process.
+    stopping: CancellationToken,
 }
 
 impl<A: McpApplication> PalladinMcpServer<A> {
@@ -624,6 +904,7 @@ impl<A: McpApplication> PalladinMcpServer<A> {
             secret_limit: Arc::new(Semaphore::new(MAX_PARALLEL_SECRET_OPERATIONS)),
             batch_cancellations: Arc::new(Mutex::new(HashMap::new())),
             next_internal_request_id: Arc::new(AtomicU64::new(0)),
+            stopping: CancellationToken::new(),
         })
     }
 
@@ -661,16 +942,8 @@ impl<A: McpApplication> PalladinMcpServer<A> {
                 None,
             ));
         }
-        let cancellation = serde_json::to_value(&context.id)
-            .ok()
-            .and_then(|id| request_id_key(&id).ok())
-            .and_then(|id| {
-                self.batch_cancellations
-                    .lock()
-                    .ok()
-                    .and_then(|tokens| tokens.get(&id).cloned())
-            })
-            .unwrap_or_else(|| context.ct.clone());
+        let request_ended = request_cancellation(&self.batch_cancellations, &context);
+        let cancellation = either(request_ended, &self.stopping);
         let outcome = match request.name.as_ref() {
             "list_browser_sessions" => {
                 let input = parse_input::<BrowserSessionsInput>(arguments)?;
@@ -724,6 +997,24 @@ impl<A: McpApplication> PalladinMcpServer<A> {
                     McpError::internal_error("Another credential operation is in progress", None)
                 })?;
                 self.application.inject(input, cancellation).await
+            }
+            "mcp_servers" => {
+                let input = parse_input::<McpServersInput>(arguments)?;
+                validate_profile(&input.profile)?;
+                self.application.mcp_servers(input, cancellation).await
+            }
+            "mcp_tools" => {
+                let input = parse_input::<McpToolsInput>(arguments)?;
+                validate_mcp_server(&input.profile, &input.server, input.vault_id.as_deref())?;
+                self.application.mcp_tools(input, cancellation).await
+            }
+            "mcp_call" => {
+                let input = parse_input::<McpCallInput>(arguments)?;
+                validate_mcp_server(&input.profile, &input.server, input.vault_id.as_deref())?;
+                if !valid_required(&input.tool, 128) {
+                    return Err(McpError::invalid_params("tool is invalid", None));
+                }
+                self.application.mcp_call(input, cancellation).await
             }
             "report_credential_stale" => {
                 let input = parse_input::<ReportStaleInput>(arguments)?;
@@ -785,14 +1076,18 @@ impl<A: McpApplication> ServerHandler for PalladinMcpServer<A> {
     }
 }
 
+/// Serves until the client closes the connection or `stop` is cancelled. Running tools are then
+/// cancelled, and renewed sign-ins are saved before this returns.
 pub async fn serve_stdio<A: McpApplication>(
     server: PalladinMcpServer<A>,
+    stop: CancellationToken,
 ) -> Result<(), McpServeError> {
-    serve_io(server, tokio::io::stdin(), tokio::io::stdout()).await
+    serve_until(server, stop, tokio::io::stdin(), tokio::io::stdout()).await
 }
 
-async fn serve_io<A, R, W>(
+async fn serve_until<A, R, W>(
     server: PalladinMcpServer<A>,
+    stop: CancellationToken,
     reader: R,
     writer: W,
 ) -> Result<(), McpServeError>
@@ -801,10 +1096,46 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let state = Arc::new(Mutex::new(ProtocolBridgeState::new(
+    let state = ProtocolBridgeState::new(
         server.batch_cancellations.clone(),
         server.next_internal_request_id.clone(),
-    )));
+    );
+    let application = Arc::clone(&server.application);
+    let (stopping, running) = (server.stopping.clone(), Arc::clone(&server.global_limit));
+    let maintained = CancellationToken::new();
+    let maintenance = {
+        let maintained = maintained.clone();
+        let application = Arc::clone(&application);
+        tokio::spawn(async move { application.maintain(maintained).await })
+    };
+    let served = tokio::select! {
+        served = serve_bridged(server, state, reader, writer, |_| {}) => served,
+        () = stop.cancelled() => Ok(()),
+    };
+    stopping.cancel();
+    // Every permit back means that no tool runs. Only then are all audit events written.
+    let parallel = u32::try_from(MAX_PARALLEL_REQUESTS).unwrap_or(u32::MAX);
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, running.acquire_many(parallel)).await;
+    maintained.cancel();
+    let _ = tokio::time::timeout(SHUTDOWN_GRACE, maintenance).await;
+    application.finish().await;
+    served
+}
+
+/// `ready` gets the client once the connection is initialized.
+async fn serve_bridged<S, R, W>(
+    server: S,
+    state: ProtocolBridgeState,
+    reader: R,
+    writer: W,
+    ready: impl FnOnce(Peer<RoleServer>),
+) -> Result<(), McpServeError>
+where
+    S: Service<RoleServer>,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let state = Arc::new(Mutex::new(state));
     let (ready_batch_sender, ready_batch_receiver) = mpsc::channel(MAX_PENDING_BATCHES);
     let (normalized_reader, normalized_writer) = tokio::io::duplex(64 * 1024);
     let (server_output_reader, server_output_writer) = tokio::io::duplex(64 * 1024);
@@ -831,12 +1162,30 @@ where
             return Err(McpServeError::Initialization);
         }
     };
-    service
-        .waiting()
-        .await
-        .map_err(|_| McpServeError::Transport)?;
+    ready(service.peer().clone());
+    let closed = service.waiting();
+    tokio::pin!(closed);
+    let mut written = None;
+    tokio::select! {
+        served = &mut closed => {
+            served.map_err(|_| McpServeError::Transport)?;
+        }
+        // `rmcp` would go on without a way to answer. The client has to see the end instead.
+        ended = &mut output_bridge => {
+            let ended = matches!(ended, Ok(Ok(())));
+            if !ended {
+                input_bridge.abort();
+                return Err(McpServeError::Transport);
+            }
+            written = Some(());
+            closed.await.map_err(|_| McpServeError::Transport)?;
+        }
+    }
     finish_bridge(&mut input_bridge).await?;
-    finish_bridge(&mut output_bridge).await
+    match written {
+        Some(()) => Ok(()),
+        None => finish_bridge(&mut output_bridge).await,
+    }
 }
 
 async fn finish_bridge(
@@ -908,7 +1257,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut reader = BufReader::new(BoundedLineReader::new(reader, MAX_FRAME_BYTES));
+    let mut reader = BufReader::new(BoundedLineReader::new(reader, MAX_OUTGOING_FRAME_BYTES));
     let mut line = Vec::new();
     let mut server_output_closed = false;
     let mut ready_batches_closed = false;
@@ -962,7 +1311,7 @@ struct ProtocolBridgeState {
     request_batches: HashMap<String, TrackedBatchRequest>,
     external_batch_requests: HashMap<String, String>,
     pending_batches: HashMap<u64, PendingBatch>,
-    batch_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+    batch_cancellations: BatchCancellations,
 }
 
 impl Default for ProtocolBridgeState {
@@ -976,7 +1325,7 @@ impl Default for ProtocolBridgeState {
 
 impl ProtocolBridgeState {
     fn new(
-        batch_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
+        batch_cancellations: BatchCancellations,
         next_internal_request_id: Arc<AtomicU64>,
     ) -> Self {
         Self {
@@ -1263,6 +1612,32 @@ fn complete_batch_item(
     (!batch.responses.is_empty()).then_some(Value::Array(batch.responses))
 }
 
+/// Ends with the client's request or with this process.
+fn either(request: CancellationToken, stopping: &CancellationToken) -> CancellationToken {
+    let both = stopping.child_token();
+    let cancelled = both.clone();
+    let finished = both.clone().drop_guard();
+    tokio::spawn(async move {
+        let _finished = finished;
+        tokio::select! {
+            () = request.cancelled() => {}
+            () = cancelled.cancelled() => {}
+        }
+    });
+    both
+}
+
+fn request_cancellation(
+    batches: &BatchCancellations,
+    context: &RequestContext<RoleServer>,
+) -> CancellationToken {
+    serde_json::to_value(&context.id)
+        .ok()
+        .and_then(|id| request_id_key(&id).ok())
+        .and_then(|id| batches.lock().ok()?.get(&id).cloned())
+        .unwrap_or_else(|| context.ct.clone())
+}
+
 fn request_id_key(id: &Value) -> io::Result<String> {
     if !id.is_string() && id.as_i64().is_none() {
         return Err(invalid_frame("JSON-RPC request ID is invalid"));
@@ -1422,8 +1797,8 @@ fn load_tools() -> Result<Vec<Tool>, ContractError> {
     let contract: ContractFile =
         serde_json::from_str(CONTRACT_JSON).map_err(|_| ContractError::Invalid)?;
     if contract.contract != "palladin-agent-mcp-tools"
-        || contract.version != "2.3.0"
-        || contract.status != "frozen"
+        || contract.version != "2.4.0"
+        || contract.status != "draft"
         || contract.server.name != "Palladin Agents"
         || contract.server.title != "Palladin Agent Runtime"
         || contract
@@ -1448,6 +1823,9 @@ fn load_tools() -> Result<Vec<Tool>, ContractError> {
         ("inject_credential", Some("Inject")),
         ("report_credential_stale", None),
         ("list_browser_sessions", None),
+        ("mcp_servers", None),
+        ("mcp_tools", None),
+        ("mcp_call", None),
     ];
     if contract.tools.len() != expected.len()
         || !contract.tools.iter().zip(expected).all(|(tool, expected)| {
@@ -1481,6 +1859,22 @@ fn validate_profile(profile: &str) -> Result<(), McpError> {
     palladin_core::profiles::ProfileName::parse(profile.trim())
         .map(|_| ())
         .map_err(|_| McpError::invalid_params("profile must be a valid local Agent alias", None))
+}
+
+fn validate_mcp_server(
+    profile: &str,
+    server: &str,
+    vault_id: Option<&str>,
+) -> Result<(), McpError> {
+    validate_profile(profile)?;
+    if valid_required(server, 256) && vault_id.is_none_or(|vault| valid_required(vault, 64)) {
+        Ok(())
+    } else {
+        Err(McpError::invalid_params(
+            "server or vaultId is invalid",
+            None,
+        ))
+    }
 }
 
 fn validate_pair_agent(input: &PairAgentInput) -> Result<(), McpError> {
@@ -1768,6 +2162,31 @@ const fn stale_reason_code_name(code: StaleReasonCode) -> &'static str {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpServersInput {
+    pub profile: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpToolsInput {
+    pub profile: String,
+    pub server: String,
+    pub vault_id: Option<String>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct McpCallInput {
+    pub profile: String,
+    pub server: String,
+    pub vault_id: Option<String>,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Map<String, Value>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ReportStaleInput {
     pub profile: String,
     pub vault_id: String,
@@ -1829,6 +2248,8 @@ fn wait_options(
 pub struct ToolOutcome {
     text: String,
     is_error: bool,
+    /// The result of another MCP server instead of `text`.
+    foreign: Option<CallToolResult>,
 }
 
 impl ToolOutcome {
@@ -1837,6 +2258,7 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: false,
+            foreign: None,
         }
     }
 
@@ -1845,10 +2267,36 @@ impl ToolOutcome {
         Self {
             text: text.into(),
             is_error: true,
+            foreign: None,
         }
     }
 
+    /// Passes the result on, as text when it holds content that this server cannot represent.
+    fn foreign(result: Value) -> Self {
+        let is_error = result["isError"] == true;
+        let text = result.to_string();
+        let foreign = serde_json::from_value::<CallToolResult>(result).ok();
+        Self {
+            text,
+            is_error,
+            foreign,
+        }
+    }
+
+    /// Shows that Palladin wrote this. The runtime removes the mark from foreign text.
+    fn marked(mut self) -> Self {
+        self.text = format!("{PALLADIN_MARK} {}", self.text);
+        self
+    }
+
+    fn mcp_failure(failure: &McpFailure) -> Self {
+        Self::error(format!("{} ({})", failure.message, failure.code)).marked()
+    }
+
     fn into_mcp(self) -> CallToolResult {
+        if let Some(foreign) = self.foreign {
+            return foreign;
+        }
         let mut result = CallToolResult::default();
         result.content = vec![ContentBlock::text(self.text)];
         result.is_error = self.is_error.then_some(true);
@@ -1875,11 +2323,17 @@ fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
         }
         RuntimeError::WaitCancelled => "Credential request was cancelled.",
         RuntimeError::UnsupportedEntryType => UNSUPPORTED_ENTRY_TYPE,
+        RuntimeError::McpServerNotFound
+        | RuntimeError::AmbiguousMcpServer(_)
+        | RuntimeError::McpVaultNeedsEntryId => return ToolOutcome::error(error.to_string()),
         RuntimeError::Api(ApiError::ReasonRequired) => {
             "A reason is required to request this credential."
         }
         RuntimeError::Api(ApiError::Transport) => "Palladin API is unreachable.",
         RuntimeError::Api(ApiError::Http(429)) => "Palladin API rate limit was reached.",
+        RuntimeError::Api(ApiError::McpCallOnly) => {
+            "mcp-call-only: this Entry is an MCP server. Its credential is never released; call its tools with palladin mcp call."
+        }
         _ => "Palladin could not complete the request.",
     };
     ToolOutcome::error(message)
