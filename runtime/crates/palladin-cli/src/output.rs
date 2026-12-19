@@ -285,6 +285,11 @@ pub fn render_search_human(result: &EntrySearchResult) -> RenderedOutput {
                 safe_terminal_text(&item.label),
                 shorten_identifier(&item.vault_id)
             ));
+            if item.unsupported_entry_type {
+                output.stdout_line(
+                    "  Unsupported entry type; update with: npm install --global @palladin/cli",
+                );
+            }
             if let Some(domain) = &item.url_domain {
                 output.stdout_line(format_args!("  domain: {}", safe_terminal_text(domain)));
             }

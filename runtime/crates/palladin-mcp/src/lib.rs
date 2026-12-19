@@ -2319,6 +2319,8 @@ fn pretty_result(value: &impl Serialize) -> ToolOutcome {
     }
 }
 
+const UNSUPPORTED_ENTRY_TYPE: &str = "This Palladin version does not support this entry type. Ask the user to update it (npm installation: `npm install --global @palladin/cli`) and to restart this MCP server.";
+
 fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
     let message = match error {
         RuntimeError::ProfileNotFound => {
@@ -2328,6 +2330,7 @@ fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
             "The selected profile configuration is invalid or incomplete. Verify its status before using it; do not fall back to another profile."
         }
         RuntimeError::WaitCancelled => "Credential request was cancelled.",
+        RuntimeError::UnsupportedEntryType => UNSUPPORTED_ENTRY_TYPE,
         RuntimeError::McpServerNotFound
         | RuntimeError::AmbiguousMcpServer(_)
         | RuntimeError::McpVaultNeedsEntryId => return ToolOutcome::error(error.to_string()),
@@ -2352,6 +2355,7 @@ fn exec_failure(error: &RuntimeError) -> ToolOutcome {
     }
     let message = match error {
         RuntimeError::WaitCancelled => "Credential execution was cancelled.",
+        RuntimeError::UnsupportedEntryType => UNSUPPORTED_ENTRY_TYPE,
         RuntimeError::MissingExecCommand => "No command was provided for this non-Script entry.",
         RuntimeError::CommandProvidedForScript => {
             "This is a Script entry - omit command to run its stored script."

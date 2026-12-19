@@ -33,6 +33,9 @@ pub(crate) async fn discover_browser_sessions(
     use futures_util::stream::{self, StreamExt};
     let paths = palladin_browser_bridge::routing::browser_socket_paths(root)
         .map_err(|_| NativeBrowserError::Unavailable)?;
+    if paths.is_empty() && !browser_socket_fits(root) {
+        return Err(NativeBrowserError::SocketPathTooLong);
+    }
     let mut report = palladin_browser_bridge::discovery::BrowserDiscovery::default();
     let mut candidates = Vec::new();
     for path in paths {
@@ -509,9 +512,9 @@ async fn browser_connections(
     use palladin_browser_bridge::routing::{browser_socket_paths, select_browser_socket};
 
     let paths = match browser_session {
-        Some(id) => vec![
-            select_browser_socket(root, Some(id)).map_err(|_| NativeBrowserError::Unavailable)?,
-        ],
+        Some(id) => {
+            vec![select_browser_socket(root, Some(id)).map_err(|_| no_browser_connection(root))?]
+        }
         None => browser_socket_paths(root).map_err(|_| NativeBrowserError::Unavailable)?,
     };
     let mut connected = Vec::new();
@@ -526,9 +529,23 @@ async fn browser_connections(
     // Keep the connection used for discovery. A second connect would introduce
     // a host-replacement race and needlessly consume another listener slot.
     if connected.is_empty() {
-        return Err(NativeBrowserError::Unavailable);
+        return Err(no_browser_connection(root));
     }
     Ok(connected)
+}
+
+/// A browser host cannot publish its socket below an overlong root, so retrying never helps.
+fn no_browser_connection(root: &Path) -> NativeBrowserError {
+    if browser_socket_fits(root) {
+        NativeBrowserError::Unavailable
+    } else {
+        NativeBrowserError::SocketPathTooLong
+    }
+}
+
+fn browser_socket_fits(root: &Path) -> bool {
+    let socket = palladin_browser_bridge::routing::session_socket_path(root, "");
+    std::os::unix::net::SocketAddr::from_pathname(socket).is_ok()
 }
 
 /// `None` means no process listens here: a crashed host leaves its socket behind.
@@ -683,6 +700,10 @@ pub enum NativeBrowserError {
     ReconnectTimeout,
     #[error("the authenticated Palladin browser extension is unavailable")]
     Unavailable,
+    #[error(
+        "the Palladin data directory path is too long for a local browser socket; use an account with a shorter home directory path"
+    )]
+    SocketPathTooLong,
     #[error("the authenticated browser message is invalid")]
     InvalidMessage,
     #[error("the local browser host socket is unsafe")]
@@ -698,6 +719,10 @@ pub enum NativeBrowserError {
     #[error(transparent)]
     Secure(#[from] palladin_browser_bridge::secure_transport::SecureTransportError),
 }
+
+#[cfg(test)]
+#[path = "transport/test_socket_root.rs"]
+mod test_socket_root;
 
 #[cfg(test)]
 #[path = "transport/reconnect_tests.rs"]

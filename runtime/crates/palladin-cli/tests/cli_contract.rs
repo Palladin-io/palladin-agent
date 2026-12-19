@@ -606,6 +606,7 @@ fn frozen_command_outputs_cover_every_ported_public_surface() {
             entry_id: "entry-1234567890abcdef".to_owned(),
             vault_id: "vault-1234567890abcdef".to_owned(),
             label: "Fixture\nEntry".to_owned(),
+            unsupported_entry_type: false,
             url_domain: Some("example.test".to_owned()),
             description: Some("metadata\u{202e}spoof".to_owned()),
             agent_fields: vec![AgentVisibleField {
@@ -709,6 +710,7 @@ fn search_human_output_names_the_sign_in_provider_and_its_entry() {
         entry_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa".to_owned(),
         vault_id: "11111111-1111-4111-8111-111111111111".to_owned(),
         label: "Service".to_owned(),
+        unsupported_entry_type: false,
         url_domain: Some("app.example.test".to_owned()),
         description: None,
         agent_fields: Vec::new(),
