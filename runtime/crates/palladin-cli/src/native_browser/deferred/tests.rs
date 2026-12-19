@@ -105,6 +105,7 @@ async fn run_deferred_cases(cases: &[&'static str], action: &'static str) {
         let host = tokio::spawn(async move {
             let prepare = OwnedPrepareRequest {
                 capture_mode: false,
+                passkey_mode: false,
                 protocol: INJECT_PROVIDER_PROTOCOL.into(),
                 message_type: "prepare".into(),
                 nonce: "a".repeat(32),

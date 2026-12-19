@@ -104,6 +104,8 @@ pub enum InjectExecution {
         outcome: &'static str,
     },
     NotGranted(CredentialAccess),
+    /// A passkey Entry: one armed sign-in in the target tab.
+    Passkey(PasskeyExecution),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,12 +146,29 @@ where
     S: SecretStore + Sync,
     H: FnMut(HeartbeatInfo),
 {
+    inject_with_passkey_notice(service, operation, cancellation, heartbeat, || {}).await
+}
+
+/// [`inject`], where a passkey Entry arms one sign-in in the target tab and `armed` runs once the
+/// extension waits for the page's request, so the caller can tell the Agent to click the site's
+/// passkey button. Other Entry types never call it.
+pub async fn inject_with_passkey_notice<S, H>(
+    service: &RuntimeService<S>,
+    operation: InjectOperation<'_>,
+    cancellation: &CancellationToken,
+    heartbeat: H,
+    armed: impl FnOnce(),
+) -> Result<InjectExecution, InjectServiceError>
+where
+    S: SecretStore + Sync,
+    H: FnMut(HeartbeatInfo),
+{
     if operation.provider.as_str() != "extension" {
         return Err(InjectServiceError::UnsupportedProvider);
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (service, operation, cancellation, heartbeat);
+        let _ = (service, operation, cancellation, heartbeat, armed);
         Err(InjectServiceError::UnsupportedPlatform)
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -165,7 +184,7 @@ where
             }
             validate_https_page_url(target.page_url).map_err(InjectServiceError::Injection)?;
         }
-        inject_extension(service, operation, cancellation, heartbeat).await
+        inject_extension(service, operation, cancellation, heartbeat, armed).await
     }
 }
 
@@ -175,6 +194,7 @@ async fn inject_extension<S, H>(
     operation: InjectOperation<'_>,
     cancellation: &CancellationToken,
     heartbeat: H,
+    armed: impl FnOnce(),
 ) -> Result<InjectExecution, InjectServiceError>
 where
     S: SecretStore + Sync,
@@ -215,6 +235,24 @@ where
             descriptor,
         )
         .await?;
+    if operation.submission_id.is_none()
+        && let Some(rp_id) = session
+            .discovered_passkey_rp_id(operation.vault_id, operation.entry_id, operation.reason)
+            .await?
+    {
+        return passkey_flow(
+            service,
+            &session,
+            &authorization,
+            &operation,
+            &rp_id,
+            cancellation,
+            heartbeat,
+            armed,
+        )
+        .await
+        .map(InjectExecution::Passkey);
+    }
     let delivered = match operation.submission_id {
         Some(submission_id) => {
             let _ = heartbeat;
@@ -936,6 +974,10 @@ pub enum InjectServiceError {
         "the trusted browser provider reported a stale Form Discovery Map, but cache invalidation or refresh failed: {0}"
     )]
     StaleMapRefresh(RuntimeError),
+    #[error(
+        "the page is not on the passkey's site ({0}); open the site's sign-in page in the target tab"
+    )]
+    PasskeySiteMismatch(String),
     #[error(transparent)]
     Runtime(#[from] RuntimeError),
     #[error(transparent)]
@@ -1141,3 +1183,158 @@ mod tests {
 #[cfg(test)]
 #[path = "totp_tests.rs"]
 mod totp_tests;
+
+/// How one armed passkey sign-in ended. `Ended` and `NotGranted` never spent a Grant use.
+#[derive(Debug)]
+pub enum PasskeyExecution {
+    Signed,
+    /// The page made no matching request in time, or the tab navigated, closed or changed.
+    Ended(&'static str),
+    /// The page asked for another credential than the Grant's passkey; it got a refusal.
+    CredentialNotAllowed,
+    NotGranted(CredentialAccess),
+}
+
+impl PasskeyExecution {
+    #[must_use]
+    pub const fn outcome(&self) -> &'static str {
+        match self {
+            Self::Signed => "signed-in",
+            Self::Ended(outcome) => outcome,
+            Self::CredentialNotAllowed => "credential-not-allowed",
+            Self::NotGranted(_) => "not-granted",
+        }
+    }
+}
+
+/// Arms the Agent's tab for one passkey sign-in and signs the first matching page request
+/// with the Grant's passkey. The Grant is used only once a request arrived; the private key
+/// stays in palladin-crypto and only the assertion reaches the browser.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+async fn passkey_flow<S, H>(
+    service: &RuntimeService<S>,
+    session: &palladin_runtime::RuntimeSession<'_>,
+    authorization: &palladin_runtime::BrowserHostAuthorization,
+    operation: &InjectOperation<'_>,
+    rp_id: &str,
+    cancellation: &CancellationToken,
+    heartbeat: H,
+    armed: impl FnOnce(),
+) -> Result<PasskeyExecution, InjectServiceError>
+where
+    S: SecretStore + Sync,
+    H: FnMut(HeartbeatInfo),
+{
+    {
+        use palladin_browser_bridge::passkey::{Assertion, PasskeyAnswer, PasskeyArm};
+        use palladin_runtime::passkey::sign_for_page;
+
+        let mut random = [0_u8; 32];
+        getrandom::fill(&mut random).map_err(|_| InjectServiceError::Randomness)?;
+        let nonce = hex::encode(random);
+        let transaction_id = hex::encode(&random[..16]);
+        let lifecycle = service.browser_host_lifecycle_guard_within(
+            authorization.lifecycle_token(),
+            OPERATION_TIMEOUT,
+        )?;
+        let (mut extension, prepared) = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(InjectServiceError::Cancelled),
+            result = ExtensionClient::connect_prepared_passkey(service.repository().root(),
+                authorization.identity(), &nonce, operation.target) => result.map_err(InjectServiceError::Transport)?,
+        };
+        drop(lifecycle);
+        if let Some(error) = preparation_failure(&prepared.outcome, false) {
+            return Err(error);
+        }
+        let page_url = prepared
+            .current_url
+            .as_deref()
+            .ok_or(InjectServiceError::InvalidPage)?;
+        if !palladin_runtime::passkey::page_within_rp_id(page_url, rp_id) {
+            return Err(InjectServiceError::PasskeySiteMismatch(rp_id.to_owned()));
+        }
+        let arm = PasskeyArm::new(&transaction_id, rp_id);
+        let page = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => return Err(InjectServiceError::Cancelled),
+            result = extension.passkey_arm(&arm, armed) => result.map_err(InjectServiceError::Transport)?,
+        };
+        let Some(page) = page.request else {
+            return Ok(PasskeyExecution::Ended(match page.outcome.as_str() {
+                "timeout" => "timeout",
+                "navigated" => "navigated",
+                _ => "provider-unavailable",
+            }));
+        };
+        let delivered = match session
+            .deliver_passkey_for_inject(
+                CredentialDeliveryRequest {
+                    vault_id: operation.vault_id,
+                    entry_id: operation.entry_id,
+                    reason: operation.reason,
+                    wait: operation.wait,
+                },
+                cancellation,
+                heartbeat,
+            )
+            .await
+        {
+            Ok(palladin_runtime::PasskeyDelivery::Granted(delivered)) => delivered,
+            Ok(palladin_runtime::PasskeyDelivery::NotGranted(access)) => {
+                refuse_passkey(&mut extension, &transaction_id, &page.request_id).await;
+                return Ok(PasskeyExecution::NotGranted(access));
+            }
+            Err(error) => {
+                refuse_passkey(&mut extension, &transaction_id, &page.request_id).await;
+                return Err(error.into());
+            }
+        };
+        let signed = match sign_for_page(
+            delivered.passkey(),
+            &page.origin,
+            &page.rp_id,
+            &page.client_data_json,
+        ) {
+            Ok(signed) => signed,
+            Err(_) => {
+                refuse_passkey(&mut extension, &transaction_id, &page.request_id).await;
+                return Err(InjectServiceError::PasskeySiteMismatch(rp_id.to_owned()));
+            }
+        };
+        if !page.allow_credentials.is_empty()
+            && !page.allow_credentials.contains(&signed.credential_id)
+        {
+            refuse_passkey(&mut extension, &transaction_id, &page.request_id).await;
+            return Ok(PasskeyExecution::CredentialNotAllowed);
+        }
+        let answer = PasskeyAnswer::new(
+            &transaction_id,
+            &page.request_id,
+            Some(Assertion {
+                credential_id: signed.credential_id,
+                authenticator_data: signed.authenticator_data,
+                signature: signed.signature,
+                user_handle: signed.user_handle,
+            }),
+        );
+        let answered = extension
+            .passkey_answer(&answer)
+            .await
+            .map_err(InjectServiceError::Transport)?;
+        if answered.outcome == "delivered" {
+            Ok(PasskeyExecution::Signed)
+        } else {
+            Ok(PasskeyExecution::Ended("rejected"))
+        }
+    }
+}
+
+/// Ends the page's call without a credential and without the browser's own prompt.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+async fn refuse_passkey(extension: &mut ExtensionClient, transaction_id: &str, request_id: &str) {
+    let answer =
+        palladin_browser_bridge::passkey::PasskeyAnswer::new(transaction_id, request_id, None);
+    let _ = extension.passkey_answer(&answer).await;
+}

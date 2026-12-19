@@ -51,6 +51,12 @@ pub enum Commands {
     /// Run a command with a credential in a sanitized child environment.
     Exec(ExecArgs),
     /// Inject a granted credential into an authenticated browser provider session.
+    ///
+    /// For a passkey Entry, first prepare the page as for any Inject: close cookie or consent
+    /// dialogs and find the site's passkey sign-in button. The command then arms the target tab
+    /// and waits up to 2 minutes: click that button in the same tab and Palladin signs the
+    /// site's request in its own process. Navigation ends the attempt; a Grant use is spent only
+    /// once the page sent a matching request.
     Inject(Box<InjectArgs>),
     /// Install and manage the authenticated Chrome Native Messaging host.
     Browser {

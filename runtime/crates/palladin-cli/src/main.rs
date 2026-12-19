@@ -2053,7 +2053,7 @@ async fn inject(
         Err(error) => return fail(&error.to_string()),
     };
     let cancellation = signal_cancellation_token();
-    let outcome = palladin_inject::inject(
+    let outcome = palladin_inject::inject_with_passkey_notice(
         service,
         InjectOperation {
             surface: InvocationSurface::Cli,
@@ -2082,9 +2082,28 @@ async fn inject(
                 eprint!("{line}");
             }
         },
+        || {
+            eprintln!(
+                "Passkey sign-in armed: click the site's passkey sign-in button in the target tab within 2 minutes."
+            );
+        },
     )
     .await;
     match outcome {
+        Ok(InjectExecution::Passkey(palladin_inject::PasskeyExecution::Signed)) => {
+            eprintln!("Signed in with the passkey; no key or signature was printed.");
+            ExitCode::SUCCESS
+        }
+        Ok(InjectExecution::Passkey(palladin_inject::PasskeyExecution::NotGranted(access))) => {
+            if let Some(message) = access_message(&access, CredentialMethod::Inject) {
+                eprintln!("Error: {}", safe_terminal_text(&message));
+            }
+            ExitCode::from(exit_code_for_access(&access))
+        }
+        Ok(InjectExecution::Passkey(execution)) => fail(&format!(
+            "the passkey sign-in ended without a signature (outcome={})",
+            execution.outcome()
+        )),
         Ok(InjectExecution::Injected {
             provider,
             candidate_recording_failed,

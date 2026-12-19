@@ -12,6 +12,7 @@ mod integrity;
 mod local_cache;
 mod mcp;
 mod mcp_audit;
+pub mod passkey;
 mod submission;
 pub mod version_policy;
 
@@ -69,15 +70,16 @@ use palladin_crypto::{
     AGENT_ED25519_SIGNING_KEY_VERSION, AGENT_SIGNING_KEY_KIND, AgentEncryptionKeys,
     AgentEntrySubmission, AgentIdentityBinding, AgentSigningIdentity, AgentSigningKeyPins,
     BrowserPairingContext, BrowserPairingEnvelope, CredentialEnvelopeContext, DecryptedCredential,
-    Ed25519Identity, EncodedSuitePayload, EncryptedReasonContext, EncryptionIdentity,
-    EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope,
+    DecryptedPasskey, Ed25519Identity, EncodedSuitePayload, EncryptedReasonContext,
+    EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope,
     ExpectedScriptExecutionPackageContext, FullCredentialEnvelopeContext,
     FullScriptMemberSecretContext, HybridSigningIdentity, PinnedSigningKey, PinnedVaultTrust,
     RecipientKeyKind, SIGNATURE_SUITE_ED25519_V1, SecretBytes, SigningKeyPublication,
     VAULT_SIGNING_KEY_KIND, VaultManifestV2, VaultSigningKeyChainItem, WrapperContext,
     WrapperPurpose, X25519Identity, XChaChaVaultSuite, browser_pairing_agent_key_identifier,
     decode_base64url, decrypt_credential, decrypt_full_credential,
-    decrypt_full_script_member_secret, encode_script_execution_parameters, key_fingerprint,
+    decrypt_full_passkey_credential_at, decrypt_full_script_member_secret,
+    decrypt_passkey_credential_at, encode_script_execution_parameters, key_fingerprint,
     manifest_signing_key_pin, open_browser_pairing_credential, open_script_execution_package,
     pin_signing_key, verify_agent_wrapped_vault_key_producer, verify_current_manifest,
     verify_hybrid_profile_binding, verify_profile_binding,
@@ -5711,6 +5713,38 @@ impl RuntimeSession<'_> {
             .await
     }
 
+    /// The rpId of a passkey Entry from the signed discovery index, to arm a sign-in before any
+    /// Grant use is spent; `None` when the Entry is not a known passkey. Like the unsupported
+    /// type check, an unindexed Entry syncs only for a new request with a reason, and a failed
+    /// sync falls back to the ordinary Inject path. Signing checks the rpId bound in the Grant.
+    pub async fn discovered_passkey_rp_id(
+        &self,
+        vault_id: &str,
+        entry_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Option<String>, RuntimeError> {
+        self.ensure_operation(RuntimeOperation::InjectCredential)?;
+        if self.ensure_discovery_cache_loaded().await.is_err() {
+            return Ok(None);
+        }
+        let indexed = self
+            .discovery
+            .lock()
+            .await
+            .entry_type(vault_id, entry_id)
+            .is_some();
+        if !indexed && reason.is_some_and(|reason| !reason.trim().is_empty()) {
+            let _ = self.sync_discovery_index(false).await;
+            self.ensure_authorized()?;
+        }
+        Ok(self
+            .discovery
+            .lock()
+            .await
+            .passkey_rp_id(vault_id, entry_id)
+            .map(str::to_owned))
+    }
+
     pub async fn authenticated_inject_username(
         &self,
         vault_id: &str,
@@ -6203,122 +6237,25 @@ impl RuntimeSession<'_> {
     where
         H: FnMut(HeartbeatInfo),
     {
-        self.ensure_authorized()?;
-        let operation_cancellation = self.operation_cancellation(cancellation)?;
-        let cancellation = operation_cancellation.token();
-        self.refuse_unsupported_entry_type(request, cancellation)
-            .await?;
-        let prepared = self.credential_options(request, method).await?;
-        let options = &prepared.options;
-        let initial = tokio::select! {
-            biased;
-            () = cancellation.cancelled() => {
-                self.ensure_authorized()?;
-                return Err(RuntimeError::WaitCancelled);
-            }
-            result = self.api.get_credential(request.vault_id, request.entry_id, options) => result?,
+        let granted = match self
+            .await_granted_credential(request, method, cancellation, heartbeat)
+            .await?
+        {
+            Ok(granted) => granted,
+            Err(access) => return Ok(CredentialDelivery::NotGranted(access)),
         };
-        self.ensure_authorized()?;
-        let hints = match &initial {
-            CredentialAccess::Pending {
-                poll_interval_ms,
-                max_wait_ms,
-                ..
-            } => WaitHints {
-                poll_interval_ms: *poll_interval_ms,
-                max_wait_ms: *max_wait_ms,
-            },
-            _ => WaitHints::default(),
-        };
-        let policy = resolve_wait_policy(request.wait, hints)?;
-        let pending_grant_id = match &initial {
-            CredentialAccess::Pending { grant_id, .. } => Some(grant_id.clone()),
-            _ => None,
-        };
-        let access = await_grant_exponential(
-            initial,
-            policy,
-            cancellation,
-            || async {
-                let Some(grant_id) = pending_grant_id.as_deref() else {
-                    return Err(ApiError::InvalidResponse);
-                };
-                let status = self
-                    .api
-                    .get_grant_status(request.vault_id, grant_id)
-                    .await?;
-                match status.status {
-                    GrantStatus::Pending => Ok(CredentialAccess::Pending {
-                        grant_id: status.grant_id,
-                        created: None,
-                        poll_interval_ms: None,
-                        max_wait_ms: None,
-                    }),
-                    GrantStatus::Active => {
-                        self.api
-                            .get_credential(request.vault_id, request.entry_id, options)
-                            .await
-                    }
-                    GrantStatus::Denied => Ok(CredentialAccess::Denied),
-                    GrantStatus::Revoked => Ok(CredentialAccess::Revoked),
-                    GrantStatus::Expired => Ok(CredentialAccess::Expired),
-                    GrantStatus::Consumed => Ok(CredentialAccess::Consumed),
-                }
-            },
-            tokio::time::sleep,
-            heartbeat,
-        )
-        .await
-        .map_err(|error| match error {
-            WaitError::Cancelled => RuntimeError::WaitCancelled,
-            WaitError::Poll(error) => RuntimeError::Api(error),
-        })?;
-        let CredentialAccess::Granted {
-            organization_id: _,
-            vault_id: _,
+        let GrantedMaterial {
             grant_id,
-            agent_id: _,
+            organization_id,
+            trusted_agent_access_epoch,
             agent_access_epoch,
             approved_methods,
-            entry_id: _,
             grant_type,
             delivery_policy,
             expires_at,
             material,
             inject_discovery_binding,
-        } = access
-        else {
-            return Ok(CredentialDelivery::NotGranted(access));
-        };
-        self.ensure_authorized()?;
-        let (organization_id, trusted_agent_access_epoch) = if let Some(organization_id) =
-            prepared.organization_id
-        {
-            let trusted_agent_access_epoch = prepared
-                .trusted_agent_access_epoch
-                .ok_or(RuntimeError::UntrustedVaultManifest)?;
-            (organization_id, trusted_agent_access_epoch)
-        } else {
-            let batch = self.prepare_manifest_batch(self.api.list_vault_manifests().await?)?;
-            let item = batch
-                .items
-                .iter()
-                .find(|item| item.manifest.vault_id == request.vault_id)
-                .ok_or(RuntimeError::UntrustedVaultManifest)?;
-            let organization_id = item.manifest.organization_id.clone();
-            let trusted_agent_access_epoch = batch
-                .next_anchors
-                .iter()
-                .find(|anchor| {
-                    anchor.vault_id == request.vault_id && anchor.organization_id == organization_id
-                })
-                .ok_or(RuntimeError::UntrustedVaultManifest)?
-                .agent_access_epoch;
-            let trusted_agent_access_epoch = u32::try_from(trusted_agent_access_epoch)
-                .map_err(|_| RuntimeError::InvalidPublicConfig)?;
-            self.persist_prepared_manifest_batch(&batch)?;
-            (organization_id, trusted_agent_access_epoch)
-        };
+        } = granted;
         let expected_agent_id = self
             .config
             .agent_id
@@ -6406,6 +6343,292 @@ impl RuntimeSession<'_> {
             authenticated_fields,
             credential,
         }))
+    }
+
+    /// Delivers a passkey for one inject-only sign-in. The returned value only signs for the rpId
+    /// bound in its Grant; the private key never leaves palladin-crypto.
+    pub async fn deliver_passkey_for_inject<H>(
+        &self,
+        request: CredentialDeliveryRequest<'_>,
+        cancellation: &CancellationToken,
+        heartbeat: H,
+    ) -> Result<PasskeyDelivery, RuntimeError>
+    where
+        H: FnMut(HeartbeatInfo),
+    {
+        self.begin_operation(RuntimeOperation::InjectCredential)?;
+        let granted = match self
+            .await_granted_credential(request, CredentialMethod::Inject, cancellation, heartbeat)
+            .await?
+        {
+            Ok(granted) => granted,
+            Err(access) => return Ok(PasskeyDelivery::NotGranted(access)),
+        };
+        let expected_agent_id = self
+            .config
+            .agent_id
+            .as_deref()
+            .ok_or(RuntimeError::MissingAgentId)?;
+        let requested_method = credential_method_mask(CredentialMethod::Inject);
+        let now = time::OffsetDateTime::now_utc();
+        let (passkey, entry_revision) = match (granted.grant_type, granted.material) {
+            (CredentialGrantType::Granular, CredentialCiphertext::Granular(envelope)) => {
+                let entry_revision = envelope
+                    .descriptor
+                    .binding
+                    .entry_revision
+                    .parse::<u64>()
+                    .map_err(|_| RuntimeError::InvalidCredentialPayload)?;
+                let passkey = decrypt_passkey_credential_at(
+                    &envelope,
+                    &self.encryption,
+                    &CredentialEnvelopeContext {
+                        organization_id: &granted.organization_id,
+                        vault_id: request.vault_id,
+                        grant_id: &granted.grant_id,
+                        agent_id: expected_agent_id,
+                        entry_id: request.entry_id,
+                        approved_methods: granted.approved_methods,
+                        requested_vault_id: request.vault_id,
+                        requested_entry_id: request.entry_id,
+                        requested_method,
+                    },
+                    now,
+                )?;
+                (passkey, entry_revision)
+            }
+            (
+                CredentialGrantType::Full,
+                CredentialCiphertext::Full {
+                    agent_wrapped_vault_key,
+                    entry_key,
+                    member_secret,
+                },
+            ) => {
+                let entry_revision = member_secret
+                    .descriptor
+                    .resource_revision
+                    .parse::<u64>()
+                    .map_err(|_| RuntimeError::InvalidCredentialPayload)?;
+                let passkey = decrypt_full_passkey_credential_at(
+                    &agent_wrapped_vault_key,
+                    &entry_key,
+                    &member_secret,
+                    &self.encryption,
+                    &FullCredentialEnvelopeContext {
+                        organization_id: &granted.organization_id,
+                        vault_id: request.vault_id,
+                        grant_id: &granted.grant_id,
+                        agent_id: expected_agent_id,
+                        agent_access_epoch: granted.agent_access_epoch,
+                        trusted_agent_access_epoch: granted.trusted_agent_access_epoch,
+                        entry_id: request.entry_id,
+                        approved_methods: granted.approved_methods,
+                        delivery_policy: granted.delivery_policy,
+                        expires_at: granted.expires_at.as_deref(),
+                        requested_vault_id: request.vault_id,
+                        requested_entry_id: request.entry_id,
+                        requested_method,
+                    },
+                    now,
+                )?;
+                (passkey, entry_revision)
+            }
+            _ => return Err(RuntimeError::InvalidCredentialPayload),
+        };
+        self.ensure_authorized()?;
+        Ok(PasskeyDelivery::Granted(DeliveredPasskey {
+            grant_id: granted.grant_id,
+            entry_id: request.entry_id.to_owned(),
+            entry_revision,
+            passkey,
+        }))
+    }
+
+    /// Waits for an active Grant and resolves its trusted Organization context; a refusal is
+    /// returned as the access state, before anything is decrypted.
+    async fn await_granted_credential<H>(
+        &self,
+        request: CredentialDeliveryRequest<'_>,
+        method: CredentialMethod,
+        cancellation: &CancellationToken,
+        heartbeat: H,
+    ) -> Result<Result<GrantedMaterial, CredentialAccess>, RuntimeError>
+    where
+        H: FnMut(HeartbeatInfo),
+    {
+        self.ensure_authorized()?;
+        let operation_cancellation = self.operation_cancellation(cancellation)?;
+        let cancellation = operation_cancellation.token();
+        self.refuse_unsupported_entry_type(request, cancellation)
+            .await?;
+        let prepared = self.credential_options(request, method).await?;
+        let options = &prepared.options;
+        let initial = tokio::select! {
+            biased;
+            () = cancellation.cancelled() => {
+                self.ensure_authorized()?;
+                return Err(RuntimeError::WaitCancelled);
+            }
+            result = self.api.get_credential(request.vault_id, request.entry_id, options) => result?,
+        };
+        self.ensure_authorized()?;
+        let hints = match &initial {
+            CredentialAccess::Pending {
+                poll_interval_ms,
+                max_wait_ms,
+                ..
+            } => WaitHints {
+                poll_interval_ms: *poll_interval_ms,
+                max_wait_ms: *max_wait_ms,
+            },
+            _ => WaitHints::default(),
+        };
+        let policy = resolve_wait_policy(request.wait, hints)?;
+        let pending_grant_id = match &initial {
+            CredentialAccess::Pending { grant_id, .. } => Some(grant_id.clone()),
+            _ => None,
+        };
+        let access = await_grant_exponential(
+            initial,
+            policy,
+            cancellation,
+            || async {
+                let Some(grant_id) = pending_grant_id.as_deref() else {
+                    return Err(ApiError::InvalidResponse);
+                };
+                let status = self
+                    .api
+                    .get_grant_status(request.vault_id, grant_id)
+                    .await?;
+                match status.status {
+                    GrantStatus::Pending => Ok(CredentialAccess::Pending {
+                        grant_id: status.grant_id,
+                        created: None,
+                        poll_interval_ms: None,
+                        max_wait_ms: None,
+                    }),
+                    GrantStatus::Active => {
+                        self.api
+                            .get_credential(request.vault_id, request.entry_id, options)
+                            .await
+                    }
+                    GrantStatus::Denied => Ok(CredentialAccess::Denied),
+                    GrantStatus::Revoked => Ok(CredentialAccess::Revoked),
+                    GrantStatus::Expired => Ok(CredentialAccess::Expired),
+                    GrantStatus::Consumed => Ok(CredentialAccess::Consumed),
+                }
+            },
+            tokio::time::sleep,
+            heartbeat,
+        )
+        .await
+        .map_err(|error| match error {
+            WaitError::Cancelled => RuntimeError::WaitCancelled,
+            WaitError::Poll(error) => RuntimeError::Api(error),
+        })?;
+        let CredentialAccess::Granted {
+            organization_id: _,
+            vault_id: _,
+            grant_id,
+            agent_id: _,
+            agent_access_epoch,
+            approved_methods,
+            entry_id: _,
+            grant_type,
+            delivery_policy,
+            expires_at,
+            material,
+            inject_discovery_binding,
+        } = access
+        else {
+            return Ok(Err(access));
+        };
+        self.ensure_authorized()?;
+        let (organization_id, trusted_agent_access_epoch) = if let Some(organization_id) =
+            prepared.organization_id
+        {
+            let trusted_agent_access_epoch = prepared
+                .trusted_agent_access_epoch
+                .ok_or(RuntimeError::UntrustedVaultManifest)?;
+            (organization_id, trusted_agent_access_epoch)
+        } else {
+            let batch = self.prepare_manifest_batch(self.api.list_vault_manifests().await?)?;
+            let item = batch
+                .items
+                .iter()
+                .find(|item| item.manifest.vault_id == request.vault_id)
+                .ok_or(RuntimeError::UntrustedVaultManifest)?;
+            let organization_id = item.manifest.organization_id.clone();
+            let trusted_agent_access_epoch = batch
+                .next_anchors
+                .iter()
+                .find(|anchor| {
+                    anchor.vault_id == request.vault_id && anchor.organization_id == organization_id
+                })
+                .ok_or(RuntimeError::UntrustedVaultManifest)?
+                .agent_access_epoch;
+            let trusted_agent_access_epoch = u32::try_from(trusted_agent_access_epoch)
+                .map_err(|_| RuntimeError::InvalidPublicConfig)?;
+            self.persist_prepared_manifest_batch(&batch)?;
+            (organization_id, trusted_agent_access_epoch)
+        };
+        Ok(Ok(GrantedMaterial {
+            grant_id,
+            organization_id,
+            trusted_agent_access_epoch,
+            agent_access_epoch,
+            approved_methods,
+            grant_type,
+            delivery_policy,
+            expires_at,
+            material,
+            inject_discovery_binding,
+        }))
+    }
+}
+
+struct GrantedMaterial {
+    grant_id: String,
+    organization_id: String,
+    trusted_agent_access_epoch: u32,
+    agent_access_epoch: u32,
+    approved_methods: u16,
+    grant_type: CredentialGrantType,
+    delivery_policy: u16,
+    expires_at: Option<String>,
+    material: CredentialCiphertext,
+    inject_discovery_binding: Option<Box<palladin_api::InjectDiscoveryBinding>>,
+}
+
+pub enum PasskeyDelivery {
+    Granted(DeliveredPasskey),
+    NotGranted(CredentialAccess),
+}
+
+/// A passkey usable only to sign; Debug never shows key material.
+pub struct DeliveredPasskey {
+    pub grant_id: String,
+    pub entry_id: String,
+    pub entry_revision: u64,
+    passkey: DecryptedPasskey,
+}
+
+impl DeliveredPasskey {
+    #[must_use]
+    pub fn passkey(&self) -> &palladin_crypto::passkey::AgentPasskey {
+        self.passkey.passkey()
+    }
+}
+
+impl std::fmt::Debug for DeliveredPasskey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("DeliveredPasskey")
+            .field("grant_id", &self.grant_id)
+            .field("entry_id", &self.entry_id)
+            .field("entry_revision", &self.entry_revision)
+            .finish_non_exhaustive()
     }
 }
 
@@ -10093,6 +10316,7 @@ mod tests {
             r#"{"access":"consumed"}"#,
             r#"{"access":"method-not-allowed"}"#,
             r#"{"access":"script-exec-only"}"#,
+            r#"{"access":"inject-only"}"#,
             r#"{"access":"unavailable"}"#,
             r#"{"access":"blocked"}"#,
         ];
@@ -10197,7 +10421,7 @@ mod tests {
         }
 
         let requests = requests.lock().expect("requests");
-        assert_eq!(requests.len(), 11);
+        assert_eq!(requests.len(), 12);
         for (request, method) in requests.iter().take(3).zip(["Get", "Exec", "Inject"]) {
             let contains_key = request.contains("x-api-key: pl_shared_organization_fixture\r\n");
             assert!(contains_key, "request omitted the organization credential");
@@ -10526,10 +10750,10 @@ mod tests {
 
     #[tokio::test]
     async fn an_unsupported_entry_missing_from_the_cache_is_looked_up_before_an_access_request() {
-        let passkey = json!({
-            "schema": "palladin.agent-discovery.v1", "entryType": "passkey",
-            "agentLabel": "Example passkey", "capabilities": ["inject"],
-            "fields": [{"id": "passkey.rpId", "value": "example.com"}]
+        let unknown = json!({
+            "schema": "palladin.agent-discovery.v1", "entryType": "futureType",
+            "agentLabel": "Example future entry", "capabilities": ["inject"],
+            "fields": []
         });
         let command = vec!["true".to_owned()];
         for (operation, command) in [
@@ -10542,7 +10766,7 @@ mod tests {
             ),
         ] {
             let encryption = agent_keys();
-            let (manifest, responses) = discovery_sync_responses(&encryption, &passkey);
+            let (manifest, responses) = discovery_sync_responses(&encryption, &unknown);
             let (host, requests) = response_server_owned(responses).await;
             let session = syncing_session(host, encryption, manifest, operation);
             let delivery = CredentialDeliveryRequest {

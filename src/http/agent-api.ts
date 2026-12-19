@@ -214,6 +214,8 @@ export type CredentialAccess =
   | { access: 'method-not-allowed' }
   /** Script entries execute — get/inject are refused regardless of the grant's methods. */
   | { access: 'script-exec-only' }
+  /** Credit Card and Passkey Entries: only `inject` may use them. */
+  | { access: 'inject-only' }
   /** FULL grant covers the entry but no wrapped material exists yet. */
   | { access: 'unavailable' }
   /** Agent is deactivated. */
