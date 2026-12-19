@@ -68,8 +68,8 @@ skip-tree = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-# Temporary: the unpublished CVT-690 palladin-crypto core, pinned by exact rev in
-# runtime/Cargo.toml. Remove together with the git dependency once the release is on crates.io.
+# The palladin-crypto core, pinned to a release tag in runtime/Cargo.toml. Remove together
+# with the git dependency once the release is on crates.io.
 allow-git = ["https://github.com/Palladin-io/palladin-crypto"]
 
 [sources.allow-org]
