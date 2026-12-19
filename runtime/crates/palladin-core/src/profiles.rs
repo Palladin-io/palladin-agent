@@ -1061,6 +1061,7 @@ fn ensure_private_directory(path: &Path) -> Result<(), std::io::Error> {
                     "profile directory parent is not a real directory",
                 ));
             }
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = fs::DirBuilder::new();
             // Private from the first moment, also for another process that creates it too.
             #[cfg(unix)]
