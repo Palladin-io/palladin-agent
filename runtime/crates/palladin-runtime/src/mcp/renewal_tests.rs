@@ -993,7 +993,7 @@ async fn a_failed_renewal_after_a_401_says_that_the_call_may_have_run() {
 async fn new_tokens_are_never_fetched_under_a_lease_that_is_too_old_to_save_them() {
     let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
-    palladin.served().lease_life = Duration::from_millis(2500);
+    palladin.served().lease_life = Duration::from_secs(5);
     token_ends_in(&palladin, 60);
     upstream.once("/token", |_| Reply::silence());
     let process = McpServers::with_timing(Timing {
