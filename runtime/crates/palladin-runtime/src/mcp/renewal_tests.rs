@@ -21,6 +21,10 @@ use crate::{RuntimeError, RuntimeOperation};
 
 const OTHER_IDENTITY: &str = "33333333333333333333333333333333";
 
+/// One renewal test at a time: their leases last seconds and their margins less than one, which
+/// a machine busy with other renewal tests can use up.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Long enough for a connection on a busy machine: a timeout before that would count as a lost
 /// answer. In production connecting has a shorter limit of its own.
 const TOKEN_TIMEOUT: Duration = Duration::from_secs(1);
@@ -142,6 +146,7 @@ fn last_bearer(upstream: &FakeUpstream) -> String {
 
 #[tokio::test]
 async fn a_token_about_to_end_is_renewed_and_saved() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     let old = (
@@ -184,6 +189,7 @@ async fn a_token_about_to_end_is_renewed_and_saved() {
 
 #[tokio::test]
 async fn two_processes_and_two_profiles_renew_once() {
+    let _serial = SERIAL.lock().await;
     for identities in [[IDENTITY_ID, IDENTITY_ID], [IDENTITY_ID, OTHER_IDENTITY]] {
         let (palladin, upstream) = connected().await;
         token_ends_in(&palladin, -5);
@@ -218,6 +224,7 @@ async fn two_processes_and_two_profiles_renew_once() {
 
 #[tokio::test]
 async fn parallel_calls_of_one_process_renew_once() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, -5);
     let process = process();
@@ -234,6 +241,7 @@ async fn parallel_calls_of_one_process_renew_once() {
 
 #[tokio::test]
 async fn while_another_process_renews_a_valid_token_is_used_and_an_expired_one_waits() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     palladin.served().lease = Some(Lease {
@@ -262,6 +270,7 @@ async fn while_another_process_renews_a_valid_token_is_used_and_an_expired_one_w
 /// A member signs in again while this process waits for the provider.
 #[tokio::test]
 async fn a_takeover_by_a_member_is_never_overwritten() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     let (member_access, member_refresh) = upstream.sign_in();
@@ -287,6 +296,7 @@ async fn a_takeover_by_a_member_is_never_overwritten() {
 
 #[tokio::test]
 async fn a_lease_that_ended_untaken_still_saves_and_a_taken_one_does_not() {
+    let _serial = SERIAL.lock().await;
     for taken in [false, true] {
         let (palladin, upstream) = connected().await;
         token_ends_in(&palladin, 60);
@@ -328,6 +338,7 @@ async fn a_lease_that_ended_untaken_still_saves_and_a_taken_one_does_not() {
 
 #[tokio::test]
 async fn a_save_that_palladin_limits_is_repeated_with_the_same_bytes() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     palladin.served().recheck_seconds = 0;
     palladin.served().limit_saves = true;
@@ -358,6 +369,7 @@ async fn a_save_that_palladin_limits_is_repeated_with_the_same_bytes() {
 
 #[tokio::test]
 async fn the_lease_is_extended_for_as_long_as_the_save_takes() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     palladin.served().lease_life = Duration::from_secs(4);
     palladin.served().limit_saves = true;
@@ -385,6 +397,7 @@ async fn the_lease_is_extended_for_as_long_as_the_save_takes() {
 /// Palladin is away when the provider has answered and comes back later.
 #[tokio::test]
 async fn renewed_tokens_survive_an_outage_of_palladin() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     palladin.served().recheck_seconds = 0;
     token_ends_in(&palladin, 60);
@@ -407,6 +420,7 @@ async fn renewed_tokens_survive_an_outage_of_palladin() {
 /// kept, and the same refresh token is sent once more only when nothing else is left.
 #[tokio::test]
 async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     palladin.served().lease_life = Duration::from_secs(2);
     token_ends_in(&palladin, 60);
@@ -415,6 +429,11 @@ async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails()
     let started = Instant::now();
     for _ in 0..2 {
         completed(call(&process, &palladin, &upstream).await);
+    }
+    // The renewal runs beside the calls.
+    while upstream.spent_refresh_tokens().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no renewal");
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(upstream.spent_refresh_tokens().len(), 1);
     tokio::time::sleep(Duration::from_millis(2500).saturating_sub(started.elapsed())).await;
@@ -437,6 +456,7 @@ async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails()
 
 #[tokio::test]
 async fn after_a_lost_answer_the_provider_or_a_second_loss_decides() {
+    let _serial = SERIAL.lock().await;
     for provider_used_it in [true, false] {
         let (palladin, upstream) = connected().await;
         token_ends_in(&palladin, -5);
@@ -473,6 +493,7 @@ async fn after_a_lost_answer_the_provider_or_a_second_loss_decides() {
 
 #[tokio::test]
 async fn an_unknown_outcome_is_not_repeated_when_somebody_else_renewed() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     upstream.once("/token", |_| Reply::silence());
@@ -494,6 +515,7 @@ async fn an_unknown_outcome_is_not_repeated_when_somebody_else_renewed() {
 /// The accepted loss: the process ends after the provider answered and before the save.
 #[test]
 fn a_process_killed_before_the_save_needs_a_member() {
+    let _serial = SERIAL.blocking_lock();
     let runtime = || {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -511,7 +533,9 @@ fn a_process_killed_before_the_save_needs_a_member() {
     let killed = runtime();
     let process = process();
     completed(killed.block_on(call(&process, &palladin, &upstream)));
+    let started = Instant::now();
     while palladin.received("/token-state").is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no save");
         std::thread::sleep(Duration::from_millis(5));
     }
     killed.shutdown_background();
@@ -530,6 +554,7 @@ fn a_process_killed_before_the_save_needs_a_member() {
 
 #[tokio::test]
 async fn a_cancelled_call_does_not_lose_the_answer_of_the_provider() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, -5);
     let cancellation = CancellationToken::new();
@@ -550,6 +575,7 @@ async fn a_cancelled_call_does_not_lose_the_answer_of_the_provider() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rejected_access_token_is_renewed_once_for_the_call() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     upstream.once("tools/call", |_| Reply::empty(401));
     let process = process();
@@ -577,6 +603,7 @@ async fn a_rejected_access_token_is_renewed_once_for_the_call() {
 
 #[tokio::test]
 async fn a_refused_renewal_waits_before_the_next_one() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     upstream.always("/token", |_| {
@@ -599,6 +626,7 @@ async fn a_refused_renewal_waits_before_the_next_one() {
 
 #[tokio::test]
 async fn a_sign_in_without_a_refresh_token_ends_with_its_access_token() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     palladin.served().token_state.as_mut().expect("state")["refreshToken"] = Value::Null;
     token_ends_in(&palladin, 60);
@@ -614,6 +642,7 @@ async fn a_sign_in_without_a_refresh_token_ends_with_its_access_token() {
 
 #[tokio::test]
 async fn a_rejected_api_key_is_reported_with_its_revision() {
+    let _serial = SERIAL.lock().await;
     for full in [false, true] {
         let (palladin, upstream) = connected_with_api_key().await;
         palladin.served().full = full;
@@ -630,6 +659,7 @@ async fn a_rejected_api_key_is_reported_with_its_revision() {
 
 #[tokio::test]
 async fn a_rolled_back_or_foreign_state_of_the_lease_is_not_used() {
+    let _serial = SERIAL.lock().await;
     let tampers: [fn(&FakePalladin); 2] = [
         |palladin| palladin.served().state_revision = 6,
         |palladin| {
@@ -652,6 +682,7 @@ async fn a_rolled_back_or_foreign_state_of_the_lease_is_not_used() {
 
 #[tokio::test]
 async fn keep_alive_renews_a_sign_in_that_is_half_over() {
+    let _serial = SERIAL.lock().await;
     for (age, life, expected) in [
         (40, Some(100), 0),
         (60, Some(100), 1),
@@ -694,6 +725,7 @@ async fn keep_alive_renews_a_sign_in_that_is_half_over() {
 
 #[tokio::test]
 async fn listing_tools_renews_the_token_too() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, -5);
     let process = process();
@@ -713,6 +745,7 @@ async fn listing_tools_renews_the_token_too() {
 
 #[tokio::test]
 async fn a_registered_client_authenticates_as_registered() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     let id = stored(&palladin, "clientId");
@@ -736,6 +769,7 @@ async fn a_registered_client_authenticates_as_registered() {
 /// provider could not fetch for a moment.
 #[tokio::test]
 async fn a_lost_registration_needs_a_member_at_once() {
+    let _serial = SERIAL.lock().await;
     for error in ["invalid_client", "unauthorized_client"] {
         let (palladin, upstream) = connected().await;
         token_ends_in(&palladin, -5);
@@ -759,6 +793,7 @@ async fn a_lost_registration_needs_a_member_at_once() {
 
 #[tokio::test]
 async fn a_sign_in_that_ended_is_reported_early_and_its_access_token_used_to_the_end() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     upstream.always("/token", |_| {
@@ -783,6 +818,7 @@ async fn a_sign_in_that_ended_is_reported_early_and_its_access_token_used_to_the
 /// The machine sleeps, or discovery takes long, between the lease and the request.
 #[tokio::test]
 async fn a_lease_about_to_end_is_extended_before_the_refresh_token_is_sent() {
+    let _serial = SERIAL.lock().await;
     for taken_over in [false, true] {
         let (palladin, upstream) = connected().await;
         // The lease outlasts the delay below by less than a token timeout plus the margin, so it
@@ -825,6 +861,7 @@ async fn a_lease_about_to_end_is_extended_before_the_refresh_token_is_sent() {
 
 #[tokio::test]
 async fn an_answer_that_is_not_palladins_refusal_never_drops_new_tokens() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     for status in [400, 401, 403, 404, 407, 408, 418] {
@@ -842,6 +879,7 @@ async fn an_answer_that_is_not_palladins_refusal_never_drops_new_tokens() {
 
 #[tokio::test]
 async fn a_lost_grant_ends_the_save_and_the_sign_in() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     let lost = Reply::json(403, &json!({ "code": "not-granted" }));
@@ -860,6 +898,7 @@ async fn a_lost_grant_ends_the_save_and_the_sign_in() {
 /// Label, Entry ID in any spelling, and Entry ID with the Vault mean one memory.
 #[tokio::test]
 async fn one_server_under_several_names_is_renewed_under_one_rule() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     token_ends_in(&palladin, 60);
     upstream.once("/token", |_| Reply::silence());
@@ -897,6 +936,7 @@ async fn one_server_under_several_names_is_renewed_under_one_rule() {
 
 #[tokio::test]
 async fn a_token_that_is_fresh_by_palladins_clock_is_not_renewed() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     let process = process();
     token_ends_in(&palladin, 120);
@@ -918,6 +958,7 @@ async fn a_token_that_is_fresh_by_palladins_clock_is_not_renewed() {
 
 #[tokio::test]
 async fn a_failed_renewal_after_a_401_says_that_the_call_may_have_run() {
+    let _serial = SERIAL.lock().await;
     for reply in [
         Reply::json(500, &Value::Null),
         Reply::json(400, &json!({ "error": "invalid_grant" })),
@@ -950,20 +991,25 @@ async fn a_failed_renewal_after_a_401_says_that_the_call_may_have_run() {
 /// time from its first issue, which must leave room for a save.
 #[tokio::test]
 async fn new_tokens_are_never_fetched_under_a_lease_that_is_too_old_to_save_them() {
+    let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
     palladin.served().lease_life = Duration::from_millis(2500);
     token_ends_in(&palladin, 60);
     upstream.once("/token", |_| Reply::silence());
     let process = McpServers::with_timing(Timing {
-        retry_unknown_after: Duration::from_secs(4),
-        // A fifth of it must be left.
-        save_limit: Duration::from_secs(5),
+        // After four fifths of the limit, so the lease is always too old for the repetition.
+        retry_unknown_after: Duration::from_millis(6500),
+        // A fifth of it must be left. Like in production, that is more than the request needs,
+        // so a lease that is not too old is never one that cannot last through the request.
+        save_limit: Duration::from_millis(7500),
         extend_before_expiry: Duration::from_millis(500),
         lease_margin: Duration::from_millis(100),
         first_backoff: Duration::from_millis(50),
         ..Timing::default()
     });
     completed(call(&process, &palladin, &upstream).await);
+    // The lost answer first: a rejected call that renews by itself reports that it may have run.
+    process.finish_renewals().await;
     upstream.once("tools/call", |_| Reply::empty(401));
     completed(call(&process, &palladin, &upstream).await);
     process.finish_renewals().await;
