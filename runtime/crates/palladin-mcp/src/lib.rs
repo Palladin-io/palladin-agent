@@ -61,6 +61,10 @@ const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
 const GET_EXPOSURE_WARNING: &str = "Note: this secret is now in the Agent's context. On a hosted LLM it may leave your machine. Prefer exec_with_credential or inject_credential when the credential only needs to authenticate another operation.";
 const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.3/mcp-tools.json");
 
+mod update_notice;
+
+use update_notice::UpdateNotice;
+
 type ApplicationFuture<'a> = Pin<Box<dyn Future<Output = ToolOutcome> + Send + 'a>>;
 
 pub trait McpApplication: Send + Sync + 'static {
@@ -612,6 +616,7 @@ pub struct PalladinMcpServer<A: McpApplication> {
     secret_limit: Arc<Semaphore>,
     batch_cancellations: Arc<Mutex<HashMap<String, CancellationToken>>>,
     next_internal_request_id: Arc<AtomicU64>,
+    update_notice: Option<Arc<UpdateNotice>>,
 }
 
 impl<A: McpApplication> PalladinMcpServer<A> {
@@ -624,7 +629,15 @@ impl<A: McpApplication> PalladinMcpServer<A> {
             secret_limit: Arc::new(Semaphore::new(MAX_PARALLEL_SECRET_OPERATIONS)),
             batch_cancellations: Arc::new(Mutex::new(HashMap::new())),
             next_internal_request_id: Arc::new(AtomicU64::new(0)),
+            update_notice: None,
         })
+    }
+
+    /// Report a newer release recorded by the launcher in this public state file.
+    #[must_use]
+    pub fn with_update_state(mut self, path: std::path::PathBuf) -> Self {
+        self.update_notice = Some(Arc::new(UpdateNotice::new(path)));
+        self
     }
 
     /// Constrain requests to an independently authenticated broker assignment.
@@ -740,7 +753,15 @@ impl<A: McpApplication> PalladinMcpServer<A> {
                 return Err(McpError::invalid_params("Unknown tool", None));
             }
         };
-        Ok(outcome.into_mcp())
+        let mut result = outcome.into_mcp();
+        if let Some(notice) = self
+            .update_notice
+            .as_ref()
+            .and_then(|notice| notice.take(env!("CARGO_PKG_VERSION")))
+        {
+            result.content.push(ContentBlock::text(notice));
+        }
+        Ok(result)
     }
 }
 
@@ -1863,7 +1884,7 @@ fn pretty_result(value: &impl Serialize) -> ToolOutcome {
     }
 }
 
-const UNSUPPORTED_ENTRY_TYPE: &str = "This Palladin version does not support this entry type. Ask the user to update it (npm installation: `npm install --global @palladin/cli`) and to restart this MCP server.";
+const UNSUPPORTED_ENTRY_TYPE: &str = "This Palladin version does not support this entry type. Ask the user to run `palladin update` in a terminal and to restart this MCP server.";
 
 fn runtime_failure(error: &RuntimeError) -> ToolOutcome {
     let message = match error {

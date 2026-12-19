@@ -50,7 +50,7 @@ const FORWARDED_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 const ELF_PREFIX_LIMIT = 1024 * 1024;
 const ELF64_PROGRAM_HEADER_BYTES = 56;
 const PT_INTERP = 3;
-const NATIVE_RUNTIME_VERSION = '0.0.25';
+export const NATIVE_RUNTIME_VERSION = '0.0.25';
 
 export interface NativeDispatchHost {
   platform: NodeJS.Platform;
@@ -73,14 +73,19 @@ export interface NativeDispatchHost {
 
 export type LinuxLibc = 'glibc' | 'musl' | 'unsupported';
 
-interface ResolvedNativeRuntime {
+export interface ResolvedNativeRuntime {
   packageName: string;
+  packageRoot: string;
   executable: string;
   workerExecutable?: string;
 }
 
 export function resolveNativeRuntime(host: NativeDispatchHost): string {
   return resolveNativeRuntimeSource(host).executable;
+}
+
+export function resolveInstalledRuntime(): ResolvedNativeRuntime {
+  return resolveNativeRuntimeSource(systemHost());
 }
 
 function resolveNativeRuntimeSource(host: NativeDispatchHost): ResolvedNativeRuntime {
@@ -170,7 +175,7 @@ function resolvePackageExecutable(
     ? undefined
     : resolveContainedExecutable(workerExecutableSegments);
   validatePackageManifest(host.readPackageManifest(packageJson), packageName, host);
-  return { packageName, executable, workerExecutable };
+  return { packageName, packageRoot, executable, workerExecutable };
 }
 
 /**

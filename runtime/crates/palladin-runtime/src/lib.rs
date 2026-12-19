@@ -6939,7 +6939,7 @@ pub enum RuntimeError {
     #[error("the credential payload is invalid")]
     InvalidCredentialPayload,
     #[error(
-        "this Palladin version does not support this entry type; for an npm installation, update it with `npm install --global @palladin/cli`"
+        "this Palladin version does not support this entry type; ask the user to run `palladin update` in a terminal"
     )]
     UnsupportedEntryType,
     #[error("no command was provided for a non-Script entry")]

@@ -126,6 +126,7 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::VerifyReleasePolicy { .. } => "verify-release-policy",
         Commands::Init { .. } => "init",
         Commands::Doctor => "doctor",
+        Commands::Update => "update",
         Commands::Connect(_) => "connect",
         Commands::PairAgent(_) => "pair-agent",
         Commands::Status => "status",
@@ -188,6 +189,19 @@ fn frozen_contract_parses_every_supported_command() {
             "only explicit get/retrieve may write a plaintext credential"
         );
     }
+}
+
+#[test]
+fn native_update_changes_nothing_and_shows_the_right_instruction() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_palladin"))
+        .arg("update")
+        .output()
+        .expect("run update");
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("nothing was changed"), "{stderr}");
+    assert!(stderr.contains("DEB or RPM"), "{stderr}");
 }
 
 #[test]

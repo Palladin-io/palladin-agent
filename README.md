@@ -77,6 +77,35 @@ No package uses `preinstall`, `install`, `postinstall`, `preprepare`, `prepare`,
 
 All three modes run the same script-free launcher and exact platform package. They do not change where native public state or OS-protected secrets live.
 
+### Updating
+
+When a newer version is available, the CLI prints one line on stderr after a command, and the MCP server adds one separate text block to a tool result. Commands with `--json` or `--quiet`, `exec` and `inject` print nothing, and exit codes do not change. To install the new version, run this in your own terminal:
+
+```bash
+palladin update
+```
+
+The command shows both versions and installs only after you type the new version number. There is no option that skips this question. Without a terminal, or when an AI agent or CI runs the command, it changes nothing; an agent can only tell you that an update exists. This guards against an agent that updates on its own initiative. It is not a security boundary against a process of the same user, which can run npm directly.
+
+Before switching, the CLI installs the new version into a temporary directory without install scripts and verifies:
+
+- the Sigstore provenance of the CLI and platform packages: this repository's release workflow at the tag of that exact version, bound to the package digest;
+- the signed release manifest, with the public key of the version you already run, and the runtime file hashes;
+- that the new version starts and is newer than the installed one.
+
+If any check fails, the installed version stays in use. If the new version fails after the switch, the previous one is restored.
+
+| Installation | `palladin update` |
+| --- | --- |
+| Global npm installation | Replaces the package directory. |
+| Directory named after the version, started through a symbolic link | Adds a directory for the new version and switches the link. The previous version remains. |
+| Project dependency, `npx`, other package managers, no write access | Changes nothing and shows the right instruction. |
+| Linux DEB or RPM | Changes nothing. An administrator installs the matching signed package. |
+
+Agent profiles are not changed. If the Chrome host was installed for the default Chrome profile, the update installs it again for the new version; for a custom `--chrome-user-data-dir`, run `palladin browser install` again yourself. Restart Chrome, MCP servers and AI agents afterwards, because running processes keep using the previous version.
+
+The update needs npm 10 or newer, whose Sigstore verifier it uses, and direct access to `registry.npmjs.org`. The version check runs at most once a day in a separate process and sends no account, Agent or Vault data. Set `PALLADIN_NO_UPDATE_CHECK=1` to turn off the check and the messages.
+
 ### Keep the npm CLI and a macOS development launcher side by side
 
 Install the exact `0.0.10` npm preview in a user-owned prefix and expose the published CLI as `palladin`:
@@ -93,7 +122,7 @@ palladin --version
 
 An active MCP process keeps the native version it started with. Updating npm changes subsequent launches. Every npm launch verifies the immutable Ed25519-signed release manifest bundled with the CLI, including the exact package, version, source commit, client hash and worker hash. The native process independently verifies the actual worker image before opening identity. Linux measures `/proc/self/exe`; macOS also requires the exact Developer ID, identifier and Data Protection Keychain entitlements. Direct macOS launches rely on that independently enforced Apple signature and provisioning boundary. Windows additionally verifies Authenticode and uses its verified runtime cache.
 
-The manifest has no expiry, remote allowlist, minimum-version floor or renewal requirement. CLI startup never fetches a release policy. A correctly signed installed release continues to work when the release infrastructure is unavailable. We cannot remotely disable an already installed vulnerable release; security advisories and an explicit npm update are the recovery path. Linux Convenience does not protect against a same-user attacker replacing the launcher or removing its own checks. Native Hardened storage boundaries remain independently enforced. Linux Hardened packages include the signed manifest at the root-owned `/usr/lib/palladin/runtime/release-signature.json`; the broker verifies its worker through an open descriptor and forwards the verified envelope to that same worker.
+The manifest has no expiry, remote allowlist, minimum-version floor or renewal requirement. CLI startup never fetches a release policy; the separate [update check](#updating) reads only the latest version number and never blocks a command. A correctly signed installed release continues to work when the release infrastructure is unavailable. We cannot remotely disable an already installed vulnerable release; security advisories and an explicit `palladin update` are the recovery path. Linux Convenience does not protect against a same-user attacker replacing the launcher or removing its own checks. Native Hardened storage boundaries remain independently enforced. Linux Hardened packages include the signed manifest at the root-owned `/usr/lib/palladin/runtime/release-signature.json`; the broker verifies its worker through an open descriptor and forwards the verified envelope to that same worker.
 
 Node.js 20.5 or newer and npm 9.7.1 or newer are required. Older npm versions do not reliably enforce the Linux `libc` package filter and are unsupported because they may install both glibc and musl optional packages. npm 9.7.0 is excluded because that release shipped an invalid executable manifest.
 
@@ -178,6 +207,7 @@ API keys in argv or environment variables are rejected. Connecting a second prof
 | `palladin init` | Create the default local Agent identity. |
 | `palladin connect` | Connect using a masked organization API-key prompt. |
 | `palladin status` | Show the selected Agent registration state. |
+| `palladin update` | Show the installed and latest versions and install the latest one after the user confirms it in a terminal. See [Updating](#updating). |
 | `palladin doctor` | Report platform, storage boundary, and unsafe environment state without opening identity. |
 | `palladin agents list` | List local Agent profile aliases. |
 | `palladin agents create <name>` | Create another local Agent identity. |
