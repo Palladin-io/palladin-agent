@@ -1,9 +1,8 @@
 # MCP access fixtures
 
 Byte-identical vendored copies from `contracts/mcp-access` of the public
-[palladin-protocol](https://github.com/Palladin-io/palladin-protocol) repository, branch
-`feat/cvt-865-mcp-entry`, commit `7efdacab9b206f97c0d03277416eb1cdae64ec4c`. They match palladin-crypto `97a6a09`. Replace
-them from the merged upstream commit before this runtime is released.
+[palladin-protocol](https://github.com/Palladin-io/palladin-protocol) repository, `main` at
+commit `8028745d7972833e17384dfc305314bfd3e45440`. They match the vectors of palladin-crypto `c91c212`.
 
 | File | SHA-256 |
 | --- | --- |

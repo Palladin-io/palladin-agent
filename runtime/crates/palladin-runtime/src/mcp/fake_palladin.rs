@@ -10,9 +10,10 @@ use palladin_core::host::ApiHost;
 use palladin_core::secret::OrganizationApiKey;
 use palladin_crypto::mcp_access::McpAccessPackage;
 use palladin_crypto::mcp_access_producer::{
-    McpAccessGrant, McpKeyEntry, SealBasis, SealMcpAccessInput, VaultSigner, seal_package,
+    McpAccessGrant, McpKeyEntry, SealBasis, SealMcpAccessInput, SealedCopy, VaultSigner,
+    reseal_package, seal_package,
 };
-use palladin_crypto::mcp_objects::{self, McpEntryScope, McpObjectContext};
+use palladin_crypto::mcp_objects::{self, GrantScopeRecipient, McpEntryScope, McpObjectContext};
 use palladin_crypto::vault_plaintext::encode_member_secret;
 use palladin_crypto::{
     AgentEncryptionKeys, AgentSigningIdentity, AgentWrappedVaultKey, Ed25519Identity,
@@ -771,14 +772,56 @@ impl Served {
             recipient_key_version: 2,
             recipient_public_key: agent_key().recipient_public_key(),
         };
-        let input = SealMcpAccessInput {
+        let decision = SealMcpAccessInput {
             grant: &grant,
             encoded_member_secret: &encoded,
             key_entry: key_entry.as_ref(),
-            scope: &self.grant_scope,
-            basis: SealBasis::NewDecision,
+            basis: SealBasis::NewDecision {
+                scope: &self.grant_scope,
+            },
         };
-        seal_package(&input, &signer, self.package_revision).expect("package")
+        let mut package = seal_package(&decision, &signer, 1).expect("package");
+        // As a member's client does it: each later revision from the members' copy of the one
+        // before, which the Vault key seals.
+        let recipient = GrantScopeRecipient {
+            agent_id: ids.agent,
+            agent_access_epoch: EPOCH,
+            key_version: grant.recipient_key_version,
+            public_key: &grant.recipient_public_key,
+        };
+        let state_key_version = self.member_secret["content"]["stateKey"]["version"].as_u64();
+        let state_key_version = u32::try_from(state_key_version.expect("version")).expect("u32");
+        let first = McpObjectContext::grant_scope(ids.scope, self.grant, 1, 1);
+        let scope = &self.grant_scope;
+        let mut copy = mcp_objects::seal_grant_scope(
+            &VAULT_KEY,
+            &first,
+            scope,
+            &recipient,
+            None,
+            state_key_version,
+        )
+        .expect("copy");
+        let now = self.time_in(0);
+        for revision in 2..=self.package_revision {
+            let later = SealMcpAccessInput {
+                grant: &grant,
+                encoded_member_secret: &encoded,
+                key_entry: key_entry.as_ref(),
+                basis: SealBasis::OpenedScope {
+                    copy: SealedCopy {
+                        envelope: &copy,
+                        vault_key: &VAULT_KEY,
+                        vault_key_version: 1,
+                    },
+                    now: &now,
+                },
+            };
+            let (next_package, next_copy) =
+                reseal_package(&later, &signer, revision).expect("package");
+            (package, copy) = (next_package, next_copy);
+        }
+        package
     }
 
     fn full_material(&self, ids: &Ids) -> (Value, Value) {
