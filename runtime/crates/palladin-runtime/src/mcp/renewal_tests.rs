@@ -422,7 +422,7 @@ async fn renewed_tokens_survive_an_outage_of_palladin() {
 async fn an_unknown_outcome_is_repeated_once_and_only_when_the_old_token_fails() {
     let _serial = SERIAL.lock().await;
     let (palladin, upstream) = connected().await;
-    palladin.served().lease_life = Duration::from_secs(2);
+    palladin.served().lease_life = Duration::from_secs(4);
     token_ends_in(&palladin, 60);
     upstream.once("/token", |_| Reply::silence());
     let process = process();
@@ -525,7 +525,7 @@ fn a_process_killed_before_the_save_needs_a_member() {
     };
     let world = runtime();
     let (palladin, upstream) = world.block_on(connected());
-    palladin.served().lease_life = Duration::from_secs(2);
+    palladin.served().lease_life = Duration::from_secs(4);
     token_ends_in(&palladin, 60);
     let silent = ("/token-state", Reply::silence());
     palladin.served().overrides.push(silent);
@@ -540,7 +540,7 @@ fn a_process_killed_before_the_save_needs_a_member() {
     }
     killed.shutdown_background();
     drop(process);
-    std::thread::sleep(Duration::from_millis(2100));
+    std::thread::sleep(Duration::from_millis(4100));
 
     world.block_on(async {
         // The provider ended the old access token when it issued the new one.
