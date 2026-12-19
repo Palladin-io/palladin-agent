@@ -743,8 +743,12 @@ impl Served {
         let now = self.date.map_or_else(OffsetDateTime::now_utc, |date| {
             OffsetDateTime::parse(date, &Rfc2822).expect("date")
         });
+        // Whole seconds: Linux clocks have nanoseconds, more digits than an instant may have.
         let time = now + time::Duration::seconds(seconds);
-        time.format(&Rfc3339).expect("time")
+        time.replace_nanosecond(0)
+            .expect("time")
+            .format(&Rfc3339)
+            .expect("time")
     }
 
     fn uses_key_entry(&self) -> bool {
