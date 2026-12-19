@@ -2,13 +2,14 @@ use std::fmt::Write as _;
 
 use palladin_api::{AgentRegistrationResult, EntrySearchResult};
 use palladin_core::public_store::PublicRegistry;
-use palladin_core::terminal::{safe_terminal_text, shorten_identifier};
+use palladin_core::terminal::{safe_terminal_json, safe_terminal_text, shorten_identifier};
 use serde::Serialize;
 
 use crate::{CreatedProfile, LegacyCleanupOutcome, LegacyCutoverOutcome};
+use palladin_credential::access::{EX_GENERIC, EX_NOPERM, EX_OK, EX_TEMPFAIL};
 use palladin_runtime::{
-    EncryptionKeyMigration, ReTrustedApproverKey, RewrapOutcome, SubmissionHint,
-    SubmissionNotSaved, SubmissionResult, SubmissionStatusItem,
+    EncryptionKeyMigration, McpFailure, McpSignIn, ReTrustedApproverKey, RewrapOutcome,
+    SubmissionHint, SubmissionNotSaved, SubmissionResult, SubmissionStatusItem,
 };
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -542,6 +543,7 @@ const fn submission_entry_type_name(entry_type: u16) -> &'static str {
     match entry_type {
         0 => "key",
         1 => "credential",
+        5 => "mcp",
         _ => "unknown",
     }
 }
@@ -629,6 +631,118 @@ pub fn render_submission_status(items: &[SubmissionStatusItem], json: bool) -> R
         output.exit_code = 1;
     }
     output
+}
+
+/// The result of an MCP tool. Its text comes from the MCP server, so control and direction
+/// characters are replaced, or escaped with `--json`.
+#[must_use]
+pub fn render_mcp_result(result: &serde_json::Value, json: bool) -> RenderedOutput {
+    let exit_code = if result["isError"] == true {
+        EX_GENERIC
+    } else {
+        EX_OK
+    };
+    let stdout = if json {
+        format!("{}\n", safe_terminal_json(&format!("{result:#}")))
+    } else {
+        let blocks = result["content"].as_array().map_or(&[][..], Vec::as_slice);
+        let mut lines = blocks
+            .iter()
+            .map(|block| match block["text"].as_str() {
+                Some(text) if block["type"] == "text" => text.to_owned(),
+                _ => block.to_string(),
+            })
+            .collect::<Vec<_>>();
+        if lines.is_empty() && !result["structuredContent"].is_null() {
+            lines.push(result["structuredContent"].to_string());
+        }
+        lines
+            .iter()
+            .flat_map(|text| text.lines())
+            .map(|line| line.split('\t').map(safe_terminal_text).collect::<Vec<_>>())
+            .fold(String::new(), |mut output, cells| {
+                output.push_str(&cells.join("\t"));
+                output.push('\n');
+                output
+            })
+    };
+    RenderedOutput {
+        exit_code,
+        stdout,
+        stderr: String::new(),
+    }
+}
+
+/// What a person, or an Agent with its own browser, has to know before signing in. The page of the
+/// provider does not name the MCP server that gets the sign-in.
+#[must_use]
+pub fn sign_in_lines(sign_in: &McpSignIn) -> Vec<String> {
+    let McpSignIn { host, receiver, .. } = sign_in;
+    let mut lines = vec![format!(
+        "This sign-in gives the MCP server at {receiver} access to your account at {host}."
+    )];
+    let belongs = |inner: &str, outer: &str| {
+        inner == outer
+            || inner
+                .strip_suffix(outer)
+                .is_some_and(|rest| rest.ends_with('.'))
+    };
+    if !belongs(receiver, host) && !belongs(host, receiver) {
+        lines.push(format!(
+            "Warning: {receiver} and {host} are different hosts. Continue only if you know that {receiver} belongs to this service."
+        ));
+    }
+    lines.push(format!(
+        "Open this address in a browser on this computer and sign in within {} minutes:",
+        sign_in.time_limit.as_secs() / 60
+    ));
+    lines.push(sign_in.url.clone());
+    if let Some((vault_id, entry_id)) = &sign_in.credential {
+        lines.push(format!(
+            "For the sign-in form use palladin inject with Entry {entry_id} in Vault {vault_id}."
+        ));
+    }
+    lines
+}
+
+/// The result of `mcp add --json` when the server could not be connected: the shape of every
+/// submission result.
+#[must_use]
+pub fn render_mcp_add_failure(failure: &McpFailure) -> RenderedOutput {
+    let result = AgentSubmissionResult {
+        submission_status: "not-saved",
+        site_status: "not-attempted",
+        submission_id: None,
+        submission_state: None,
+        code: Some(failure.code),
+        message: failure.message.clone(),
+    };
+    RenderedOutput {
+        exit_code: render_mcp_failure(failure).exit_code,
+        stdout: format!("{}\n", serde_json::to_string(&result).unwrap_or_default()),
+        stderr: String::new(),
+    }
+}
+
+#[must_use]
+pub fn render_mcp_failure(failure: &McpFailure) -> RenderedOutput {
+    RenderedOutput {
+        exit_code: match failure.code {
+            "not-granted" | "grant-exhausted" | "outside-scope" | "catalog-approval-pending" => {
+                EX_NOPERM
+            }
+            "palladin-unreachable" | "palladin-rate-limited" | "audit-queue-unavailable" => {
+                EX_TEMPFAIL
+            }
+            _ => EX_GENERIC,
+        },
+        stdout: String::new(),
+        stderr: format!(
+            "Error: {} ({})\n",
+            safe_terminal_text(&failure.message),
+            failure.code
+        ),
+    }
 }
 
 #[cfg(test)]

@@ -505,7 +505,128 @@ pub enum McpCommand {
         /// API host used only when pair_agent creates an unconfigured profile.
         #[arg(long, default_value = "https://api.palladin.io")]
         host: String,
+        /// Serve the tools of this MCP server Entry instead, under their own names.
+        #[arg(
+            long,
+            value_name = "ENTRY_ID",
+            requires = "vault",
+            conflicts_with = "host"
+        )]
+        entry: Option<uuid::Uuid>,
+        /// The Vault of --entry.
+        #[arg(long, value_name = "VAULT_ID", requires = "entry")]
+        vault: Option<uuid::Uuid>,
     },
+    /// Call one tool of an MCP server stored in Palladin. The server's credential is never shown.
+    Call(McpCallArgs),
+    /// Ask the Vault members for access to an MCP server.
+    Request(McpRequestArgs),
+    /// Connect a new MCP server and submit it for review. Members must approve it before anybody
+    /// can use it.
+    Add(McpAddArgs),
+    /// Sign in again to an MCP server whose sign-in is over. Members can switch this off.
+    Reconnect {
+        /// Entry ID or label of the MCP server, as shown by search.
+        server: String,
+        /// Vault of a server that search does not show. The server must then be an Entry ID.
+        #[arg(long, value_name = "VAULT_ID")]
+        vault: Option<String>,
+    },
+    /// Add the MCP servers this Agent may use to an MCP client and keep them up to date.
+    Install {
+        #[arg(long)]
+        client: crate::mcp_clients::Client,
+        /// Do not ask before the configuration of the client is changed.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Remove the servers that install added to an MCP client.
+    Uninstall {
+        #[arg(long)]
+        client: crate::mcp_clients::Client,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct McpAddArgs {
+    /// The https address of the MCP server.
+    pub url: String,
+    /// The name members see. Without one it is the host.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Use an API key instead of a sign-in. A person types it into a masked prompt; it is never an
+    /// argument.
+    #[arg(long, requires = "header")]
+    pub api_key_prompt: bool,
+    /// The header that carries the API key, for example Authorization or X-Api-Key.
+    #[arg(long, value_name = "NAME", requires = "api_key_prompt")]
+    pub header: Option<String>,
+    /// Text before the API key in the header, for example "Bearer ".
+    #[arg(long, value_name = "TEXT", requires = "api_key_prompt")]
+    pub prefix: Option<String>,
+    /// The Vault you suggest. Members decide.
+    #[arg(long, value_name = "VAULT_ID")]
+    pub suggested_vault: Option<String>,
+    /// Print the result as JSON. Where to sign in goes to standard error.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct McpRequestArgs {
+    /// Entry ID or label of the MCP server, as shown by search.
+    pub server: String,
+    /// Vault of a server that search does not show. The server must then be an Entry ID.
+    #[arg(long, value_name = "VAULT_ID")]
+    pub vault: Option<String>,
+    #[command(flatten)]
+    pub scope: McpScopeArgs,
+    /// Explain why this Agent needs access.
+    #[arg(long)]
+    pub reason: String,
+    /// Wait for the decision. This is the default.
+    #[arg(long, overrides_with = "no_wait")]
+    pub wait: bool,
+    /// Return immediately when approval is pending.
+    #[arg(long, overrides_with = "wait")]
+    pub no_wait: bool,
+}
+
+/// At most one; without any the request is for read-only tools.
+#[derive(Debug, Args)]
+#[group(multiple = false)]
+pub struct McpScopeArgs {
+    /// Tools that only read. This is the default.
+    #[arg(long)]
+    pub read_only: bool,
+    /// Every tool except destructive ones.
+    #[arg(long)]
+    pub read_write: bool,
+    /// Every tool, destructive ones included.
+    #[arg(long)]
+    pub all: bool,
+    /// Exactly these tools.
+    #[arg(long, value_name = "NAME,NAME", value_delimiter = ',', num_args = 1)]
+    pub tools: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct McpCallArgs {
+    /// Entry ID or label of the MCP server, as shown by search.
+    pub server: String,
+    pub tool: String,
+    /// Vault of a server that search does not show. The server must then be an Entry ID.
+    #[arg(long, value_name = "VAULT_ID")]
+    pub vault: Option<String>,
+    /// Tool arguments as one JSON object.
+    #[arg(long, value_name = "JSON", conflicts_with = "arguments_stdin")]
+    pub arguments: Option<String>,
+    /// Read the tool arguments from redirected standard input.
+    #[arg(long)]
+    pub arguments_stdin: bool,
+    /// Print the complete tool result as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 fn parse_browser_session(value: &str) -> Result<String, String> {

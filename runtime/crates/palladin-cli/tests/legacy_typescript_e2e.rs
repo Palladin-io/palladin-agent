@@ -1,7 +1,8 @@
+mod support;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::{Arc, Barrier, Mutex};
 
 use base64::{
@@ -38,6 +39,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use support::Sandbox;
 
 const ORGANIZATION_ID: &str = "00112233-4455-4677-8899-aabbccddeeff";
 const VAULT_ID: &str = "11112222-3333-4444-8555-666677778888";
@@ -1014,8 +1017,9 @@ async fn injected_store_and_cleanup_failures_resume_across_process_boundaries() 
 
 #[test]
 fn diagnostic_environment_value_never_reaches_cli_output() {
-    let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-        .env_clear()
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .command()
         .env("PALLADIN_PRIVATE_KEY", ENVIRONMENT_CANARY)
         .arg("doctor")
         .output()

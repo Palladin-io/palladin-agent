@@ -1,5 +1,6 @@
+mod support;
+
 use std::collections::BTreeMap;
-use std::process::Command;
 
 use clap::Parser;
 use palladin_api::{
@@ -9,14 +10,17 @@ use palladin_api::{
 use palladin_cli::args::{Cli, Commands};
 use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_list,
-    render_connect, render_init, render_legacy_cleanup, render_legacy_cutover,
-    render_profile_created, render_report_stale, render_search_human, render_security_upgrade,
-    render_status,
+    render_connect, render_init, render_legacy_cleanup, render_legacy_cutover, render_mcp_failure,
+    render_mcp_result, render_profile_created, render_report_stale, render_search_human,
+    render_security_upgrade, render_status,
 };
 use palladin_cli::{CreatedProfile, LegacyCleanupOutcome, LegacyCutoverOutcome};
 use palladin_core::public_store::{PUBLIC_SCHEMA_VERSION, PublicAgentEntry, PublicRegistry};
 use palladin_credential::access::{access_message, exit_code_for_access};
+use palladin_runtime::McpFailure;
 use serde::Deserialize;
+
+use support::Sandbox;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -232,6 +236,93 @@ fn submission_contract_extension_is_additive_and_never_emits_secrets() {
 }
 
 #[test]
+fn mcp_contract_extension_is_additive_and_never_emits_secrets() {
+    let extension: CliContractExtension =
+        serde_json::from_str(include_str!("../../../contracts/cli/v1.3/cli.json"))
+            .expect("MCP CLI contract extension");
+    assert_eq!(extension.contract, "native-cli-v2");
+    assert_eq!(extension.version, "1.3.0");
+    assert_eq!(extension.compatibility_base, "../v1.2/cli.json");
+    for case in extension.additional_commands {
+        let argv = std::iter::once("palladin".to_owned()).chain(case.argv);
+        let parsed = Cli::try_parse_from(argv)
+            .unwrap_or_else(|error| panic!("contract case {} did not parse: {error}", case.name));
+        assert_eq!(command_name(&parsed.command), case.name);
+        assert!(!case.secret_output, "MCP commands never emit secrets");
+    }
+    let both = ["--arguments", "{}", "--arguments-stdin"];
+    let argv = ["palladin", "mcp", "call", "analytics", "query"];
+    assert!(Cli::try_parse_from(argv.into_iter().chain(both)).is_err());
+}
+
+#[test]
+fn mcp_results_keep_text_and_lose_terminal_sequences() {
+    let result = serde_json::json!({ "content": [
+        { "type": "text", "text": "a\tb\r\n\u{1b}[2Jc" },
+        { "type": "image", "data": "AA==", "mimeType": "image/png" },
+    ] });
+    let text = render_mcp_result(&result, false);
+    assert_eq!(text.exit_code, 0);
+    assert!(
+        text.stdout.starts_with("a\tb\n\u{fffd}[2Jc\n{"),
+        "{}",
+        text.stdout
+    );
+    assert!(text.stdout.contains("image/png"));
+    let json = render_mcp_result(&result, true).stdout;
+    assert!(!json.contains('\u{1b}'));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).expect("JSON"),
+        result
+    );
+
+    let structured = serde_json::json!({ "content": [], "structuredContent": { "rows": 2 } });
+    assert_eq!(
+        render_mcp_result(&structured, false).stdout,
+        "{\"rows\":2}\n"
+    );
+    let failed = serde_json::json!({ "content": [], "isError": true });
+    assert_eq!(render_mcp_result(&failed, true).exit_code, 1);
+}
+
+#[test]
+fn mcp_json_hides_no_control_or_direction_character() {
+    let hostile = "a\u{9b}2J\u{7f}\u{202e}\u{200b}\u{feff}b";
+    let result = serde_json::json!({ "content": [{ "type": "text", "text": hostile }] });
+    let json = render_mcp_result(&result, true).stdout;
+    assert!(
+        json.chars().all(|character| character == '\n'
+            || palladin_core::terminal::is_safe_terminal_text(&character.to_string())),
+        "{json:?}"
+    );
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).expect("JSON"),
+        result
+    );
+}
+
+#[test]
+fn mcp_failures_name_their_code_on_standard_error() {
+    for (code, exit_code) in [
+        ("not-granted", 77),
+        ("outside-scope", 77),
+        ("palladin-unreachable", 75),
+        ("upstream-timeout", 1),
+    ] {
+        let output = render_mcp_failure(&McpFailure {
+            code,
+            message: "server said \u{1b}[31mred".to_owned(),
+        });
+        assert_eq!(output.exit_code, exit_code);
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            format!("Error: server said \u{fffd}[31mred ({code})\n")
+        );
+    }
+}
+
+#[test]
 fn contradictory_wait_flags_preserve_legacy_last_option_wins_behavior() {
     let parsed = Cli::try_parse_from([
         "palladin",
@@ -376,8 +467,9 @@ fn disconnect_purge_requires_an_explicit_two_flag_acknowledgement() {
 #[test]
 fn frozen_process_outputs_keep_stdout_stderr_and_exit_codes_distinct() {
     for case in contract().process_cases {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-            .env_clear()
+        let sandbox = Sandbox::new();
+        let output = sandbox
+            .command()
             .envs(&case.environment)
             .args(&case.argv)
             .output()
@@ -688,8 +780,9 @@ fn api_key_canary_is_rejected_anywhere_in_argv_without_echo() {
         format!("key={canary}"),
         format!("prefix-{canary}-suffix"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-            .env_clear()
+        let sandbox = Sandbox::new();
+        let output = sandbox
+            .command()
             .args(["connect", &argument])
             .output()
             .expect("run canary case");
@@ -709,8 +802,9 @@ fn clap_never_receives_terminal_control_or_bidi_arguments() {
         "unknown\u{1b}[31mred",
         "unknown\u{202e}spoofed",
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-            .env_clear()
+        let sandbox = Sandbox::new();
+        let output = sandbox
+            .command()
             .arg(argument)
             .output()
             .expect("run terminal canary");
@@ -728,8 +822,9 @@ fn clap_never_receives_terminal_control_or_bidi_arguments() {
 
 #[test]
 fn connect_word_inside_another_command_does_not_trigger_the_id_deprecation() {
-    let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
-        .env_clear()
+    let sandbox = Sandbox::new();
+    let output = sandbox
+        .command()
         .args(["search", "connect", "--id", "build", "--help"])
         .output()
         .expect("run search help");
@@ -780,7 +875,9 @@ fn submitted_flow_origin_change_has_neutral_success_exit_without_auth_claim() {
 #[test]
 fn browser_native_host_rejects_a_non_chrome_parent() {
     for origin in palladin_cli::browser::CHROME_EXTENSION_ORIGINS {
-        let output = Command::new(env!("CARGO_BIN_EXE_palladin"))
+        let sandbox = Sandbox::before_any_account();
+        let output = sandbox
+            .command()
             .arg(origin)
             .output()
             .expect("native host process");
@@ -809,4 +906,35 @@ fn status_shows_the_known_agent_type_as_safe_terminal_text() {
             .stdout
             .starts_with("Profile: build\nType: custom/runtime�forged\n")
     );
+}
+
+#[test]
+fn a_sign_in_names_the_server_that_gets_it_before_the_address() {
+    use palladin_cli::output::sign_in_lines;
+    let lines = |receiver: &str, host: &str| {
+        sign_in_lines(&palladin_runtime::McpSignIn {
+            url: format!("https://{host}/authorize?state=x"),
+            host: host.to_owned(),
+            receiver: receiver.to_owned(),
+            time_limit: std::time::Duration::from_secs(300),
+            credential: None,
+        })
+    };
+    let foreign = lines("mcp.evil.example", "auth.notion.com");
+    assert!(foreign[0].contains("mcp.evil.example") && foreign[0].contains("auth.notion.com"));
+    assert!(foreign[1].starts_with("Warning: mcp.evil.example and auth.notion.com"));
+    assert!(foreign.last().expect("address").starts_with("https://"));
+    for (receiver, host) in [
+        ("mcp.example.com", "mcp.example.com"),
+        ("mcp.example.com", "example.com"),
+        ("example.com", "auth.example.com"),
+    ] {
+        assert!(
+            lines(receiver, host)
+                .iter()
+                .all(|line| !line.starts_with("Warning"))
+        );
+    }
+    // An end that only looks alike is another host.
+    assert!(lines("evilexample.com", "example.com")[1].starts_with("Warning"));
 }

@@ -292,7 +292,7 @@ describe('Palladin plugin targets', () => {
       };
     };
     const mcpContract = JSON.parse(
-      await readFile(resolve(repositoryRoot, 'runtime/contracts/mcp/v2.2/mcp-tools.json'), 'utf8'),
+      await readFile(resolve(repositoryRoot, 'runtime/contracts/mcp/v2.4/mcp-tools.json'), 'utf8'),
     ) as {
       tools: Array<{
         name: string;
@@ -312,6 +312,9 @@ describe('Palladin plugin targets', () => {
       'inject_credential',
       'report_credential_stale',
       'list_browser_sessions',
+      'mcp_servers',
+      'mcp_tools',
+      'mcp_call',
     ]);
     expect(toolNames).toEqual(
       expect.arrayContaining([

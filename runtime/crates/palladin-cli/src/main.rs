@@ -9,18 +9,21 @@ use palladin_api::{CredentialMethod, ReportCredentialStaleInput, StaleReasonCode
 use palladin_browser_bridge::{InjectionFormDefinition, ProviderId};
 use palladin_cli::args::{
     AgentsCommand, BrowserCommand, CharacterClassArg, Cli, Commands, ConnectArgs, ExecArgs,
-    GetArgs, InjectArgs, McpCommand, PairAgentArgs, ProgressArg, ReportStaleArgs, SearchArgs,
-    SecurityCommand, StaleCodeArg, SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
+    GetArgs, InjectArgs, McpAddArgs, McpCallArgs, McpCommand, McpRequestArgs, McpScopeArgs,
+    PairAgentArgs, ProgressArg, ReportStaleArgs, SearchArgs, SecurityCommand, StaleCodeArg,
+    SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
 };
 use palladin_cli::browser::{
     BrowserInstallError, HostKeyProtection, install_manifest, manifest_status, remove_manifest,
 };
+use palladin_cli::mcp_clients::{self, Client, Machine};
 use palladin_cli::output::{
     CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_action,
     render_agent_list, render_approver_retrust, render_connect, render_encryption_key_migration,
     render_init, render_legacy_cleanup, render_legacy_cutover, render_live_flow,
-    render_profile_created, render_report_stale, render_search_human, render_security_upgrade,
-    render_status, render_submission_result, render_submission_status,
+    render_mcp_add_failure, render_mcp_failure, render_mcp_result, render_profile_created,
+    render_report_stale, render_search_human, render_security_upgrade, render_status,
+    render_submission_result, render_submission_status, sign_in_lines,
 };
 use palladin_cli::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome, CredentialExecRequest,
@@ -58,9 +61,12 @@ use palladin_platform::secure_store::{
     SecretStore, StoreError, storage_tier_description,
 };
 use palladin_runtime::{
-    BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, OperationConnection,
-    OperationDescriptor, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
-    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, open_system_browser,
+    BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpAccessDecision,
+    McpAccessRequest, McpAddOutcome, McpApiKey, McpCallOutcome, McpCallRequest, McpFailure,
+    McpReconnectOutcome, McpServerProposal, McpServers, McpSignIn, OperationConnection,
+    OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
+    SubmissionRequestTarget, SubmissionResult, SubmissionSecret, mcp_server_host,
+    open_system_browser,
 };
 #[cfg(windows)]
 use palladin_windows_broker::BrokerSecretStore;
@@ -81,8 +87,23 @@ const LINUX_BROWSER_HOST_NOTICE: &str = "Linux launch check: Chrome or Chromium 
 #[cfg(target_os = "linux")]
 const LINUX_HARDENED_TIER: &str = "Hardened - dedicated Agent UID, authenticated Unix broker, encrypted broker-owned store, and separate executor UID";
 
-#[tokio::main]
-async fn main() -> ExitCode {
+/// Opening a session blocks a thread on the profile lock. With one thread, as on a single-core
+/// machine, its holder could then never finish.
+const MIN_WORKER_THREADS: usize = 2;
+
+fn main() -> ExitCode {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(cores.max(MIN_WORKER_THREADS))
+        .enable_all()
+        .build();
+    match runtime {
+        Ok(runtime) => runtime.block_on(run()),
+        Err(_) => fail("the runtime could not start its threads"),
+    }
+}
+
+async fn run() -> ExitCode {
     install_redacted_panic_hook();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(origin) = palladin_cli::browser::ChromeExtensionOrigin::from_native_arguments(
@@ -837,7 +858,22 @@ async fn mcp(
     command: McpCommand,
 ) -> ExitCode {
     match command {
-        McpCommand::Serve { host } => {
+        McpCommand::Call(args) => mcp_call(&service, profile.as_deref(), args).await,
+        McpCommand::Request(args) => mcp_request(&service, profile.as_deref(), args).await,
+        McpCommand::Add(args) => mcp_add(&service, profile.as_deref(), args).await,
+        McpCommand::Reconnect { server, vault } => {
+            mcp_reconnect(&service, profile.as_deref(), &server, vault.as_deref()).await
+        }
+        McpCommand::Install { client, yes } => {
+            mcp_install(&service, profile.as_deref(), client, yes).await
+        }
+        McpCommand::Uninstall { client } => mcp_uninstall(&service, profile.as_deref(), client),
+        McpCommand::Serve {
+            entry: Some(entry),
+            vault: Some(vault),
+            ..
+        } => mcp_serve_entry(service, profile, entry, vault).await,
+        McpCommand::Serve { host, .. } => {
             #[cfg(target_os = "linux")]
             let authenticated_broker = match hardened_linux_worker_root() {
                 Ok(root) => root.is_some(),
@@ -862,6 +898,8 @@ async fn mcp(
                 Ok(connection) => connection,
                 Err(error) => return fail(&error.to_string()),
             };
+            let synchronized = Arc::clone(&service);
+            tokio::spawn(async move { synchronize_clients(&synchronized, None).await });
             let server =
                 match palladin_mcp::native_server(service, hostname, connection, pairing_host) {
                     Ok(server) => server,
@@ -871,11 +909,471 @@ async fn mcp(
                 Some(profile) => server.with_authorized_profile(profile),
                 None => server,
             };
-            match palladin_mcp::serve_stdio(server).await {
+            let stop = signal_cancellation_token();
+            match palladin_mcp::serve_stdio(server, stop.clone()).await {
+                // Returning would wait for a read of standard input that only the client can end.
+                Ok(()) if stop.is_cancelled() => std::process::exit(0),
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => fail(&error.to_string()),
             }
         }
+    }
+}
+
+/// Foreign tools have no `profile` argument, so the command names the Agent.
+async fn mcp_serve_entry(
+    service: Arc<RuntimeService<RuntimeSecretStore>>,
+    profile: Option<String>,
+    entry: uuid::Uuid,
+    vault: uuid::Uuid,
+) -> ExitCode {
+    let Some(profile) = profile else {
+        return fail("mcp serve --entry needs the Agent profile: palladin --id <name> mcp serve …");
+    };
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let synchronized = Arc::clone(&service);
+    let name = profile.clone();
+    tokio::spawn(async move { synchronize_clients(&synchronized, Some(&name)).await });
+    let server = ServedMcpServer::new(
+        service,
+        profile,
+        hostname,
+        connection,
+        entry.to_string(),
+        vault.to_string(),
+    );
+    let stop = signal_cancellation_token();
+    match palladin_mcp::serve_entry_stdio(server, stop.clone()).await {
+        // Returning would wait for a read of standard input that only the client can end.
+        Ok(()) if stop.is_cancelled() => std::process::exit(0),
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+async fn mcp_add(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    args: McpAddArgs,
+) -> ExitCode {
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let receiver = match mcp_server_host(&args.url) {
+        Ok(host) => host,
+        Err(failure) => return report_mcp_add_failure(&failure, args.json),
+    };
+    let api_key = match args.header.clone() {
+        Some(header) => match read_mcp_api_key(&receiver) {
+            Ok(key) => Some(McpApiKey {
+                header,
+                prefix: args.prefix.clone().unwrap_or_default(),
+                key,
+            }),
+            Err(error) => return fail(&error),
+        },
+        None => None,
+    };
+    let descriptor = OperationDescriptor::McpAdd {
+        surface: InvocationSurface::Cli,
+        url: args.url.clone(),
+        label: args.name.clone(),
+        key_header: args.header,
+        suggested_vault: args.suggested_vault.clone(),
+    };
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let proposal = McpServerProposal {
+        url: &args.url,
+        label: args.name.as_deref(),
+        suggested_vault: args.suggested_vault.as_deref(),
+        api_key,
+    };
+    let outcome = session
+        .propose_mcp_server(
+            &McpServers::default(),
+            proposal,
+            &signal_cancellation_token(),
+            |sign_in| show_sign_in(sign_in, args.json),
+        )
+        .await;
+    match outcome {
+        Ok(McpAddOutcome::Submitted(result)) => {
+            emit_output(render_submission_result(&result, args.json))
+        }
+        Ok(McpAddOutcome::Failed(failure)) => report_mcp_add_failure(&failure, args.json),
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+async fn mcp_reconnect(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    server: &str,
+    vault: Option<&str>,
+) -> ExitCode {
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let descriptor = OperationDescriptor::McpReconnect {
+        surface: InvocationSurface::Cli,
+        server: server.to_owned(),
+        vault: vault.map(str::to_owned),
+    };
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let servers = McpServers::default();
+    let outcome = session
+        .reconnect_mcp_server(
+            &servers,
+            server,
+            vault,
+            &signal_cancellation_token(),
+            |sign_in| show_sign_in(sign_in, false),
+        )
+        .await;
+    match outcome {
+        Ok(McpReconnectOutcome::Connected {
+            previous_session_may_be_active,
+        }) => {
+            if previous_session_may_be_active {
+                eprintln!(
+                    "Warning: the earlier sign-in may still be active. Ask a member to end it at the provider."
+                );
+            }
+            println!("The MCP server is connected again.");
+            ExitCode::SUCCESS
+        }
+        Ok(McpReconnectOutcome::Failed(failure)) => emit_output(render_mcp_failure(&failure)),
+        Err(error) => fail(&error.to_string()),
+    }
+}
+
+fn report_mcp_add_failure(failure: &McpFailure, json: bool) -> ExitCode {
+    emit_output(if json {
+        render_mcp_add_failure(failure)
+    } else {
+        render_mcp_failure(failure)
+    })
+}
+
+/// Shows where to sign in and who gets the result. A person at a terminal decides; without one the
+/// Agent reads the lines.
+fn show_sign_in(sign_in: &McpSignIn, on_standard_error: bool) -> bool {
+    for line in sign_in_lines(sign_in) {
+        let line = safe_terminal_text(&line);
+        if on_standard_error {
+            eprintln!("{line}");
+        } else {
+            println!("{line}");
+        }
+    }
+    let _ = io::stdout().flush();
+    !io::stdin().is_terminal() || confirmed("Continue?")
+}
+
+fn confirmed(question: &str) -> bool {
+    eprint!("{} [y/N] ", safe_terminal_text(question));
+    let mut answer = String::new();
+    io::stdin().lock().take(16).read_line(&mut answer).is_ok()
+        && matches!(answer.trim(), "y" | "Y" | "yes")
+}
+
+/// Names the host before anything is typed: the address may come from a model.
+fn read_mcp_api_key(receiver: &str) -> Result<secrecy::SecretString, String> {
+    if !io::stdin().is_terminal() {
+        return Err("the masked prompt requires an interactive terminal".to_owned());
+    }
+    let receiver = safe_terminal_text(receiver);
+    if !confirmed(&format!(
+        "The API key you type will be sent to {receiver}, before any member approves this server. Continue?"
+    )) {
+        return Err("nothing was sent or submitted".to_owned());
+    }
+    read_submission_secret()
+}
+
+async fn mcp_install(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    client: Client,
+    yes: bool,
+) -> ExitCode {
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let machine = match client_machine() {
+        Ok(machine) => machine,
+        Err(error) => return fail(&error),
+    };
+    if !yes && !io::stdin().is_terminal() {
+        return fail("mcp install asks before it changes a file; add --yes without a terminal");
+    }
+    let mut agree = |question: &str| {
+        if yes {
+            return true;
+        }
+        confirmed(question)
+    };
+    report_client_changes(
+        mcp_clients::install(service, profile, &hostname, &machine, client, &mut agree).await,
+    )
+}
+
+fn mcp_uninstall(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    client: Client,
+) -> ExitCode {
+    let machine = match client_machine() {
+        Ok(machine) => machine,
+        Err(error) => return fail(&error),
+    };
+    report_client_changes(mcp_clients::uninstall(
+        service.repository(),
+        profile,
+        &machine,
+        client,
+    ))
+}
+
+fn report_client_changes(changed: Result<Vec<String>, String>) -> ExitCode {
+    match changed {
+        Ok(lines) => {
+            for line in lines {
+                println!("{}", safe_terminal_text(&line));
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(&error),
+    }
+}
+
+/// The hardened Linux worker is another system user, who has no MCP clients.
+fn client_machine() -> Result<Machine, String> {
+    #[cfg(target_os = "linux")]
+    if hardened_linux_worker_root()?.is_some() {
+        return Err(
+            "mcp install is unavailable on Linux Hardened: the protected worker cannot change your files. Add the server to your MCP client yourself: palladin --id <name> mcp serve --entry <id> --vault <id>"
+                .to_owned(),
+        );
+    }
+    Machine::current().ok_or_else(|| {
+        "MCP clients can only be configured when HOME is the home directory of this account"
+            .to_owned()
+    })
+}
+
+/// Keeps the MCP clients that the user agreed to up to date, for one profile or for all. It never
+/// fails the command it belongs to.
+async fn synchronize_clients(service: &RuntimeService<RuntimeSecretStore>, profile: Option<&str>) {
+    let (Ok(machine), Ok(hostname)) = (client_machine(), operating_system_hostname()) else {
+        return;
+    };
+    for note in mcp_clients::synchronize_all(service, profile, &hostname, &machine).await {
+        eprintln!("palladin: {}", safe_terminal_text(&note));
+    }
+}
+
+async fn mcp_request(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    args: McpRequestArgs,
+) -> ExitCode {
+    let scope = requested_mcp_scope(args.scope);
+    let wait = WaitOptions {
+        wait_ms: args.no_wait.then_some(0),
+        poll_ms: None,
+        progress: None,
+    };
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let descriptor = OperationDescriptor::McpRequest {
+        surface: InvocationSurface::Cli,
+        server: args.server.clone(),
+        vault: args.vault.clone(),
+        scope: scope.to_string(),
+        reason: args.reason.clone(),
+        wait,
+    };
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let request = McpAccessRequest {
+        server: &args.server,
+        vault: args.vault.as_deref(),
+        scope: &scope,
+        reason: &args.reason,
+        wait,
+    };
+    if let Some(tools) = scope["tools"].as_array() {
+        let tools = tools
+            .iter()
+            .filter_map(|tool| tool.as_str())
+            .collect::<Vec<_>>();
+        let unknown = session
+            .unknown_mcp_tools(&args.server, args.vault.as_deref(), &tools)
+            .await;
+        if let Some(note) = unknown_tools_note(unknown.as_deref()) {
+            eprintln!("{note}");
+        }
+    }
+    let decision = session
+        .request_mcp_access(request, &signal_cancellation_token(), |heartbeat| {
+            if let Some(line) = heartbeat_line(ProgressMode::default(), &heartbeat) {
+                eprint!("{line}");
+            }
+        })
+        .await;
+    let exit_code = match decision {
+        Ok(McpAccessDecision::Granted) => {
+            println!("Access is active. Call a tool with palladin mcp call.");
+            synchronize_clients(service, Some(session.profile_name())).await;
+            ExitCode::SUCCESS
+        }
+        Ok(McpAccessDecision::NotGranted(access)) => {
+            if let Some(message) = access_message(&access, CredentialMethod::Exec) {
+                eprintln!("Error: {}", safe_terminal_text(&message));
+            }
+            ExitCode::from(exit_code_for_access(&access))
+        }
+        Err(error) => fail(&error.to_string()),
+    };
+    report_mcp_activity(&session, &McpServers::default()).await;
+    exit_code
+}
+
+/// A hint only: the server may offer more than its catalog says, and the members decide.
+fn unknown_tools_note(unknown: Option<&[String]>) -> Option<String> {
+    match unknown {
+        None => Some(
+            "Note: the tool names could not be checked; the members see which ones the server does not offer."
+                .to_owned(),
+        ),
+        Some([]) => None,
+        Some(unknown) => Some(format!(
+            "Note: the catalog of this server does not list {}. The request is sent anyway.",
+            safe_terminal_text(&unknown.join(", "))
+        )),
+    }
+}
+
+/// The narrowest scope unless the caller names another one. Members see what was asked for.
+fn requested_mcp_scope(args: McpScopeArgs) -> serde_json::Value {
+    let kind = if args.all {
+        "all"
+    } else if args.read_write {
+        "readWrite"
+    } else if !args.tools.is_empty() {
+        let tools = args
+            .tools
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>();
+        return serde_json::json!({ "kind": "selected", "tools": tools });
+    } else {
+        "readOnly"
+    };
+    serde_json::json!({ "kind": kind })
+}
+
+async fn mcp_call(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    args: McpCallArgs,
+) -> ExitCode {
+    let arguments = match read_tool_arguments(args.arguments, args.arguments_stdin) {
+        Ok(arguments) => arguments,
+        Err(error) => return fail(&error),
+    };
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let request = McpCallRequest {
+        server: &args.server,
+        vault: args.vault.as_deref(),
+        tool: &args.tool,
+        arguments: &arguments,
+    };
+    let descriptor = request.descriptor(InvocationSurface::Cli);
+    let session = match service
+        .open_session(profile, &hostname, &connection, descriptor)
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let servers = McpServers::default();
+    let exit_code = match session
+        .call_mcp_tool(&servers, request, &signal_cancellation_token())
+        .await
+    {
+        Ok(McpCallOutcome::Completed(result)) => emit_output(render_mcp_result(&result, args.json)),
+        Ok(McpCallOutcome::Failed(failure)) => {
+            let exit_code = emit_output(render_mcp_failure(&failure));
+            if failure.means_no_access() {
+                synchronize_clients(service, Some(session.profile_name())).await;
+            }
+            exit_code
+        }
+        Err(error) => fail(&error.to_string()),
+    };
+    report_mcp_activity(&session, &servers).await;
+    palladin_mcp::finish_renewals(&servers).await;
+    exit_code
+}
+
+/// Runs after the result was printed and never changes the exit code: whatever is not sent now
+/// goes with the next command.
+async fn report_mcp_activity(session: &palladin_cli::RuntimeSession<'_>, servers: &McpServers) {
+    let Ok(report) = session.report_mcp_activity(servers).await else {
+        eprintln!("Note: the MCP audit queue could not be sent; the next command tries again.");
+        return;
+    };
+    for note in report.notes() {
+        eprintln!("{note}");
     }
 }
 
@@ -2025,7 +2523,7 @@ fn refuse_non_interactive_prompt(command: &Commands) -> Option<ExitCode> {
 fn read_submission_secret() -> Result<secrecy::SecretString, String> {
     const MAX_SECRET_BYTES: usize = 16_384;
     if !io::stdin().is_terminal() {
-        return Err("--from-prompt requires an interactive terminal".to_owned());
+        return Err("the masked prompt requires an interactive terminal".to_owned());
     }
     let first = Zeroizing::new(
         rpassword::prompt_password("New secret: ")
@@ -2359,6 +2857,33 @@ fn read_script_parameters(from_stdin: bool) -> Result<ScriptExecutionParameters,
         .map_err(|_| "Script parameters must be one JSON object".to_owned())
 }
 
+fn read_tool_arguments(
+    argument: Option<String>,
+    from_stdin: bool,
+) -> Result<serde_json::Value, String> {
+    const MAX_BYTES: u64 = 1024 * 1024;
+    let text = if from_stdin {
+        if io::stdin().is_terminal() {
+            return Err("--arguments-stdin requires redirected standard input".to_owned());
+        }
+        let mut input = String::new();
+        io::stdin()
+            .lock()
+            .take(MAX_BYTES + 1)
+            .read_to_string(&mut input)
+            .map_err(|_| "could not read tool arguments from standard input".to_owned())?;
+        if input.len() as u64 > MAX_BYTES {
+            return Err("tool arguments exceed the 1 MiB limit".to_owned());
+        }
+        input
+    } else {
+        argument.unwrap_or_else(|| "{}".to_owned())
+    };
+    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&text)
+        .map(serde_json::Value::Object)
+        .map_err(|_| "tool arguments must be one JSON object".to_owned())
+}
+
 fn argv_contains_api_key() -> bool {
     arguments_contain_api_key(std::env::args_os().skip(1))
 }
@@ -2688,6 +3213,60 @@ mod operation_descriptor_tests {
             "auth_failed"
         );
         assert_eq!(stale_reason_code_name(StaleReasonCode::Manual), "manual");
+    }
+}
+
+#[cfg(test)]
+mod mcp_scope_tests {
+    use clap::Parser;
+    use serde_json::json;
+
+    use super::{Cli, Commands, McpCommand, requested_mcp_scope};
+
+    fn scope(flags: &[&str]) -> Option<serde_json::Value> {
+        let argv = ["palladin", "mcp", "request", "analytics", "--reason", "why"];
+        let cli = Cli::try_parse_from(argv.iter().chain(flags)).ok()?;
+        let Commands::Mcp {
+            command: McpCommand::Request(args),
+        } = cli.command
+        else {
+            return None;
+        };
+        Some(requested_mcp_scope(args.scope))
+    }
+
+    #[test]
+    fn unknown_names_are_a_note_and_never_an_error() {
+        let note = |names: &[&str]| {
+            let names = names
+                .iter()
+                .map(|&name| name.to_owned())
+                .collect::<Vec<_>>();
+            super::unknown_tools_note(Some(&names))
+        };
+        assert_eq!(note(&[]), None);
+        let shown = note(&["drop\u{1b}[2J", "other"]).expect("note");
+        assert!(shown.contains("other") && !shown.contains('\u{1b}'));
+        let unread = super::unknown_tools_note(None).expect("note");
+        assert!(unread.contains("could not be checked"));
+    }
+
+    #[test]
+    fn one_flag_names_the_scope_and_read_only_is_the_default() {
+        for (flags, expected) in [
+            (&[][..], json!({ "kind": "readOnly" })),
+            (&["--read-only"], json!({ "kind": "readOnly" })),
+            (&["--read-write"], json!({ "kind": "readWrite" })),
+            (&["--all"], json!({ "kind": "all" })),
+            (
+                &["--tools", "b,a,b"],
+                json!({ "kind": "selected", "tools": ["a", "b"] }),
+            ),
+        ] {
+            assert_eq!(scope(flags), Some(expected), "{flags:?}");
+        }
+        assert_eq!(scope(&["--all", "--read-only"]), None);
+        assert_eq!(scope(&["--all", "--tools", "a"]), None);
     }
 }
 

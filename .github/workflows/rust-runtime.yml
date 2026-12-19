@@ -132,6 +132,9 @@ jobs:
       - name: Verify release Chrome parent rejection and platform gate
         run: cargo test --release --locked --target ${{ matrix.target }} -p palladin-cli --bin palladin --test cli_contract browser
       - run: ./target/${{ matrix.target }}/release/palladin --version
+      - name: Release build has no test account directory
+        shell: bash
+        run: "! grep -aq PALLADIN_TEST_ACCOUNT_DIRECTORY ./target/${{ matrix.target }}/release/palladin"
       - name: Hardened build fails closed without Developer ID provisioning
         shell: bash
         env:
@@ -245,6 +248,9 @@ jobs:
           }
       - run: cargo build --release --locked --target ${{ matrix.target }} -p palladin-cli
       - run: ./target/${{ matrix.target }}/release/palladin.exe --version
+      - name: Release build has no test account directory
+        shell: bash
+        run: "! grep -aq PALLADIN_TEST_ACCOUNT_DIRECTORY ./target/${{ matrix.target }}/release/palladin.exe"
       - run: cargo build --release --locked --target ${{ matrix.target }} -p palladin-windows-broker -p palladin-windows-executor --bins
       - name: Stage the attested CLI as the fixed broker worker
         shell: pwsh
@@ -436,6 +442,9 @@ jobs:
           CC: musl-gcc
       - run: ./target/${{ matrix.gnu_target }}/release/palladin --version
       - run: ./target/${{ matrix.musl_target }}/release/palladin --version
+      - name: Release build has no test account directory
+        shell: bash
+        run: "! grep -aq PALLADIN_TEST_ACCOUNT_DIRECTORY ./target/${{ matrix.gnu_target }}/release/palladin ./target/${{ matrix.musl_target }}/release/palladin"
       - name: Build glibc npm and system packages
         working-directory: .
         shell: bash

@@ -1,3 +1,4 @@
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,8 +13,10 @@ use palladin_crypto::{
     encrypt_reason,
 };
 use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
-use reqwest::{Method, StatusCode, header::HeaderValue};
+use reqwest::header::{DATE, HeaderValue};
+use reqwest::{Method, StatusCode};
 use thiserror::Error;
+use time::{OffsetDateTime, PrimitiveDateTime};
 
 use crate::types::{
     AgentDiscoveryDeltaBody, AgentDiscoverySnapshotBody, AgentEncryptionKeyStatus,
@@ -25,8 +28,15 @@ use palladin_crypto::agent_request::{
     REQUEST_SIGNATURE_VERSION, generate_nonce_base64, sign_request, sign_request_v2,
 };
 
+mod mcp;
 mod submissions;
 
+pub use mcp::{
+    McpAccessItem, McpAccessPage, McpAccessResponse, McpAuthorizationSource, McpCatalogChanges,
+    McpCatalogResponse, McpConnectionState, McpEntryDeliveryPolicy, McpLeasePurpose,
+    McpReconnectReason, McpRefreshLease, McpRejection, McpToolCallEvent, McpToolCallOutcome,
+    McpVaultEntry,
+};
 pub use submissions::{
     AgentSubmissionList, AgentSubmissionSummary, ApproverManifestsResponse, SubmissionAccepted,
     SubmissionDecision, SubmissionRejection, SubmissionTargetResponse,
@@ -295,9 +305,35 @@ pub struct ApiClient {
     agent_key_identifier: String,
     hostname: HeaderValue,
     signing: Option<SigningContext>,
+    /// Palladin's clock minus the local one, from the `Date` of the latest response.
+    clock_offset_seconds: Mutex<Option<i64>>,
 }
 
 impl ApiClient {
+    /// Palladin's clock minus the local one in seconds, once a response told it.
+    #[must_use]
+    pub fn clock_offset(&self) -> Option<i64> {
+        *self
+            .clock_offset_seconds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Uses what an earlier client of the same server learned, until a response says better.
+    pub fn assume_clock_offset(&self, seconds: i64) {
+        self.clock_offset_seconds
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(seconds);
+    }
+
+    /// The current time by Palladin's clock, once a response told it.
+    #[must_use]
+    pub fn palladin_time(&self) -> Option<OffsetDateTime> {
+        let offset = time::Duration::seconds(self.clock_offset()?);
+        Some(OffsetDateTime::now_utc().saturating_add(offset))
+    }
+
     pub fn encrypt_access_reason(
         &self,
         reason: &str,
@@ -349,6 +385,7 @@ impl ApiClient {
             agent_key_identifier: agent_key_identifier.to_owned(),
             hostname,
             signing,
+            clock_offset_seconds: Mutex::new(None),
         })
     }
 
@@ -689,10 +726,14 @@ impl ApiClient {
             )
             .await?;
         match response.status() {
-            StatusCode::OK
-            | StatusCode::ACCEPTED
-            | StatusCode::FORBIDDEN
-            | StatusCode::TOO_MANY_REQUESTS => {
+            StatusCode::FORBIDDEN => {
+                let (_, body) = read_bounded_response(response).await?;
+                if is_mcp_call_only(&body) {
+                    return Err(ApiError::McpCallOnly);
+                }
+                serde_json::from_slice(&body).map_err(|_| ApiError::InvalidResponse)
+            }
+            StatusCode::OK | StatusCode::ACCEPTED | StatusCode::TOO_MANY_REQUESTS => {
                 response.json().await.map_err(|_| ApiError::InvalidResponse)
             }
             StatusCode::BAD_REQUEST if options.encrypted_reason.is_none() => {
@@ -903,7 +944,17 @@ impl ApiClient {
                                 | StatusCode::SERVICE_UNAVAILABLE
                                 | StatusCode::GATEWAY_TIMEOUT
                         ) => {}
-                Ok(response) => return Ok(response),
+                Ok(response) => {
+                    if let Some(date) = response.headers().get(DATE).and_then(http_date) {
+                        let offset =
+                            date.unix_timestamp() - OffsetDateTime::now_utc().unix_timestamp();
+                        *self
+                            .clock_offset_seconds
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner) = Some(offset);
+                    }
+                    return Ok(response);
+                }
                 Err(_) if attempt + 1 < attempts => {}
                 Err(_) => return Err(ApiError::Transport),
             }
@@ -911,6 +962,16 @@ impl ApiClient {
         }
         Err(ApiError::Transport)
     }
+}
+
+/// `Tue, 15 Nov 1994 08:12:31 GMT`, the only form a server may generate (RFC 9110).
+fn http_date(value: &HeaderValue) -> Option<OffsetDateTime> {
+    const FORMAT: &str =
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT";
+    let format = time::format_description::parse_borrowed::<2>(FORMAT).ok()?;
+    PrimitiveDateTime::parse(value.to_str().ok()?, &format)
+        .ok()
+        .map(PrimitiveDateTime::assume_utc)
 }
 
 async fn decode_bounded_success<T: serde::de::DeserializeOwned>(
@@ -1036,6 +1097,11 @@ fn header(value: &str) -> Result<HeaderValue, ApiError> {
     HeaderValue::from_str(value).map_err(|_| ApiError::InvalidInput)
 }
 
+fn is_mcp_call_only(body: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(body)
+        .is_ok_and(|body| body["code"] == "mcp-call-only")
+}
+
 fn script_execution_denial_reason(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
     let errors = value.pointer("/errors/generalErrors")?.as_array()?;
@@ -1094,6 +1160,12 @@ pub enum ApiError {
     ScriptInvalidPackage,
     #[error("Agent Submission was rejected")]
     SubmissionRejected(SubmissionRejection),
+    #[error("{0}")]
+    McpRejected(McpRejection),
+    #[error(
+        "mcp-call-only: this Entry is an MCP server and its credential is never released; use palladin mcp call"
+    )]
+    McpCallOnly,
 }
 
 #[cfg(test)]
@@ -1161,6 +1233,21 @@ mod tests {
             super::pairing_public_key_hint(&legacy),
             Err(ApiError::InvalidInput)
         );
+    }
+
+    #[test]
+    fn only_the_http_date_form_sets_the_clock() {
+        let parse =
+            |text: &'static str| super::http_date(&reqwest::header::HeaderValue::from_static(text));
+        let date = parse("Tue, 15 Nov 1994 08:12:31 GMT").expect("HTTP date");
+        assert_eq!(date.unix_timestamp(), 784_887_151);
+        for other in [
+            "",
+            "1994-11-15T08:12:31Z",
+            "Tue, 15 Nov 1994 08:12:31 +0200",
+        ] {
+            assert!(parse(other).is_none(), "{other}");
+        }
     }
 
     #[test]
@@ -1369,6 +1456,25 @@ mod tests {
             .expect_err("POST must fail without retry");
         assert_eq!(error, ApiError::Http(503));
         assert_eq!(post_requests.lock().expect("requests").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_mcp_entry_never_releases_a_credential_and_names_the_right_command() {
+        let (host, _) = response_server(vec![
+            (403, r#"{"code":"mcp-call-only"}"#),
+            (403, r#"{"access":"denied"}"#),
+        ])
+        .await;
+        let api = client(&host, vec![8; 32], Duration::from_secs(1));
+        let options = GetCredentialOptions::default();
+        let error = api
+            .get_credential("vault", "entry", &options)
+            .await
+            .expect_err("call only");
+        assert_eq!(error, ApiError::McpCallOnly);
+        assert!(error.to_string().contains("palladin mcp call"));
+        let denied = api.get_credential("vault", "entry", &options).await;
+        assert_eq!(denied, Ok(crate::CredentialAccess::Denied));
     }
 
     #[tokio::test]

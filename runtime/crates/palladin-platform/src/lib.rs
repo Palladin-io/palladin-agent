@@ -108,8 +108,82 @@ pub fn convenience_secrets_root() -> Result<PathBuf, PlatformError> {
     Ok(account_home()?.join(".palladin-secrets"))
 }
 
-#[cfg(unix)]
+/// Names the account directory for tests that start the program. A release build does not know it.
+#[cfg(debug_assertions)]
+pub const TEST_ACCOUNT_DIRECTORY: &str = "PALLADIN_TEST_ACCOUNT_DIRECTORY";
+
+#[cfg(not(debug_assertions))]
 fn account_home() -> Result<PathBuf, PlatformError> {
+    os_account_home()
+}
+
+#[cfg(debug_assertions)]
+fn account_home() -> Result<PathBuf, PlatformError> {
+    let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    debug_account_home(
+        std::env::var_os(TEST_ACCOUNT_DIRECTORY).map(PathBuf::from),
+        std::env::var_os(home).map(PathBuf::from),
+        os_account_home,
+    )
+}
+
+/// Whether the key store of the operating-system account may be used. Not for a test that named its
+/// own account directory: the store belongs to the account, not to the directory.
+#[must_use]
+pub(crate) fn account_key_store_allowed() -> bool {
+    #[cfg(debug_assertions)]
+    return key_store_allowed_with(std::env::var_os(TEST_ACCOUNT_DIRECTORY).as_deref());
+    #[cfg(not(debug_assertions))]
+    true
+}
+
+#[cfg(debug_assertions)]
+fn key_store_allowed_with(test_directory: Option<&std::ffi::OsStr>) -> bool {
+    test_directory.is_none()
+}
+
+/// Where a debug build given these two variables would look for its profiles. The tests ask before
+/// they start the program.
+#[cfg(debug_assertions)]
+pub fn root_for_test(
+    test_directory: Option<&std::path::Path>,
+    home: Option<&std::path::Path>,
+) -> Result<PathBuf, PlatformError> {
+    let owned = |path: &std::path::Path| path.to_path_buf();
+    let home = debug_account_home(test_directory.map(owned), home.map(owned), os_account_home)?;
+    Ok(home.join(".palladin"))
+}
+
+/// A debug build started with another or no home directory is a test. It never gets the profiles of
+/// the account, also when its author forgot to name a directory.
+#[cfg(debug_assertions)]
+fn debug_account_home(
+    test_directory: Option<PathBuf>,
+    home: Option<PathBuf>,
+    account: impl FnOnce() -> Result<PathBuf, PlatformError>,
+) -> Result<PathBuf, PlatformError> {
+    let account = account()?;
+    let real = |path: &std::path::Path| path.canonicalize().ok();
+    if let Some(directory) = test_directory {
+        // It has to exist and must not be the account's own.
+        return match (real(&directory), real(&account)) {
+            (Some(named), Some(own)) if directory.is_absolute() && named != own => Ok(directory),
+            _ => Err(PlatformError::AccountDirectoryUnavailable),
+        };
+    }
+    if home
+        .as_deref()
+        .and_then(real)
+        .is_some_and(|home| Some(home) == real(&account))
+    {
+        Ok(account)
+    } else {
+        Err(PlatformError::AccountDirectoryUnavailable)
+    }
+}
+
+#[cfg(unix)]
+fn os_account_home() -> Result<PathBuf, PlatformError> {
     use nix::unistd::{Uid, User};
 
     let user = User::from_uid(Uid::current()).map_err(|_| PlatformError::AccountLookupFailed)?;
@@ -118,7 +192,7 @@ fn account_home() -> Result<PathBuf, PlatformError> {
 }
 
 #[cfg(windows)]
-fn account_home() -> Result<PathBuf, PlatformError> {
+fn os_account_home() -> Result<PathBuf, PlatformError> {
     use directories::BaseDirs;
 
     let base = BaseDirs::new().ok_or(PlatformError::AccountDirectoryUnavailable)?;
@@ -157,7 +231,9 @@ pub fn keychain_protection_upgrade() -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{current, palladin_root};
+    #[cfg(debug_assertions)]
+    use super::debug_account_home;
+    use super::{current, os_account_home};
 
     #[test]
     fn reports_only_compile_time_platform_metadata() {
@@ -178,8 +254,40 @@ mod tests {
 
     #[test]
     fn data_root_comes_from_an_absolute_os_account_directory() {
-        let root = palladin_root().expect("OS account directory");
-        assert!(root.is_absolute());
-        assert!(root.ends_with(".palladin"));
+        let account = os_account_home().expect("OS account directory");
+        assert!(account.is_absolute());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_test_never_gets_the_directory_of_the_account() {
+        let account = tempfile::tempdir().expect("account");
+        let other = tempfile::tempdir().expect("other");
+        let home = |test: Option<&std::path::Path>, home: Option<&std::path::Path>| {
+            let path = |path: &std::path::Path| path.to_path_buf();
+            debug_account_home(test.map(path), home.map(path), || {
+                Ok(account.path().to_path_buf())
+            })
+            .ok()
+        };
+        assert_eq!(
+            home(None, Some(account.path())),
+            Some(account.path().to_path_buf())
+        );
+        assert_eq!(home(None, Some(other.path())), None);
+        assert_eq!(home(None, None), None);
+        assert!(super::key_store_allowed_with(None));
+        assert!(!super::key_store_allowed_with(Some(
+            other.path().as_os_str()
+        )));
+        assert_eq!(home(Some(account.path()), None), None);
+        assert_eq!(home(Some(&other.path().join("missing")), None), None);
+        for named in [Some(account.path()), None] {
+            assert_eq!(
+                home(Some(other.path()), named),
+                Some(other.path().to_path_buf())
+            );
+        }
+        assert_eq!(home(Some("relative".as_ref()), Some(account.path())), None);
     }
 }
