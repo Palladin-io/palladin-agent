@@ -2218,6 +2218,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "url",
  "zeroize",
 ]
 
