@@ -237,7 +237,7 @@ where
         .await?;
     if operation.submission_id.is_none()
         && let Some(rp_id) = session
-            .discovered_passkey_rp_id(operation.vault_id, operation.entry_id, operation.reason)
+            .discovered_passkey_rp_id(operation.vault_id, operation.entry_id)
             .await?
     {
         return passkey_flow(

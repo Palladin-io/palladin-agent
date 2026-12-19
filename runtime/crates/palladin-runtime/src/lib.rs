@@ -5714,35 +5714,29 @@ impl RuntimeSession<'_> {
     }
 
     /// The rpId of a passkey Entry from the signed discovery index, to arm a sign-in before any
-    /// Grant use is spent; `None` when the Entry is not a known passkey. Like the unsupported
-    /// type check, an unindexed Entry syncs only for a new request with a reason, and a failed
-    /// sync falls back to the ordinary Inject path. Signing checks the rpId bound in the Grant.
+    /// Grant use is spent; `None` when the Entry is not a passkey. An Entry missing from the
+    /// cache is synchronized first, and a failed lookup stops Inject before credential delivery:
+    /// the ordinary path would spend a passkey Grant use without a page request. Signing later
+    /// checks the rpId bound in the Grant itself.
     pub async fn discovered_passkey_rp_id(
         &self,
         vault_id: &str,
         entry_id: &str,
-        reason: Option<&str>,
     ) -> Result<Option<String>, RuntimeError> {
         self.ensure_operation(RuntimeOperation::InjectCredential)?;
-        if self.ensure_discovery_cache_loaded().await.is_err() {
-            return Ok(None);
+        if self.ensure_discovery_cache_loaded().await.is_ok() {
+            let index = self.discovery.lock().await;
+            if index.entry_type(vault_id, entry_id).is_some() {
+                return Ok(index.passkey_rp_id(vault_id, entry_id).map(str::to_owned));
+            }
         }
-        let indexed = self
-            .discovery
-            .lock()
-            .await
-            .entry_type(vault_id, entry_id)
-            .is_some();
-        if !indexed && reason.is_some_and(|reason| !reason.trim().is_empty()) {
-            let _ = self.sync_discovery_index(false).await;
-            self.ensure_authorized()?;
-        }
-        Ok(self
-            .discovery
-            .lock()
-            .await
-            .passkey_rp_id(vault_id, entry_id)
-            .map(str::to_owned))
+        let (_, rp_id) = self
+            .read_synced_discovery(|index| {
+                index.passkey_rp_id(vault_id, entry_id).map(str::to_owned)
+            })
+            .await?;
+        self.ensure_authorized()?;
+        Ok(rp_id)
     }
 
     pub async fn authenticated_inject_username(
@@ -10746,6 +10740,55 @@ mod tests {
 
         assert_eq!(username.as_deref().map(String::as_str), Some("alice"));
         assert_eq!(requests.lock().expect("requests").len(), 5);
+    }
+
+    #[tokio::test]
+    async fn an_uncached_passkey_is_resolved_before_any_credential_request() {
+        let passkey = json!({
+            "schema": "palladin.agent-discovery.v1", "entryType": "passkey",
+            "agentLabel": "Example passkey", "capabilities": ["inject"],
+            "fields": [{"id": "passkey.rpId", "value": "example.com"}]
+        });
+        let encryption = agent_keys();
+        let (manifest, responses) = discovery_sync_responses(&encryption, &passkey);
+        let (host, requests) = response_server_owned(responses).await;
+        let session = syncing_session(
+            host,
+            encryption,
+            manifest,
+            RuntimeOperation::InjectCredential,
+        );
+
+        let rp_id = session
+            .discovered_passkey_rp_id(TEST_VAULT_ID, TEST_ENTRY_ID)
+            .await
+            .expect("synchronized lookup");
+
+        assert_eq!(rp_id.as_deref(), Some("example.com"));
+        assert!(
+            requests
+                .lock()
+                .expect("requests")
+                .iter()
+                .all(|request| !request.contains("/credential")),
+            "no credential request before the passkey is known"
+        );
+
+        let (host, _) = response_server_owned(vec![(500, "{}".to_owned())]).await;
+        let (manifest, _) = discovery_sync_responses(&agent_keys(), &passkey);
+        let failing = syncing_session(
+            host,
+            agent_keys(),
+            manifest,
+            RuntimeOperation::InjectCredential,
+        );
+        assert!(
+            failing
+                .discovered_passkey_rp_id(TEST_VAULT_ID, TEST_ENTRY_ID)
+                .await
+                .is_err(),
+            "an unresolved Entry type stops Inject before delivery"
+        );
     }
 
     #[tokio::test]
