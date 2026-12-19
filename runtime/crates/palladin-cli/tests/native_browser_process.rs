@@ -11,12 +11,16 @@ use palladin_cli::browser::local_socket_path;
 use palladin_cli::native_browser::ExtensionClient;
 use serde_json::{Value, json};
 
+#[path = "../../palladin-inject/src/transport/test_socket_root.rs"]
+mod test_socket_root;
+use test_socket_root::socket_root;
+
 const TEST_ROOT_ENV: &str = "PALLADIN_NATIVE_HOST_TEST_ROOT";
 const FIXTURE_IDENTITY: [u8; 64] = [71_u8; 64];
 
 #[tokio::test]
 async fn cli_authenticates_a_separate_host_process_before_prepare() {
-    let temporary = tempfile::tempdir().expect("temporary root");
+    let temporary = socket_root();
     let mut child = Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--ignored",
