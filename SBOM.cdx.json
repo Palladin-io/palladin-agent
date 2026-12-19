@@ -5327,11 +5327,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/palladin-crypto-primitives@0.22.0",
+      "bom-ref": "pkg:cargo/palladin-crypto-primitives@0.24.0",
       "type": "library",
       "name": "palladin-crypto-primitives",
-      "version": "0.22.0",
-      "purl": "pkg:cargo/palladin-crypto-primitives@0.22.0",
+      "version": "0.24.0",
+      "purl": "pkg:cargo/palladin-crypto-primitives@0.24.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
@@ -5346,16 +5346,16 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?tag=v0.22.0#397b1f33a356eadb237c8894ec0d79bb6eae8a2c"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=25016c08d20cc489f2a775d70ce226ddc9816dac#25016c08d20cc489f2a775d70ce226ddc9816dac"
         }
       ]
     },
     {
-      "bom-ref": "pkg:cargo/palladin-crypto@0.22.0",
+      "bom-ref": "pkg:cargo/palladin-crypto@0.24.0",
       "type": "library",
       "name": "palladin-crypto",
-      "version": "0.22.0",
-      "purl": "pkg:cargo/palladin-crypto@0.22.0",
+      "version": "0.24.0",
+      "purl": "pkg:cargo/palladin-crypto@0.24.0",
       "licenses": [
         {
           "expression": "Apache-2.0"
@@ -5370,7 +5370,7 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?tag=v0.22.0#397b1f33a356eadb237c8894ec0d79bb6eae8a2c"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=25016c08d20cc489f2a775d70ce226ddc9816dac#25016c08d20cc489f2a775d70ce226ddc9816dac"
         }
       ]
     },
@@ -5519,11 +5519,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/palladin-mldsa@0.22.0",
+      "bom-ref": "pkg:cargo/palladin-mldsa@0.24.0",
       "type": "library",
       "name": "palladin-mldsa",
-      "version": "0.22.0",
-      "purl": "pkg:cargo/palladin-mldsa@0.22.0",
+      "version": "0.24.0",
+      "purl": "pkg:cargo/palladin-mldsa@0.24.0",
       "licenses": [
         {
           "expression": "Apache-2.0 AND (Apache-2.0 OR ISC OR MIT)"
@@ -5538,7 +5538,7 @@
       "properties": [
         {
           "name": "palladin:cargo-source",
-          "value": "git+https://github.com/Palladin-io/palladin-crypto?tag=v0.22.0#397b1f33a356eadb237c8894ec0d79bb6eae8a2c"
+          "value": "git+https://github.com/Palladin-io/palladin-crypto?rev=25016c08d20cc489f2a775d70ce226ddc9816dac#25016c08d20cc489f2a775d70ce226ddc9816dac"
         }
       ]
     },

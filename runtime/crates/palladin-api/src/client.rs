@@ -708,7 +708,9 @@ impl ApiClient {
             encrypted_reason: options.encrypted_reason.as_ref(),
             method: options.method.map(|method| method.backend_name()),
             requested_methods,
-            include_discovery_binding: (options.method == Some(crate::CredentialMethod::Inject))
+            include_discovery_binding: options
+                .method
+                .is_some_and(crate::CredentialMethod::is_origin_bound)
                 .then_some(true),
         })
         .map_err(|_| ApiError::InvalidInput)?;

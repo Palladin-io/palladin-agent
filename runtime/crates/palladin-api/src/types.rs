@@ -1,7 +1,7 @@
 use palladin_crypto::{
     AgentWrappedVaultKey, EncryptedCredential, EncryptedReasonEnvelope, MemberSecretEnvelope,
     ScriptExecutionEncryptedPackage, ScriptExecutionParameter, VaultEntryKeyEnvelope,
-    VaultSigningKeyChainItem,
+    VaultSigningKeyChainItem, grant_methods,
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -142,6 +142,8 @@ pub enum CredentialMethod {
     Get,
     Exec,
     Inject,
+    Hermes,
+    Playwright,
 }
 
 impl CredentialMethod {
@@ -150,7 +152,27 @@ impl CredentialMethod {
             Self::Get => "Get",
             Self::Exec => "Exec",
             Self::Inject => "Inject",
+            Self::Hermes => "Hermes",
+            Self::Playwright => "Playwright",
         }
+    }
+
+    /// The GrantMethods bit of palladin-protocol `contracts/grant-methods/v1`.
+    #[must_use]
+    pub const fn bit(self) -> u16 {
+        match self {
+            Self::Get => grant_methods::GET,
+            Self::Exec => grant_methods::EXEC,
+            Self::Inject => grant_methods::INJECT,
+            Self::Hermes => grant_methods::HERMES,
+            Self::Playwright => grant_methods::PLAYWRIGHT,
+        }
+    }
+
+    /// Inject, Hermes and Playwright deliver to an origin that must match the Entry URL.
+    #[must_use]
+    pub const fn is_origin_bound(self) -> bool {
+        grant_methods::is_origin_bound(self.bit())
     }
 }
 
@@ -161,56 +183,19 @@ pub struct GetCredentialOptions {
     pub requested_methods: Vec<CredentialMethod>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-pub enum ApprovedCredentialMethods {
-    #[serde(rename = "get")]
-    Get,
-    #[serde(rename = "exec")]
-    Exec,
-    #[serde(rename = "get, exec")]
-    GetExec,
-    #[serde(rename = "inject")]
-    Inject,
-    #[serde(rename = "get, inject")]
-    GetInject,
-    #[serde(rename = "exec, inject")]
-    ExecInject,
-    #[serde(rename = "get, exec, inject")]
-    GetExecInject,
-}
-
-impl ApprovedCredentialMethods {
-    const fn bits(self) -> u16 {
-        match self {
-            Self::Get => 1,
-            Self::Exec => 2,
-            Self::GetExec => 3,
-            Self::Inject => 4,
-            Self::GetInject => 5,
-            Self::ExecInject => 6,
-            Self::GetExecInject => 7,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
-#[serde(untagged)]
-enum ApprovedCredentialMethodsWire {
-    Named(ApprovedCredentialMethods),
-    Numeric(u16),
-}
-
-impl ApprovedCredentialMethodsWire {
-    fn into_bits<E: de::Error>(self) -> Result<u16, E> {
-        let bits = match self {
-            Self::Named(methods) => methods.bits(),
-            Self::Numeric(bits) => bits,
-        };
-        (1..=7)
-            .contains(&bits)
-            .then_some(bits)
-            .ok_or_else(|| E::custom("approved methods contain unsupported bits"))
-    }
+/// Decodes `approvedMethods` against the GrantMethods registry: a FULL Grant may also approve
+/// Call, a granular Grant only credential delivery methods; unregistered bits fail closed.
+fn approved_methods_for<E: de::Error>(
+    grant_type: CredentialGrantType,
+    bits: u16,
+) -> Result<u16, E> {
+    let allowed = match grant_type {
+        CredentialGrantType::Granular => grant_methods::CREDENTIAL_DELIVERY_MASK,
+        CredentialGrantType::Full => grant_methods::FULL_GRANT_MASK,
+    };
+    (bits & grant_methods::CREDENTIAL_DELIVERY_MASK != 0 && bits & !allowed == 0)
+        .then_some(bits)
+        .ok_or_else(|| E::custom("approved methods contain unsupported bits"))
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -314,7 +299,7 @@ struct CredentialAccessWire {
     vault_id: Option<String>,
     agent_id: Option<String>,
     agent_access_epoch: Option<u32>,
-    approved_methods: Option<ApprovedCredentialMethodsWire>,
+    approved_methods: Option<u16>,
     entry_id: Option<String>,
     grant_type: Option<CredentialGrantType>,
     delivery_policy: Option<GrantDeliveryPolicyWire>,
@@ -358,10 +343,6 @@ impl<'de> Deserialize<'de> for CredentialAccess {
         D: Deserializer<'de>,
     {
         let wire = CredentialAccessWire::deserialize(deserializer)?;
-        let approved_methods = wire
-            .approved_methods
-            .map(ApprovedCredentialMethodsWire::into_bits)
-            .transpose()?;
         let delivery_policy = wire
             .delivery_policy
             .map(GrantDeliveryPolicyWire::into_code)
@@ -370,7 +351,7 @@ impl<'de> Deserialize<'de> for CredentialAccess {
             && wire.vault_id.is_none()
             && wire.agent_id.is_none()
             && wire.agent_access_epoch.is_none()
-            && approved_methods.is_none()
+            && wire.approved_methods.is_none()
             && wire.entry_id.is_none()
             && wire.grant_type.is_none()
             && delivery_policy.is_none()
@@ -434,8 +415,11 @@ impl<'de> Deserialize<'de> for CredentialAccess {
                     agent_access_epoch: wire
                         .agent_access_epoch
                         .ok_or_else(|| de::Error::missing_field("agentAccessEpoch"))?,
-                    approved_methods: approved_methods
-                        .ok_or_else(|| de::Error::missing_field("approvedMethods"))?,
+                    approved_methods: approved_methods_for(
+                        grant_type,
+                        wire.approved_methods
+                            .ok_or_else(|| de::Error::missing_field("approvedMethods"))?,
+                    )?,
                     entry_id: wire
                         .entry_id
                         .ok_or_else(|| de::Error::missing_field("entryId"))?,
@@ -477,34 +461,6 @@ impl<'de> Deserialize<'de> for CredentialAccess {
             _ => Err(de::Error::custom("invalid credential access response")),
         }
     }
-}
-
-#[derive(Debug, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct GrantedCredential {
-    pub organization_id: String,
-    pub vault_id: String,
-    pub grant_id: String,
-    pub agent_id: String,
-    pub entry_id: String,
-    pub approved_methods: ApprovedCredentialMethods,
-    pub label: String,
-    pub grant_envelope_revision: String,
-    pub entry_revision: String,
-    pub protocol_version: u16,
-    pub algorithm_suite: u16,
-    pub grant_key_version: u32,
-    pub member_key_generation: u32,
-    pub recipient_agent_key_version: u32,
-    pub field_ids: Vec<String>,
-    pub ciphertext: String,
-    pub nonce: String,
-    pub agent_wrapped_grant_dek: String,
-    pub agent_wrapper_suite: u16,
-    pub agent_key_fingerprint: String,
-    pub envelope_expires_at: Option<String>,
-    pub envelope_remaining_uses: Option<u32>,
-    pub url_domain: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
@@ -873,8 +829,8 @@ pub(crate) struct StaleRequestBody {
 #[cfg(test)]
 mod tests {
     use super::{
-        AgentDiscoverySnapshotResponse, AgentVaultManifestsResponse, ApprovedCredentialMethods,
-        CredentialAccess, CredentialCiphertext, CredentialGrantType,
+        AgentDiscoverySnapshotResponse, AgentVaultManifestsResponse, CredentialAccess,
+        CredentialCiphertext, CredentialGrantType,
     };
 
     const GRANTED: &str = r#"{
@@ -910,28 +866,131 @@ mod tests {
     }
 
     #[test]
-    fn approved_methods_accepts_only_backend_flag_strings() {
-        let cases = [
-            ("get", ApprovedCredentialMethods::Get),
-            ("exec", ApprovedCredentialMethods::Exec),
-            ("get, exec", ApprovedCredentialMethods::GetExec),
-            ("inject", ApprovedCredentialMethods::Inject),
-            ("get, inject", ApprovedCredentialMethods::GetInject),
-            ("exec, inject", ApprovedCredentialMethods::ExecInject),
-            (
-                "get, exec, inject",
-                ApprovedCredentialMethods::GetExecInject,
-            ),
-        ];
-        for (wire, expected) in cases {
-            let json = format!(r#""{wire}""#);
-            assert_eq!(
-                serde_json::from_str::<ApprovedCredentialMethods>(&json).expect("approved methods"),
-                expected
+    fn approved_methods_decode_the_grant_methods_v1_cases() {
+        let cases: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/grant-methods/v1/cases.json"
+        ))
+        .expect("cases");
+        let registry: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/grant-methods/v1/registry.json"
+        ))
+        .expect("registry");
+        assert_eq!(
+            registry["credentialDeliveryMask"],
+            palladin_crypto::grant_methods::CREDENTIAL_DELIVERY_MASK
+        );
+        assert_eq!(
+            registry["grantTypes"]["full"]["allowedMask"],
+            palladin_crypto::grant_methods::FULL_GRANT_MASK
+        );
+        let decode = |case: &serde_json::Value| {
+            let grant_type = match case["grantType"].as_str() {
+                Some("granular") => CredentialGrantType::Granular,
+                Some("full") => CredentialGrantType::Full,
+                _ => return None,
+            };
+            let bits = u16::try_from(case["approvedMethods"].as_u64()?).ok()?;
+            Some(super::approved_methods_for::<serde_json::Error>(grant_type, bits).is_ok())
+        };
+        for case in cases["valid"].as_array().expect("valid") {
+            assert_eq!(decode(case), Some(true), "{}", case["id"]);
+        }
+        // The remaining invalid cases are request or delivery-policy failures that
+        // palladin-crypto rejects before it opens any payload.
+        for id in [
+            "zero-mask",
+            "unregistered-bit-64",
+            "unregistered-bit-64-full",
+            "call-in-granular",
+        ] {
+            let case = cases["invalid"]
+                .as_array()
+                .expect("invalid")
+                .iter()
+                .find(|case| case["id"] == id)
+                .expect(id);
+            assert_eq!(decode(case), Some(false), "{id}");
+        }
+    }
+
+    #[test]
+    fn approved_methods_follow_the_grant_methods_registry() {
+        let granted = |grant_type, approved: serde_json::Value| {
+            let mut value = granted_granular_json();
+            value["approvedMethods"] = approved;
+            if grant_type == CredentialGrantType::Full {
+                value["grantType"] = serde_json::json!("full");
+                value["grantEnvelope"] = serde_json::Value::Null;
+                value["agentWrappedVaultKey"] = serde_json::json!({
+                    "wrappedVaultKey": {
+                        "descriptor": {
+                            "protocolVersion": 2, "wrapperSuiteId": "palladin-x25519-sealed-box-v1",
+                            "purpose": "agentVaultKey",
+                            "scope": {"organizationId": "o", "vaultId": "v"},
+                            "resourceRevision": "1", "wrappedKeyVersion": 1,
+                            "recipientKeyKind": "agentEncryption", "recipientKeyVersion": 1,
+                            "recipientFingerprint": "f"
+                        },
+                        "encodedSealedKeyPackage": "k"
+                    },
+                    "vaultSigningKeyVersion": 1, "vaultSigningKeyFingerprint": "f",
+                    "producerSignature": "s"
+                });
+                let entry_scope =
+                    serde_json::json!({"organizationId": "o", "vaultId": "v", "entryId": "e"});
+                value["entryKey"] = serde_json::json!({
+                    "descriptor": {
+                        "protocolVersion": 2, "cryptoSuiteId": "palladin-vault-xchacha-v1",
+                        "purpose": "entryDekByVaultKey", "scope": entry_scope.clone(),
+                        "resourceRevision": "1", "keyVersion": 1, "memberKeyGeneration": 1,
+                        "binding": {"wrappingVaultKeyVersion": 1}
+                    },
+                    "encodedSuitePayload": "e"
+                });
+                value["memberSecret"] = serde_json::json!({
+                    "descriptor": {
+                        "protocolVersion": 2, "cryptoSuiteId": "palladin-vault-xchacha-v1",
+                        "purpose": "memberSecret", "scope": entry_scope,
+                        "resourceRevision": "1", "keyVersion": 1, "memberKeyGeneration": 1,
+                        "binding": {"operation": 2}
+                    },
+                    "encodedSuitePayload": "m"
+                });
+            }
+            serde_json::from_value::<CredentialAccess>(value)
+        };
+        for approved in [1_u16, 7, 16, 17, 21, 32, 48, 55] {
+            assert!(
+                matches!(
+                    granted(CredentialGrantType::Granular, approved.into()),
+                    Ok(CredentialAccess::Granted { approved_methods, .. }) if approved_methods == approved
+                ),
+                "granular {approved}"
             );
         }
-        for rejected in [r#"""#, r#""Get""#, r#""exec, get""#, "3", r#""delete""#] {
-            assert!(serde_json::from_str::<ApprovedCredentialMethods>(rejected).is_err());
+        for approved in [9_u16, 15, 63] {
+            assert!(
+                matches!(
+                    granted(CredentialGrantType::Full, approved.into()),
+                    Ok(CredentialAccess::Granted { approved_methods, .. }) if approved_methods == approved
+                ),
+                "FULL {approved}"
+            );
+        }
+        for approved in [0_u16, 8, 9, 64, 65, 127] {
+            assert!(
+                granted(CredentialGrantType::Granular, approved.into()).is_err(),
+                "granular {approved}"
+            );
+        }
+        for approved in [0_u16, 8, 64, 127] {
+            assert!(
+                granted(CredentialGrantType::Full, approved.into()).is_err(),
+                "FULL {approved}"
+            );
+        }
+        for named in ["get", "get, exec, inject", "hermes"] {
+            assert!(granted(CredentialGrantType::Granular, named.into()).is_err());
         }
     }
 
@@ -979,8 +1038,7 @@ mod tests {
         assert!(serde_json::from_str::<CredentialAccess>(&confused).is_err());
     }
 
-    #[test]
-    fn granted_accepts_current_backend_named_enums() {
+    fn granted_granular_json() -> serde_json::Value {
         let scope = serde_json::json!({
             "organizationId": "00112233-4455-4677-8899-aabbccddeeff",
             "vaultId": "11112222-3333-4444-8555-666677778888",
@@ -988,14 +1046,14 @@ mod tests {
             "grantOrRequestId": "12345678-1234-4234-8234-1234567890ab",
             "agentId": "fedcba98-7654-4321-8765-abcdefabcdef"
         });
-        let granted = serde_json::json!({
+        serde_json::json!({
             "access": "granted",
             "organizationId": "00112233-4455-4677-8899-aabbccddeeff",
             "vaultId": "11112222-3333-4444-8555-666677778888",
             "grantId": "12345678-1234-4234-8234-1234567890ab",
             "agentId": "fedcba98-7654-4321-8765-abcdefabcdef",
             "agentAccessEpoch": 1,
-            "approvedMethods": "inject",
+            "approvedMethods": 4,
             "entryId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
             "grantType": "granular",
             "deliveryPolicy": "standard",
@@ -1043,7 +1101,12 @@ mod tests {
             "created": null,
             "pollIntervalMs": null,
             "maxWaitMs": null
-        });
+        })
+    }
+
+    #[test]
+    fn granted_accepts_current_backend_named_enums() {
+        let granted = granted_granular_json();
 
         let mut bound = granted.clone();
         bound["injectDiscoveryBinding"] = serde_json::json!({
@@ -1092,7 +1155,7 @@ mod tests {
             "grantId": "12345678-1234-4234-8234-1234567890ab",
             "agentId": "fedcba98-7654-4321-8765-abcdefabcdef",
             "agentAccessEpoch": 7,
-            "approvedMethods": "get",
+            "approvedMethods": 1,
             "entryId": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
             "grantType": "full",
             "deliveryPolicy": "standard",

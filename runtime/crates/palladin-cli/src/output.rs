@@ -371,6 +371,26 @@ pub fn render_report_stale() -> RenderedOutput {
     output
 }
 
+/// The Inject field set for one verified origin; it has no notes or TOTP seed field.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillOutput<'a> {
+    pub entry_id: &'a str,
+    pub origin: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<&'a str>,
+    pub password: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totp: Option<FillTotpOutput<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FillTotpOutput<'a> {
+    pub code: &'a str,
+    pub expires_in: u64,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialOutput<'a> {

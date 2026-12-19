@@ -1,0 +1,50 @@
+{
+  "contract": "native-cli-v2",
+  "version": "1.4.0",
+  "status": "draft",
+  "syntheticOnly": true,
+  "compatibilityBase": "../v1.3/cli.json",
+  "additionalCommands": [
+    {
+      "argv": [
+        "--id",
+        "codex",
+        "fill",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e",
+        "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
+        "--channel",
+        "hermes",
+        "--origin",
+        "https://login.example.test",
+        "--reason",
+        "Sign in to the example dashboard",
+        "--wait",
+        "2m",
+        "--progress",
+        "none"
+      ],
+      "name": "fill",
+      "secretOutput": true
+    },
+    {
+      "argv": [
+        "fill",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e",
+        "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
+        "--channel",
+        "playwright",
+        "--origin",
+        "https://example.test/login",
+        "--no-wait"
+      ],
+      "name": "fill",
+      "secretOutput": true
+    }
+  ],
+  "rejectedCommands": [
+    ["fill", "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e", "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f", "--origin", "https://example.test"],
+    ["fill", "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e", "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f", "--channel", "hermes"],
+    ["fill", "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e", "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f", "--channel", "inject", "--origin", "https://example.test"],
+    ["fill", "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e", "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f", "--channel", "hermes", "--origin", "https://example.test", "--field", "notes"]
+  ]
+}

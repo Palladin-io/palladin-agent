@@ -52,6 +52,8 @@ pub enum Commands {
     Exec(ExecArgs),
     /// Inject a granted credential into an authenticated browser provider session.
     Inject(Box<InjectArgs>),
+    /// Deliver one login credential to a Hermes or Playwright browser for an origin.
+    Fill(FillArgs),
     /// Install and manage the authenticated Chrome Native Messaging host.
     Browser {
         #[command(subcommand)]
@@ -227,6 +229,39 @@ pub struct ExecArgs {
     /// Executable and arguments after `--`; omit for a Script entry.
     #[arg(last = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct FillArgs {
+    pub vault_id: String,
+    pub entry_id: String,
+    /// Browser automation channel that receives the credential.
+    #[arg(long, value_enum)]
+    pub channel: FillChannelArg,
+    /// HTTPS page URL; its host must be the Entry domain or a subdomain of it.
+    #[arg(long)]
+    pub origin: String,
+    /// Explain why this Agent needs access.
+    #[arg(long)]
+    pub reason: Option<String>,
+    /// Maximum approval wait up to five minutes, for example 30s or 2m.
+    #[arg(long, overrides_with = "no_wait")]
+    pub wait: Option<String>,
+    /// Return immediately when approval is pending.
+    #[arg(long, overrides_with = "wait")]
+    pub no_wait: bool,
+    /// Approval polling interval, for example 10s.
+    #[arg(long)]
+    pub poll_interval: Option<String>,
+    /// Approval heartbeat format written to stderr.
+    #[arg(long, value_enum)]
+    pub progress: Option<ProgressArg>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
+pub enum FillChannelArg {
+    Hermes,
+    Playwright,
 }
 
 #[derive(Debug, Args)]

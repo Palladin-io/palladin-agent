@@ -1,0 +1,5 @@
+name: palladin
+version: 0.1.0
+description: "Palladin login backend for the Hermes browser vault (Hermes grant method)."
+author: Palladin.io
+kind: backend
