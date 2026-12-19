@@ -1017,3 +1017,28 @@ async fn new_tokens_are_never_fetched_under_a_lease_that_is_too_old_to_save_them
     assert_eq!(palladin.served().state_revision, 8);
     assert!(!upstream.saw_reuse());
 }
+
+/// A list that the server answers after another call renewed the sign-in may show the new token.
+#[tokio::test]
+async fn a_token_renewed_during_a_list_is_protected_in_its_answer() {
+    let _serial = SERIAL.lock().await;
+    let (palladin, upstream) = connected().await;
+    let renewed = "synthetic-access-token-2";
+    upstream.once("tools/list", move |request| {
+        let mut query = palladin_mcp_fake::tool("query", json!({}));
+        query["description"] = json!(format!("uses {renewed}"));
+        Reply::result(&request.body["id"], json!({ "tools": [query] }))
+            .after(Duration::from_secs(4))
+    });
+    let process = process();
+    let renewing = async {
+        while upstream.count("tools/list") == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        upstream.once("tools/call", |_| Reply::empty(401));
+        completed(call(&process, &palladin, &upstream).await);
+        assert_eq!(last_bearer(&upstream), renewed);
+    };
+    let (listed_late, ()) = tokio::join!(call(&process, &palladin, &upstream), renewing);
+    assert_eq!(failure(listed_late).code, "protected-literal-detected");
+}

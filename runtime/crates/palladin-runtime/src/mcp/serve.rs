@@ -170,13 +170,7 @@ impl RuntimeSession<'_> {
             .with_fresh_tokens(servers, connection, read.clone(), Why::EndsSoon)
             .await?;
         let mut found = self
-            .upstream_tools(
-                servers,
-                connection,
-                &opened,
-                &connection.protected(&opened),
-                None,
-            )
+            .upstream_tools(servers, connection, &opened, None)
             .await;
         if matches!(found, Err(CallError::Unauthorized)) && opened.same_credential(&read) {
             let renewed = match &opened.tokens {
@@ -190,13 +184,7 @@ impl RuntimeSession<'_> {
             if !renewed.same_credential(&opened) {
                 opened = renewed;
                 found = self
-                    .upstream_tools(
-                        servers,
-                        connection,
-                        &opened,
-                        &connection.protected(&opened),
-                        None,
-                    )
+                    .upstream_tools(servers, connection, &opened, None)
                     .await;
             } else if opened.tokens.is_none() {
                 self.report_rejected_key(&opened).await;
@@ -220,14 +208,12 @@ impl RuntimeSession<'_> {
     }
 
     /// Lists the tools of the server and leaves those that the grant covers and that a client may
-    /// use, or just the tool named `only`. `protected` are all secrets this process had for the server, which may know the
-    /// earlier ones too.
+    /// use, or just the tool named `only`.
     pub(super) async fn upstream_tools(
         &self,
         servers: &McpServers,
         connection: &Connection,
         opened: &Opened,
-        protected: &ProtectedLiterals,
         only: Option<&str>,
     ) -> Result<UpstreamTools, CallError> {
         // Before the server is contacted: without a verified catalog it has nothing to offer.
@@ -238,19 +224,16 @@ impl RuntimeSession<'_> {
         };
         let network = servers.network(&self.mcp_network, connection);
         let mut upstream: UpstreamClient = opened.connect(&network, self.palladin_time())?;
-        let pages = upstream
-            .list_tools()
-            .await
-            .map_err(|error| upstream_failure(error, &[protected]))?;
+        let pages = upstream.list_tools().await;
+        // All secrets this process had for the server, also those of a renewal during the request,
+        // which the server may know too.
+        let protected = connection.protected(opened);
+        let pages = pages.map_err(|error| upstream_failure(error, &[&protected]))?;
         let listed = Arc::new(Listed {
             pages,
             protocol_version: upstream.protocol_version().to_owned(),
         });
-        let (list, access, protected) = (
-            Arc::clone(&listed),
-            Arc::clone(&opened.access),
-            protected.clone(),
-        );
+        let (list, access) = (Arc::clone(&listed), Arc::clone(&opened.access));
         let only = only.map(str::to_owned);
         let offered = off_thread(upstream.answer_bytes(), move || {
             offered_tools(

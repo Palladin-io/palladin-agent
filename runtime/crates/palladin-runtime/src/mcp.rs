@@ -480,13 +480,7 @@ impl RuntimeSession<'_> {
             tools,
             waiting,
         } = self
-            .upstream_tools(
-                call.servers,
-                call.connection,
-                opened,
-                &protected,
-                Some(request.tool),
-            )
+            .upstream_tools(call.servers, call.connection, opened, Some(request.tool))
             .await?;
         let tool = tools
             .iter()
