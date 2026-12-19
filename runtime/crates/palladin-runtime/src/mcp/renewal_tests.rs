@@ -81,6 +81,31 @@ async fn call(
     .expect("outcome")
 }
 
+/// The save runs beside the call. When it fails first, the runtime revokes the new tokens, and
+/// the provider then also refuses the access token of the running call.
+fn completed_unless_revoked(outcome: McpCallOutcome) {
+    if let McpCallOutcome::Failed(failure) = &outcome {
+        assert_eq!(failure.code, "upstream-unauthorized");
+    }
+}
+
+async fn call_through(
+    process: &McpServers,
+    palladin: &FakePalladin,
+    network: Network,
+) -> McpCallOutcome {
+    let request = McpCallRequest {
+        server: LABEL,
+        vault: None,
+        tool: "query",
+        arguments: &json!({}),
+    };
+    session_of(IDENTITY_ID, palladin, network, RuntimeOperation::McpCall)
+        .call_mcp_tool(process, request, &CancellationToken::new())
+        .await
+        .expect("outcome")
+}
+
 fn in_seconds(seconds: i64) -> Value {
     let time = OffsetDateTime::now_utc() + time::Duration::seconds(seconds);
     json!(
@@ -251,7 +276,7 @@ async fn a_takeover_by_a_member_is_never_overwritten() {
         provider.token_answer(request)
     });
     let process = process();
-    completed(call(&process, &palladin, &upstream).await);
+    completed_unless_revoked(call(&process, &palladin, &upstream).await);
     process.finish_renewals().await;
     assert_eq!(palladin.received("/token-state").len(), 1);
     assert_eq!(palladin.served().token_state, Some(member_state));
@@ -276,7 +301,12 @@ async fn a_lease_that_ended_untaken_still_saves_and_a_taken_one_does_not() {
             provider.token_answer(request)
         });
         let process = process();
-        completed(call(&process, &palladin, &upstream).await);
+        let outcome = call(&process, &palladin, &upstream).await;
+        if taken {
+            completed_unless_revoked(outcome);
+        } else {
+            completed(outcome);
+        }
         process.finish_renewals().await;
         assert_eq!(palladin.served().state_revision, if taken { 7 } else { 8 });
         if taken {
@@ -755,7 +785,9 @@ async fn a_sign_in_that_ended_is_reported_early_and_its_access_token_used_to_the
 async fn a_lease_about_to_end_is_extended_before_the_refresh_token_is_sent() {
     for taken_over in [false, true] {
         let (palladin, upstream) = connected().await;
-        palladin.served().lease_life = Duration::from_millis(2500);
+        // The lease outlasts the delay below by less than a token timeout plus the margin, so it
+        // is extended, and a busy machine still has seconds before it ends.
+        palladin.served().lease_life = Duration::from_millis(5000);
         token_ends_in(&palladin, -5);
         let (access, refresh) = upstream.sign_in();
         let served = Arc::clone(&palladin.served);
@@ -771,10 +803,13 @@ async fn a_lease_about_to_end_is_extended_before_the_refresh_token_is_sent() {
                 "issuer": "https://auth.example.com",
                 "token_endpoint": "https://auth.example.com/token",
             });
-            Reply::json(200, &metadata).after(Duration::from_millis(1600))
+            Reply::json(200, &metadata).after(Duration::from_millis(2600))
         });
         let process = process();
-        completed(call(&process, &palladin, &upstream).await);
+        let network = upstream
+            .network()
+            .with_token_timeout(Duration::from_secs(3));
+        completed(call_through(&process, &palladin, network).await);
         process.finish_renewals().await;
         assert_eq!(palladin.served().state_revision, 8);
         assert!(!upstream.saw_reuse());
@@ -812,7 +847,7 @@ async fn a_lost_grant_ends_the_save_and_the_sign_in() {
     let lost = Reply::json(403, &json!({ "code": "not-granted" }));
     palladin.served().overrides.push(("/token-state", lost));
     let process = process();
-    completed(call(&process, &palladin, &upstream).await);
+    completed_unless_revoked(call(&process, &palladin, &upstream).await);
     process.finish_renewals().await;
     assert_eq!(palladin.received("/token-state").len(), 1);
     assert_eq!(upstream.revoked_tokens().len(), 1);

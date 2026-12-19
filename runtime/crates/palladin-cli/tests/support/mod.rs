@@ -54,10 +54,9 @@ impl Sandbox {
     /// For a shell that starts the program.
     pub fn isolate(&self, command: &mut Command) {
         let home = self.home();
-        command
-            .env("HOME", home)
-            .env("USERPROFILE", home)
-            .env(ACCOUNT_DIRECTORY, home);
+        // Not USERPROFILE: Windows finds the account's own directory through it, and the program
+        // refuses a test directory that is the account's own.
+        command.env("HOME", home).env(ACCOUNT_DIRECTORY, home);
     }
 }
 
