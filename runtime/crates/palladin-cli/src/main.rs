@@ -9,21 +9,21 @@ use palladin_api::{CredentialMethod, ReportCredentialStaleInput, StaleReasonCode
 use palladin_browser_bridge::{InjectionFormDefinition, ProviderId};
 use palladin_cli::args::{
     AgentsCommand, BrowserCommand, CharacterClassArg, Cli, Commands, ConnectArgs, ExecArgs,
-    GetArgs, InjectArgs, McpAddArgs, McpCallArgs, McpCommand, McpRequestArgs, McpScopeArgs,
-    PairAgentArgs, ProgressArg, ReportStaleArgs, SearchArgs, SecurityCommand, StaleCodeArg,
-    SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
+    FillArgs, FillChannelArg, GetArgs, InjectArgs, McpAddArgs, McpCallArgs, McpCommand,
+    McpRequestArgs, McpScopeArgs, PairAgentArgs, ProgressArg, ReportStaleArgs, SearchArgs,
+    SecurityCommand, StaleCodeArg, SubmitCommand, SubmitEntryTypeArg, SubmitSecretArgs,
 };
 use palladin_cli::browser::{
     BrowserInstallError, HostKeyProtection, install_manifest, manifest_status, remove_manifest,
 };
 use palladin_cli::mcp_clients::{self, Client, Machine};
 use palladin_cli::output::{
-    CredentialOutput, FieldValueOutput, RenderedOutput, TotpOutput, render_agent_action,
-    render_agent_list, render_approver_retrust, render_connect, render_encryption_key_migration,
-    render_init, render_legacy_cleanup, render_legacy_cutover, render_live_flow,
-    render_mcp_add_failure, render_mcp_failure, render_mcp_result, render_profile_created,
-    render_report_stale, render_search_human, render_security_upgrade, render_status,
-    render_submission_result, render_submission_status, sign_in_lines,
+    CredentialOutput, FieldValueOutput, FillOutput, FillTotpOutput, RenderedOutput, TotpOutput,
+    render_agent_action, render_agent_list, render_approver_retrust, render_connect,
+    render_encryption_key_migration, render_init, render_legacy_cleanup, render_legacy_cutover,
+    render_live_flow, render_mcp_add_failure, render_mcp_failure, render_mcp_result,
+    render_profile_created, render_report_stale, render_search_human, render_security_upgrade,
+    render_status, render_submission_result, render_submission_status, sign_in_lines,
 };
 use palladin_cli::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialExecOutcome, CredentialExecRequest,
@@ -48,7 +48,9 @@ use palladin_credential::wait::{
 };
 use palladin_crypto::ScriptExecutionParameters;
 use palladin_crypto::{SubmissionEntryType, SubmissionKind};
-use palladin_inject::{BrowserTarget, InjectExecution, InjectOperation};
+use palladin_inject::{
+    BrowserTarget, FillExecution, FillOperation, InjectExecution, InjectOperation,
+};
 #[cfg(target_os = "linux")]
 use palladin_linux_broker::client::ConvenienceSelection;
 #[cfg(target_os = "linux")]
@@ -61,9 +63,9 @@ use palladin_platform::secure_store::{
     SecretStore, StoreError, storage_tier_description,
 };
 use palladin_runtime::{
-    BrowserPairingMetadata, CredentialOutputPolicy, InvocationSurface, McpAccessDecision,
-    McpAccessRequest, McpAddOutcome, McpApiKey, McpCallOutcome, McpCallRequest, McpFailure,
-    McpReconnectOutcome, McpServerProposal, McpServers, McpSignIn, OperationConnection,
+    BrowserPairingMetadata, CredentialOutputPolicy, FillChannel, InvocationSurface,
+    McpAccessDecision, McpAccessRequest, McpAddOutcome, McpApiKey, McpCallOutcome, McpCallRequest,
+    McpFailure, McpReconnectOutcome, McpServerProposal, McpServers, McpSignIn, OperationConnection,
     OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
     SubmissionRequestTarget, SubmissionResult, SubmissionSecret, mcp_server_host,
     open_system_browser,
@@ -248,6 +250,7 @@ async fn run() -> ExitCode {
         Commands::Get(args) => get(&service, cli.id.as_deref(), args).await,
         Commands::Exec(args) => exec(&service, cli.id.as_deref(), args).await,
         Commands::Inject(args) => inject(&service, cli.id.as_deref(), *args).await,
+        Commands::Fill(args) => fill(&service, cli.id.as_deref(), args).await,
         Commands::Browser { command } => browser(&service, command, host_key_protection).await,
         Commands::ReportStale(args) => report_stale(&service, cli.id.as_deref(), args).await,
         Commands::Submit { command } => submit(&service, cli.id.as_deref(), command).await,
@@ -810,6 +813,7 @@ const fn environment_requirement(command: &Commands) -> EnvironmentRequirement {
         | Commands::Get(_)
         | Commands::Exec(_)
         | Commands::Inject(_)
+        | Commands::Fill(_)
         | Commands::Browser { .. }
         | Commands::ReportStale(_)
         | Commands::Submit { .. }
@@ -1867,6 +1871,96 @@ async fn get(
         secret: output.expose_secret(),
     });
     emit_get_warning(args.quiet, result)
+}
+
+async fn fill(
+    service: &RuntimeService<RuntimeSecretStore>,
+    profile: Option<&str>,
+    args: FillArgs,
+) -> ExitCode {
+    let wait_ms = if args.no_wait {
+        Some(0)
+    } else {
+        match args.wait.as_deref().map(parse_wait_duration).transpose() {
+            Ok(value) => value,
+            Err(error) => return fail(&error.to_string()),
+        }
+    };
+    let poll_ms = match args
+        .poll_interval
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+    {
+        Ok(value) => value,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let hostname = match operating_system_hostname() {
+        Ok(hostname) => hostname,
+        Err(error) => return fail(error),
+    };
+    let progress = args.progress.map(|value| match value {
+        ProgressArg::Plain => ProgressMode::Plain,
+        ProgressArg::Json => ProgressMode::Json,
+        ProgressArg::None => ProgressMode::None,
+    });
+    let connection = match OperationConnection::new() {
+        Ok(connection) => connection,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let channel = match args.channel {
+        FillChannelArg::Hermes => FillChannel::Hermes,
+        FillChannelArg::Playwright => FillChannel::Playwright,
+    };
+    let cancellation = signal_cancellation_token();
+    let execution = match palladin_inject::fill(
+        service,
+        FillOperation {
+            profile,
+            hostname: &hostname,
+            connection: &connection,
+            vault_id: &args.vault_id,
+            entry_id: &args.entry_id,
+            reason: args.reason.as_deref(),
+            wait: WaitOptions {
+                wait_ms,
+                poll_ms,
+                progress,
+            },
+            channel,
+            origin: &args.origin,
+        },
+        &cancellation,
+        |heartbeat| {
+            if let Some(line) = heartbeat_line(progress.unwrap_or_default(), &heartbeat) {
+                eprint!("{line}");
+            }
+        },
+    )
+    .await
+    {
+        Ok(execution) => execution,
+        Err(error) => return fail(&error.to_string()),
+    };
+    let filled = match execution {
+        FillExecution::Filled(filled) => filled,
+        FillExecution::NotGranted(access) => {
+            if let Some(message) = access_message(&access, channel.method()) {
+                eprintln!("Error: {}", safe_terminal_text(&message));
+            }
+            return ExitCode::from(exit_code_for_access(&access));
+        }
+    };
+    write_secret_json(&FillOutput {
+        entry_id: &filled.entry_id,
+        origin: &filled.origin,
+        username: filled.username.as_deref().map(String::as_str),
+        password: &filled.password,
+        totp: filled.totp.as_ref().map(|totp| FillTotpOutput {
+            code: totp.code.expose_secret(),
+            expires_in: totp.expires_in,
+        }),
+    })
 }
 
 async fn exec(

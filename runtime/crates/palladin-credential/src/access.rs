@@ -61,8 +61,7 @@ fn method_not_allowed_message(method: CredentialMethod) -> String {
     ]
     .into_iter()
     .filter(|candidate| *candidate != method)
-    .map(method_name)
-    .map(|name| format!("palladin {name}"))
+    .map(|candidate| format!("palladin {}", method_name(candidate)))
     .collect::<Vec<_>>()
     .join(" or ");
     format!(
@@ -75,6 +74,8 @@ const fn method_name(method: CredentialMethod) -> &'static str {
         CredentialMethod::Get => "get",
         CredentialMethod::Exec => "exec",
         CredentialMethod::Inject => "inject",
+        CredentialMethod::Hermes => "Hermes",
+        CredentialMethod::Playwright => "Playwright",
     }
 }
 
@@ -108,6 +109,19 @@ mod tests {
         ] {
             assert_eq!(exit_code_for_access(&access), EX_NOPERM);
             assert!(access_message(&access, CredentialMethod::Get).is_some());
+        }
+    }
+
+    #[test]
+    fn method_denial_names_the_browser_channel() {
+        for (method, name) in [
+            (CredentialMethod::Hermes, "Hermes"),
+            (CredentialMethod::Playwright, "Playwright"),
+        ] {
+            let message =
+                access_message(&CredentialAccess::MethodNotAllowed, method).expect("message");
+            assert!(message.starts_with(&format!("This grant does not permit {name}.")));
+            assert!(message.contains("palladin exec or palladin inject or palladin get"));
         }
     }
 

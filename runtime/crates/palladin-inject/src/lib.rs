@@ -6,8 +6,16 @@ mod live;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod transport;
 
+mod fill;
+
+pub use fill::{FillError, FillExecution, FillOperation, FilledCredential, fill};
+
 use palladin_api::CredentialAccess;
-use palladin_browser_bridge::{InjectionError, InjectionFormDefinition, ProviderId};
+use palladin_browser_bridge::{
+    InjectionError, InjectionFormDefinition, InjectionTarget, ProviderId,
+};
+use palladin_credential::fields::{FieldSelector, ResolvedField, resolve_field};
+use palladin_credential::totp::TotpCode;
 use palladin_credential::wait::{HeartbeatInfo, WaitOptions};
 use palladin_runtime::{
     InvocationSurface, OperationConnection, RuntimeError, RuntimeService, SecretStore,
@@ -18,18 +26,15 @@ use tokio_util::sync::CancellationToken;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use palladin_api::ApiError;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-use palladin_browser_bridge::{
-    InjectionControl, InjectionCredential, InjectionFormField, InjectionTarget,
-};
+use palladin_browser_bridge::{InjectionControl, InjectionCredential, InjectionFormField};
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
-use palladin_credential::fields::{FieldSelector, ResolvedField, ResolvedFieldType, resolve_field};
+use palladin_credential::fields::ResolvedFieldType;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use palladin_credential::secret::parse_secret;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use palladin_runtime::{
     CredentialDelivery, CredentialDeliveryRequest, CredentialOutputPolicy, OperationDescriptor,
 };
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use secrecy::ExposeSecret;
 #[cfg(any(target_os = "macos", target_os = "linux", test))]
 use std::collections::BTreeMap;
@@ -603,7 +608,6 @@ fn map_lookup_allows_fallback(error: &RuntimeError) -> bool {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn resolve_authenticated_injection_target(
     grant_domain: Option<&str>,
     discovery_domain: Option<&str>,
@@ -752,6 +756,14 @@ enum ResolvedKind {
 fn resolve_login_totp(
     parsed: &palladin_credential::secret::ParsedSecret,
 ) -> Result<(String, ResolvedKind), InjectServiceError> {
+    let totp = login_totp(parsed)?;
+    Ok((totp.code.expose_secret().to_owned(), ResolvedKind::Otp))
+}
+
+/// The current code of the login TOTP; the seed never leaves this function.
+fn login_totp(
+    parsed: &palladin_credential::secret::ParsedSecret,
+) -> Result<TotpCode, InjectServiceError> {
     use palladin_credential::secret::CustomFieldType;
     let primary = parsed
         .custom_fields
@@ -767,19 +779,13 @@ fn resolve_login_totp(
         if primary[0].field_type != CustomFieldType::Totp {
             return Err(InjectServiceError::TotpRefreshRequired);
         }
-        let (mut value, kind) = resolve_selected_field(parsed, "", Some("credential.totp"))?;
-        if matches!(kind, ResolvedKind::Otp) {
-            return Ok((value, ResolvedKind::Otp));
-        }
-        value.zeroize();
-        return Err(InjectServiceError::InvalidCredentialPayload);
+        return totp_field(parsed, "credential.totp");
     }
     if let Some(source) = &parsed.legacy_totp {
         let params = palladin_credential::secret::parse_totp_value(source.expose_secret())
             .ok_or(InjectServiceError::InvalidCredentialPayload)?;
-        let code = palladin_credential::totp::generate_totp(&params)
-            .map_err(|_| InjectServiceError::InvalidCredentialPayload)?;
-        return Ok((code.code.expose_secret().to_owned(), ResolvedKind::Otp));
+        return palladin_credential::totp::generate_totp(&params)
+            .map_err(|_| InjectServiceError::InvalidCredentialPayload);
     }
     let mut candidates = parsed
         .custom_fields
@@ -791,7 +797,25 @@ fn resolve_login_totp(
     if candidates.next().is_some() {
         return Err(InjectServiceError::AmbiguousTotp);
     }
-    resolve_selected_field(parsed, "", Some(&candidate.id))
+    totp_field(parsed, &candidate.id)
+}
+
+fn totp_field(
+    parsed: &palladin_credential::secret::ParsedSecret,
+    field_id: &str,
+) -> Result<TotpCode, InjectServiceError> {
+    match resolve_field(
+        parsed,
+        &FieldSelector {
+            field: None,
+            field_id: Some(field_id.to_owned()),
+        },
+    ) {
+        Ok(ResolvedField::Totp {
+            code, expires_in, ..
+        }) => Ok(TotpCode { code, expires_in }),
+        _ => Err(InjectServiceError::InvalidCredentialPayload),
+    }
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", test))]

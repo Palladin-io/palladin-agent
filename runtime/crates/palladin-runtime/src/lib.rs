@@ -237,6 +237,7 @@ pub enum RuntimeOperation {
     SearchEntries,
     GetCredential,
     InjectCredential,
+    FillCredential,
     ExecWithCredential,
     McpTools,
     McpCall,
@@ -263,6 +264,7 @@ impl RuntimeOperation {
             Self::SearchEntries => "search_entries",
             Self::GetCredential => "get_credential",
             Self::InjectCredential => "inject_credential",
+            Self::FillCredential => "fill_credential",
             Self::ExecWithCredential => "exec_with_credential",
             Self::McpTools => "mcp_tools",
             Self::McpCall => "mcp_call",
@@ -289,6 +291,8 @@ impl RuntimeOperation {
             Self::SearchEntries => AuthorizationPrompt::SearchEntries,
             Self::GetCredential => AuthorizationPrompt::GetCredential,
             Self::InjectCredential => AuthorizationPrompt::InjectCredential,
+            // Fill releases plaintext to the calling process, as Get does.
+            Self::FillCredential => AuthorizationPrompt::GetCredential,
             Self::ExecWithCredential => AuthorizationPrompt::ExecWithCredential,
             Self::McpTools => AuthorizationPrompt::McpTools,
             Self::McpCall => AuthorizationPrompt::McpCall,
@@ -320,6 +324,23 @@ pub enum CredentialOutputPolicy {
     CliChildProcess,
     McpChildProcessWithheld,
     TrustedInjectionProvider,
+}
+
+/// A browser automation channel that receives the Inject field set for one origin.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FillChannel {
+    Hermes,
+    Playwright,
+}
+
+impl FillChannel {
+    #[must_use]
+    pub const fn method(self) -> CredentialMethod {
+        match self {
+            Self::Hermes => CredentialMethod::Hermes,
+            Self::Playwright => CredentialMethod::Playwright,
+        }
+    }
 }
 
 pub enum OperationDescriptor {
@@ -360,6 +381,16 @@ pub enum OperationDescriptor {
         reason: Option<String>,
         wait: WaitOptions,
         provider: String,
+        output: CredentialOutputPolicy,
+    },
+    FillCredential {
+        surface: InvocationSurface,
+        vault_id: String,
+        entry_id: String,
+        reason: Option<String>,
+        wait: WaitOptions,
+        channel: FillChannel,
+        origin: String,
         output: CredentialOutputPolicy,
     },
     ExecWithCredential {
@@ -462,6 +493,7 @@ impl OperationDescriptor {
             Self::SearchEntries { .. } => RuntimeOperation::SearchEntries,
             Self::GetCredential { .. } => RuntimeOperation::GetCredential,
             Self::InjectCredential { .. } => RuntimeOperation::InjectCredential,
+            Self::FillCredential { .. } => RuntimeOperation::FillCredential,
             Self::ExecWithCredential { .. } => RuntimeOperation::ExecWithCredential,
             Self::McpTools { .. } => RuntimeOperation::McpTools,
             Self::McpCall { .. } => RuntimeOperation::McpCall,
@@ -560,6 +592,25 @@ impl OperationDescriptor {
                 encoder.optional(reason.as_deref());
                 encoder.wait(*wait);
                 encoder.field(provider.as_bytes());
+                encoder.output(*output);
+            }
+            Self::FillCredential {
+                surface,
+                vault_id,
+                entry_id,
+                reason,
+                wait,
+                channel,
+                origin,
+                output,
+            } => {
+                encoder.surface(*surface);
+                encoder.field(vault_id.as_bytes());
+                encoder.field(entry_id.as_bytes());
+                encoder.optional(reason.as_deref());
+                encoder.wait(*wait);
+                encoder.field(&channel.method().bit().to_be_bytes());
+                encoder.field(origin.as_bytes());
                 encoder.output(*output);
             }
             Self::ExecWithCredential {
@@ -4723,6 +4774,16 @@ impl RuntimeSession<'_> {
         self.ensure_authorized()
     }
 
+    fn ensure_origin_bound_operation(&self) -> Result<(), RuntimeError> {
+        if !matches!(
+            self.operation,
+            RuntimeOperation::InjectCredential | RuntimeOperation::FillCredential
+        ) {
+            return Err(RuntimeError::OperationAuthorizationMismatch);
+        }
+        self.ensure_authorized()
+    }
+
     fn inject_forward_remaining(
         &self,
         credential: &DeliveredCredential,
@@ -4927,11 +4988,7 @@ impl RuntimeSession<'_> {
         self.persist_prepared_manifest_batch(&batch)?;
 
         let reason = reason.ok_or(RuntimeError::UntrustedVaultManifest)?;
-        let context = self.access_reason_context(
-            &manifest,
-            request.entry_id,
-            credential_method_mask(method),
-        )?;
+        let context = self.access_reason_context(&manifest, request.entry_id, method.bit())?;
         let organization_id = context.organization_id.to_string();
         let encrypted_reason = self.api.encrypt_access_reason(reason, context)?;
         Ok(PreparedCredentialOptions {
@@ -5711,20 +5768,37 @@ impl RuntimeSession<'_> {
             .await
     }
 
+    /// Delivers one Hermes or Playwright credential. The caller must verify the requested origin
+    /// against `authenticated_domain` before it releases any value.
+    pub async fn deliver_for_fill<H>(
+        &self,
+        request: CredentialDeliveryRequest<'_>,
+        channel: FillChannel,
+        cancellation: &CancellationToken,
+        heartbeat: H,
+    ) -> Result<CredentialDelivery, RuntimeError>
+    where
+        H: FnMut(HeartbeatInfo),
+    {
+        self.begin_operation(RuntimeOperation::FillCredential)?;
+        self.deliver_credential(request, channel.method(), cancellation, heartbeat)
+            .await
+    }
+
     pub async fn authenticated_inject_username(
         &self,
         vault_id: &str,
         entry_id: &str,
         entry_revision: u64,
     ) -> Result<Option<Zeroizing<String>>, RuntimeError> {
-        self.ensure_operation(RuntimeOperation::InjectCredential)?;
+        self.ensure_origin_bound_operation()?;
         let (_, value) = self
             .read_synced_discovery(|index| {
                 index.field_at_revision(vault_id, entry_id, entry_revision, "credential.username")
             })
             .await?;
         let value = value?;
-        self.ensure_operation(RuntimeOperation::InjectCredential)?;
+        self.ensure_origin_bound_operation()?;
         Ok(value.map(Zeroizing::new))
     }
 
@@ -6324,7 +6398,7 @@ impl RuntimeSession<'_> {
             .agent_id
             .as_deref()
             .ok_or(RuntimeError::MissingAgentId)?;
-        let requested_method = credential_method_mask(method);
+        let requested_method = method.bit();
         let (credential, entry_revision) = match (grant_type, material) {
             (CredentialGrantType::Granular, CredentialCiphertext::Granular(envelope)) => {
                 let entry_revision = envelope
@@ -6388,7 +6462,7 @@ impl RuntimeSession<'_> {
             }
             _ => return Err(RuntimeError::InvalidCredentialPayload),
         };
-        let (authenticated_domain, authenticated_fields) = if method == CredentialMethod::Inject {
+        let (authenticated_domain, authenticated_fields) = if method.is_origin_bound() {
             authenticated_inject_metadata(credential.expose_for_authorized_operation())?
         } else {
             (None, Vec::new())
@@ -6926,14 +7000,6 @@ where
     persist()?;
     *live = working;
     Ok(value)
-}
-
-const fn credential_method_mask(method: CredentialMethod) -> u16 {
-    match method {
-        CredentialMethod::Get => 1,
-        CredentialMethod::Exec => 2,
-        CredentialMethod::Inject => 4,
-    }
 }
 
 fn script_grant_status_as_access(status: GrantStatusResponse) -> CredentialAccess {
@@ -10100,6 +10166,8 @@ mod tests {
             r#"{"access":"pending","grantId":"grant-get"}"#,
             r#"{"access":"pending","grantId":"grant-exec"}"#,
             r#"{"access":"pending","grantId":"grant-inject"}"#,
+            r#"{"access":"pending","grantId":"grant-hermes"}"#,
+            r#"{"access":"pending","grantId":"grant-playwright"}"#,
         ];
         bodies.extend(non_granted_bodies);
         let (host, requests) = credential_server(bodies).await;
@@ -10175,7 +10243,23 @@ mod tests {
                 |_| {},
             )
             .await;
-        for delivery in [get, exec, inject] {
+        let hermes = session
+            .deliver_credential(
+                request(),
+                CredentialMethod::Hermes,
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+        let playwright = session
+            .deliver_credential(
+                request(),
+                CredentialMethod::Playwright,
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await;
+        for delivery in [get, exec, inject, hermes, playwright] {
             let delivery = delivery.expect("pending is a valid delivery result");
             assert!(matches!(
                 delivery,
@@ -10197,17 +10281,162 @@ mod tests {
         }
 
         let requests = requests.lock().expect("requests");
-        assert_eq!(requests.len(), 11);
-        for (request, method) in requests.iter().take(3).zip(["Get", "Exec", "Inject"]) {
+        assert_eq!(requests.len(), 13);
+        let methods = ["Get", "Exec", "Inject", "Hermes", "Playwright"];
+        for (request, method) in requests.iter().take(5).zip(methods) {
             let contains_key = request.contains("x-api-key: pl_shared_organization_fixture\r\n");
             assert!(contains_key, "request omitted the organization credential");
             assert!(request.contains(&format!(r#""method":"{method}""#)));
             assert_eq!(
                 request.contains(r#""includeDiscoveryBinding":true"#),
-                method == "Inject"
+                matches!(method, "Inject" | "Hermes" | "Playwright")
             );
             assert!(!request.contains("requestedMethods"));
         }
+    }
+
+    #[tokio::test]
+    async fn grant_payload_v5_vectors_open_for_every_approved_browser_channel() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../contracts/grant-payload/v5/vectors.json"
+        ))
+        .expect("v5 fixture");
+        let deliver = |plaintext: String, approved_methods: u16, method: CredentialMethod| async move {
+            let parsed: serde_json::Value = serde_json::from_str(&plaintext).expect("plaintext");
+            let field_ids = parsed["fields"]
+                .as_array()
+                .map(|fields| {
+                    fields
+                        .iter()
+                        .filter_map(|field| field["id"].as_str().map(str::to_owned))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let field_ids = field_ids.iter().map(String::as_str).collect::<Vec<_>>();
+            let encryption = agent_keys();
+            let body = grant_response_for_identity(
+                &encryption,
+                (TEST_ENTRY_ID, 1),
+                &plaintext,
+                &field_ids,
+                approved_methods,
+                None,
+                (TEST_ORGANIZATION_ID, TEST_VAULT_ID, TEST_AGENT_ID),
+            );
+            let (host, _) = credential_server_owned(vec![body]).await;
+            let api = ApiClient::new(
+                ApiHost::parse(&host).expect("host"),
+                OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
+                &STANDARD.encode(encryption.current().public_key()),
+                "fixture-host",
+                None,
+            )
+            .expect("client");
+            runtime_session(host, api, encryption)
+                .deliver_credential(request(), method, &CancellationToken::new(), |_| {})
+                .await
+        };
+        let mut opened = 0;
+        for vector in fixture["vectors"].as_array().expect("vectors") {
+            let approved =
+                u16::try_from(vector["approvedMethods"].as_u64().expect("mask")).expect("u16");
+            let plaintext = vector["plaintextCanonical"].as_str().expect("canonical");
+            for method in [CredentialMethod::Hermes, CredentialMethod::Playwright] {
+                if approved & method.bit() == 0 {
+                    continue;
+                }
+                let Ok(CredentialDelivery::Granted(delivered)) =
+                    deliver(plaintext.to_owned(), approved, method).await
+                else {
+                    panic!("{} did not open for {method:?}", vector["id"]);
+                };
+                assert!(
+                    delivered
+                        .authenticated_domain()
+                        .is_some_and(|domain| domain.ends_with("example.test"))
+                );
+                let parsed = palladin_credential::secret::parse_secret(
+                    delivered.expose_for_authorized_operation(),
+                )
+                .expect("delivered payload");
+                assert!(parsed.notes.is_none());
+                opened += 1;
+            }
+        }
+        assert_eq!(opened, 7);
+        for invalid in fixture["invalidPayloads"].as_array().expect("invalid") {
+            let approved =
+                u16::try_from(invalid["approvedMethods"].as_u64().expect("mask")).expect("u16");
+            let plaintext = serde_jcs::to_string(&invalid["plaintext"]).expect("jcs");
+            for method in [CredentialMethod::Hermes, CredentialMethod::Playwright] {
+                if approved & method.bit() != 0 {
+                    assert!(
+                        deliver(plaintext.clone(), approved, method).await.is_err(),
+                        "{} opened for {method:?}",
+                        invalid["id"]
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fill_opens_only_a_v5_grant_that_approves_the_requested_channel() {
+        let fixture = |encryption: &AgentEncryptionKeys, schema: &str, approved_methods| {
+            let payload = format!(
+                r#"{{"entryType":"credential","fields":[{{"id":"credential.password","kind":"concealed","mode":"value","value":"synthetic-password"}},{{"id":"credential.url","kind":"url","mode":"value","value":"https://login.example.test"}},{{"id":"credential.username","kind":"text","mode":"value","value":"synthetic-user"}}],"schema":"{schema}"}}"#
+            );
+            grant_response_for_identity(
+                encryption,
+                (TEST_ENTRY_ID, 1),
+                &payload,
+                &[
+                    "credential.password",
+                    "credential.url",
+                    "credential.username",
+                ],
+                approved_methods,
+                None,
+                (TEST_ORGANIZATION_ID, TEST_VAULT_ID, TEST_AGENT_ID),
+            )
+        };
+        let deliver = |schema: &'static str, approved_methods: u16, channel: FillChannel| async move {
+            let encryption = agent_keys();
+            let body = fixture(&encryption, schema, approved_methods);
+            let (host, requests) = credential_server_owned(vec![body]).await;
+            let api = ApiClient::new(
+                ApiHost::parse(&host).expect("host"),
+                OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
+                &STANDARD.encode(encryption.current().public_key()),
+                "fixture-host",
+                None,
+            )
+            .expect("client");
+            let mut session = runtime_session(host, api, encryption);
+            session.operation = RuntimeOperation::FillCredential;
+            let delivery = session
+                .deliver_for_fill(request(), channel, &CancellationToken::new(), |_| {})
+                .await;
+            let sent = requests.lock().expect("requests").join("\n");
+            (delivery, sent)
+        };
+
+        let (delivery, sent) = deliver("palladin.grant-payload.v5", 17, FillChannel::Hermes).await;
+        assert!(sent.contains(r#""method":"Hermes""#));
+        assert!(sent.contains(r#""includeDiscoveryBinding":true"#));
+        let Ok(CredentialDelivery::Granted(delivered)) = delivery else {
+            panic!("expected a granted Hermes delivery");
+        };
+        assert_eq!(delivered.authenticated_domain(), Some("login.example.test"));
+        assert_eq!(
+            delivered.authenticated_field("credential.username"),
+            Some("synthetic-user")
+        );
+
+        let (delivery, _) = deliver("palladin.grant-payload.v5", 17, FillChannel::Playwright).await;
+        assert!(delivery.is_err(), "Playwright is not approved by mask 17");
+        let (delivery, _) = deliver("palladin.grant-payload.v3", 17, FillChannel::Hermes).await;
+        assert!(delivery.is_err(), "GrantPayload v3 never approves Hermes");
     }
 
     #[tokio::test]

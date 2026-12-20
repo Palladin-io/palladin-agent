@@ -1,0 +1,27 @@
+{
+  "contract": "palladin.grant-methods.v1",
+  "valid": [
+    { "id": "granular-get", "grantType": "granular", "approvedMethods": 1, "requestedMethod": 1, "deliveryPolicy": 0 },
+    { "id": "granular-get-hermes-requests-hermes", "grantType": "granular", "approvedMethods": 17, "requestedMethod": 16, "deliveryPolicy": 0 },
+    { "id": "granular-get-inject-hermes-requests-get", "grantType": "granular", "approvedMethods": 21, "requestedMethod": 1, "deliveryPolicy": 0 },
+    { "id": "granular-hermes-playwright-requests-playwright", "grantType": "granular", "approvedMethods": 48, "requestedMethod": 32, "deliveryPolicy": 0 },
+    { "id": "granular-all-credential-delivery", "grantType": "granular", "approvedMethods": 55, "requestedMethod": 2, "deliveryPolicy": 0 },
+    { "id": "full-with-call-requests-get", "grantType": "full", "approvedMethods": 9, "requestedMethod": 1, "deliveryPolicy": 0 },
+    { "id": "full-legacy-set-with-call-requests-inject", "grantType": "full", "approvedMethods": 15, "requestedMethod": 4, "deliveryPolicy": 0 },
+    { "id": "full-all-requests-hermes", "grantType": "full", "approvedMethods": 63, "requestedMethod": 16, "deliveryPolicy": 0 },
+    { "id": "full-exec-only-policy", "grantType": "full", "approvedMethods": 63, "requestedMethod": 2, "deliveryPolicy": 1 },
+    { "id": "full-inject-only-policy", "grantType": "full", "approvedMethods": 63, "requestedMethod": 4, "deliveryPolicy": 2 }
+  ],
+  "invalid": [
+    { "id": "zero-mask", "grantType": "granular", "approvedMethods": 0, "requestedMethod": 1, "deliveryPolicy": 0 },
+    { "id": "unregistered-bit-64", "grantType": "granular", "approvedMethods": 64, "requestedMethod": 1, "deliveryPolicy": 0 },
+    { "id": "unregistered-bit-64-full", "grantType": "full", "approvedMethods": 127, "requestedMethod": 1, "deliveryPolicy": 0 },
+    { "id": "call-in-granular", "grantType": "granular", "approvedMethods": 9, "requestedMethod": 1, "deliveryPolicy": 0 },
+    { "id": "call-requested-as-credential-delivery", "grantType": "full", "approvedMethods": 63, "requestedMethod": 8, "deliveryPolicy": 0 },
+    { "id": "requested-method-not-approved", "grantType": "granular", "approvedMethods": 5, "requestedMethod": 16, "deliveryPolicy": 0 },
+    { "id": "requested-two-methods", "grantType": "granular", "approvedMethods": 48, "requestedMethod": 48, "deliveryPolicy": 0 },
+    { "id": "hermes-on-inject-only-entry", "grantType": "full", "approvedMethods": 63, "requestedMethod": 16, "deliveryPolicy": 2 },
+    { "id": "playwright-on-exec-only-entry", "grantType": "granular", "approvedMethods": 34, "requestedMethod": 32, "deliveryPolicy": 1 },
+    { "id": "mcp-access-with-hermes", "grantType": "mcpAccess", "approvedMethods": 24, "requestedMethod": 16, "deliveryPolicy": 0 }
+  ]
+}
