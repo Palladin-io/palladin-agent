@@ -1,10 +1,10 @@
-# GrantPayload v4 contract fixtures
+# GrantPayload v5 contract fixtures
 
 `vectors.json` is copied byte-for-byte from Palladin-io/palladin-protocol
-`contracts/grant-payload/v4/vectors.json` at source commit
-`f28222a47451d79a15d0d26147594965e91992fb` (protocol PR #27 squash on main).
+`contracts/grant-payload/v5/vectors.json` at source commit
+`1f9ed0d9eb6b4871cdc57b4a00a835efe8e6b70f`.
 
-SHA-256: `bc432539ab0f0b950e54e998446aaf516196d3d5541f64d7b83ef372f788f7a4`.
+SHA-256: `df5ea64044c6ba9b1ca8d1ebe9d1431e9311b0cd5a6ae7d44b72a3a5873da625`.
 
 Do not edit it by hand. Update the upstream generator and recopy. Rust tests
 open every vector through each approved Hermes and Playwright channel and check
