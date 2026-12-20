@@ -872,6 +872,19 @@ impl LocalDiscoveryIndex {
             .map(|entry| entry.entry_type.as_str())
     }
 
+    /// The rpId of a live passkey Entry; `None` for another type or an unknown Entry.
+    pub(crate) fn passkey_rp_id(&self, vault_id: &str, entry_id: &str) -> Option<&str> {
+        if self.entry_type(vault_id, entry_id)? != "passkey" {
+            return None;
+        }
+        self.entries
+            .get(&(vault_id.to_owned(), entry_id.to_owned()))?
+            .approved_fields
+            .iter()
+            .find(|field| field.label == "passkey.rpId")
+            .map(|field| field.value.as_str())
+    }
+
     pub(crate) fn mcp_servers(&self) -> Vec<DiscoveredMcpServer> {
         self.entries
             .values()
@@ -970,7 +983,7 @@ impl LocalDiscoveryIndex {
 fn is_known_entry_type(name: &str) -> bool {
     matches!(
         name,
-        "key" | "credential" | "script" | "creditCard" | MCP_ENTRY_TYPE
+        "key" | "credential" | "script" | "creditCard" | "passkey" | MCP_ENTRY_TYPE
     )
 }
 
@@ -1590,6 +1603,13 @@ mod tests {
     }
 
     #[test]
+    fn every_entry_type_of_the_crypto_core_is_handled() {
+        for entry_type in palladin_crypto::vault_plaintext::ENTRY_TYPES {
+            assert!(super::is_known_entry_type(entry_type), "{entry_type}");
+        }
+    }
+
+    #[test]
     fn only_a_well_formed_unknown_type_skips_the_strict_contract() {
         assert!(future_entry().validate().is_ok());
         for known in ["key", "credential", "script", "creditCard"] {
@@ -1739,8 +1759,10 @@ mod tests {
                 .iter()
                 .map(|item| (item.label.as_str(), item.unsupported_entry_type))
                 .collect::<Vec<_>>(),
-            [("Example passkey", true), ("Example service", false)]
+            [("Example passkey", false), ("Example service", false)]
         );
+        assert_eq!(index.passkey_rp_id(VAULT, "entry-0"), Some("example.com"));
+        assert_eq!(index.passkey_rp_id(VAULT, "entry-1"), None);
     }
 
     #[test]

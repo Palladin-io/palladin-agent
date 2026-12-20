@@ -366,6 +366,11 @@ async fn pending_inject_does_not_prepare_expiring_browser_handles() {
         .provision_browser_host_identity()
         .expect("isolated host identity");
     api.enqueue(MockResponse::json(404, "{}"));
+    // Inject resolves an uncached Entry's type before any credential request.
+    api.enqueue(MockResponse::json(
+        200,
+        r#"{"agentAccessEpoch":1,"items":[]}"#,
+    ));
     api.enqueue(MockResponse::json(202,
         r#"{"access":"pending","grantId":"grant-inject","created":true,"pollIntervalMs":5000,"maxWaitMs":30000}"#));
     let connection = operation_connection();

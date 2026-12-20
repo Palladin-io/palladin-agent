@@ -11,7 +11,7 @@ it.skipIf(process.platform === 'win32').each([
 ] as const)('checks the Linux lifecycle wire probe against %s', (_name, omitDiscovery, profileError, exitCode) => {
   const root = mkdtempSync(join(tmpdir(), 'palladin-mcp-smoke-'));
   try {
-    const contract = JSON.parse(readFileSync('runtime/contracts/mcp/v2.4/mcp-tools.json', 'utf8')) as {
+    const contract = JSON.parse(readFileSync('runtime/contracts/mcp/v2.5/mcp-tools.json', 'utf8')) as {
       tools: { name: string }[];
     };
     const tools = contract.tools.filter(tool => !omitDiscovery || tool.name !== 'list_browser_sessions');

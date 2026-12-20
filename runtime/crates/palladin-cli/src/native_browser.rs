@@ -42,6 +42,7 @@ mod lifecycle_tests;
 mod live_flow;
 mod multiplex;
 mod negotiation;
+mod passkey;
 #[cfg(test)]
 mod test_peer;
 #[cfg(test)]
@@ -135,6 +136,9 @@ pub struct InjectResult {
 struct OwnedPrepareRequest {
     #[serde(default, skip_serializing)]
     capture_mode: bool,
+    /// Local-only, like `captureMode`: this operation arms one passkey sign-in.
+    #[serde(default, skip_serializing)]
+    passkey_mode: bool,
     protocol: String,
     #[serde(rename = "type")]
     message_type: String,
@@ -647,6 +651,9 @@ where
         return capture::serve_capture(local, local_session, exchange, prepare, lifecycle_guard)
             .await;
     }
+    if prepare.passkey_mode {
+        return passkey::serve_passkey(local, local_session, exchange, lifecycle_guard).await;
+    }
     live_flow::serve_inject_flow_with(
         local,
         local_session,
@@ -671,6 +678,7 @@ fn validate_prepare(request: &OwnedPrepareRequest) -> Result<(), NativeBrowserEr
         || !valid_target
         || (request.capture_mode
             && (request.target_tab_id.is_none() || request.live_detection != Some(false)))
+        || (request.passkey_mode && (request.capture_mode || request.live_detection == Some(true)))
         || (request.live_detection == Some(true) && request.target_tab_id.is_none())
     {
         return Err(NativeBrowserError::InvalidMessage);
@@ -1284,6 +1292,7 @@ mod tests {
     fn old_extension_prepare_rejection_reports_incompatibility_instead_of_closing_transport() {
         let request = OwnedPrepareRequest {
             capture_mode: false,
+            passkey_mode: false,
             protocol: INJECT_PROVIDER_PROTOCOL.to_owned(),
             message_type: "prepare".to_owned(),
             nonce: "a".repeat(64),

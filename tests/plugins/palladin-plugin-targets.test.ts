@@ -292,7 +292,7 @@ describe('Palladin plugin targets', () => {
       };
     };
     const mcpContract = JSON.parse(
-      await readFile(resolve(repositoryRoot, 'runtime/contracts/mcp/v2.4/mcp-tools.json'), 'utf8'),
+      await readFile(resolve(repositoryRoot, 'runtime/contracts/mcp/v2.5/mcp-tools.json'), 'utf8'),
     ) as {
       tools: Array<{
         name: string;

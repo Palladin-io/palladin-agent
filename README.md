@@ -320,6 +320,14 @@ remaining-use limit, and records successful delivery in the audit trail. Script 
   withheld and the tool returns only the exit status.
 - `inject` sends approved fields to an authenticated provider and returns a value-free outcome.
   Unsupported providers fail before credential delivery; values are never forwarded to an unauthenticated provider.
+- A passkey Entry is Inject-only: `get` and `exec` refuse it with access `inject-only`. Prepare the
+  page first (close cookie or consent dialogs, find the site's passkey button). `inject` then arms the
+  exact target tab for 2 minutes and the Agent clicks the passkey button. The runtime checks the page
+  origin and rpId against the Grant, signs the first matching WebAuthn request in its own process and
+  returns only `signed-in`; the private key never leaves palladin-crypto and the assertion goes only to
+  the extension. Navigation, a timeout or another requested credential ends the attempt without a
+  signature; a Grant use is spent only once the page sent a matching request. The CLI waits for the result;
+  MCP returns `armed` at once and the next `inject_credential` call for the same Entry returns it.
 
 ## Security notes
 

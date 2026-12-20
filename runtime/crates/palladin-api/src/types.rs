@@ -241,6 +241,8 @@ pub enum CredentialAccess {
     Consumed,
     MethodNotAllowed,
     ScriptExecOnly,
+    /// Credit Card and Passkey Entries: the Agent may only use them through Inject.
+    InjectOnly,
     Unavailable,
     Blocked,
 }
@@ -470,6 +472,7 @@ impl<'de> Deserialize<'de> for CredentialAccess {
             "script-exec-only" if granted_fields_absent && pending_fields_absent => {
                 Ok(Self::ScriptExecOnly)
             }
+            "inject-only" if granted_fields_absent && pending_fields_absent => Ok(Self::InjectOnly),
             "unavailable" if granted_fields_absent && pending_fields_absent => {
                 Ok(Self::Unavailable)
             }

@@ -71,7 +71,7 @@ const UNSUPPORTED_VERSION_SENTINEL: &str = "palladin-unsupported-version";
 const SUPPORTED_PROTOCOL_VERSIONS: [&str; 4] =
     ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 const GET_EXPOSURE_WARNING: &str = "Note: this secret is now in the Agent's context. On a hosted LLM it may leave your machine. Prefer exec_with_credential or inject_credential when the credential only needs to authenticate another operation.";
-const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.4/mcp-tools.json");
+const CONTRACT_JSON: &str = include_str!("../../../contracts/mcp/v2.5/mcp-tools.json");
 
 /// Batched requests by their internal ID: `rmcp` does not know the IDs the client used.
 type BatchCancellations = Arc<Mutex<HashMap<String, CancellationToken>>>;
@@ -203,10 +203,14 @@ pub trait McpApplication: Send + Sync + 'static {
     }
 }
 
+/// Armed passkey sign-ins by profile, Vault and Entry: `None` while waiting for the page.
+type PasskeyRuns = Arc<Mutex<HashMap<(String, String, String), Option<ToolOutcome>>>>;
+
 pub struct NativeApplication<S> {
     service: Arc<RuntimeService<S>>,
     hostname: String,
-    connection: OperationConnection,
+    connection: Arc<OperationConnection>,
+    passkey_runs: PasskeyRuns,
     pairing_host: ApiHost,
     mcp_servers: McpServers,
     unsent_mcp_calls: UnsentCalls,
@@ -223,7 +227,8 @@ impl<S> NativeApplication<S> {
         Self {
             service,
             hostname,
-            connection,
+            connection: Arc::new(connection),
+            passkey_runs: PasskeyRuns::default(),
             pairing_host,
             mcp_servers: McpServers::default(),
             unsent_mcp_calls: UnsentCalls::default(),
@@ -746,71 +751,113 @@ where
                 Ok(provider) => provider,
                 Err(_) => return ToolOutcome::error("The Inject provider is invalid."),
             };
-            let progress = wait.progress.unwrap_or(ProgressMode::Plain);
-            let execution = palladin_inject::inject(
-                &self.service,
-                InjectOperation {
-                    surface: InvocationSurface::Mcp,
-                    profile: Some(input.profile.trim()),
-                    hostname: &self.hostname,
-                    connection: &self.connection,
-                    vault_id: input.vault_id.trim(),
-                    entry_id: input.entry_id.trim(),
-                    submission_id: None,
-                    reason: input.reason.as_deref(),
-                    wait,
-                    provider: &provider,
-                    target: input.target_tab_id.zip(input.target_url.as_deref()).map(
-                        |(tab_id, page_url)| BrowserTarget {
-                            tab_id,
-                            page_url,
-                            browser_session: input.browser_session.as_deref(),
-                        },
-                    ),
-                    fallback_form: None,
-                },
-                &cancellation,
-                move |heartbeat| {
-                    if let Some(line) = heartbeat_line(progress, &heartbeat) {
-                        eprint!("{line}");
+            let key = (
+                input.profile.trim().to_owned(),
+                input.vault_id.trim().to_owned(),
+                input.entry_id.trim().to_owned(),
+            );
+            {
+                let mut runs = self
+                    .passkey_runs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                match runs.get(&key) {
+                    Some(None) => {
+                        return passkey_armed(
+                            "Still waiting for the site's passkey request in the target tab.",
+                        );
                     }
-                },
-            )
-            .await;
-            match execution {
-                Ok(InjectExecution::Injected {
-                    provider,
-                    candidate_recording_failed,
-                }) => pretty_result(&InjectToolResult {
-                    outcome: "injected",
-                    provider: &provider,
-                    credential: "withheld",
-                    note: if candidate_recording_failed {
-                        "Credential injection completed. The value-free form candidate could not be recorded. No credential value was returned or persisted."
-                    } else {
-                        "Credential injection completed. No credential value was returned to the MCP client."
-                    },
-                }),
-                Ok(InjectExecution::LiveFlow {
-                    provider,
-                    steps,
-                    outcome,
-                }) => pretty_result(&serde_json::json!({
-                    "outcome": outcome,
-                    "provider": provider,
-                    "submittedSteps": steps,
-                    "credential": "withheld",
-                    "note": "One bounded login flow ended. This is not proof of authentication. Inspect the page before any further action; never retry an ambiguous submitted step."
-                })),
-                Ok(InjectExecution::NotGranted(access)) => {
-                    let message = access_message(&access, CredentialMethod::Inject)
-                        .unwrap_or_else(|| "Credential access is unavailable.".to_owned());
-                    pretty_result(&AccessResult {
-                        access: access_name(&access),
-                        message: &message,
-                    })
+                    Some(Some(_)) => {
+                        return runs
+                            .remove(&key)
+                            .flatten()
+                            .unwrap_or_else(|| passkey_armed(""));
+                    }
+                    None => {}
                 }
-                Err(error) => inject_failure(&error),
+            }
+            // A passkey sign-in continues after this call returns: the Agent must click the
+            // site's button meanwhile. Other Inject operations finish within the call as before.
+            // Not the call's token: an armed sign-in outlives this call, bounded by its own
+            // 2-minute arm; a cancel before arming stops it below.
+            let task_cancellation = CancellationToken::new();
+            let (armed_tx, armed_rx) = tokio::sync::oneshot::channel::<()>();
+            let service = Arc::clone(&self.service);
+            let connection = Arc::clone(&self.connection);
+            let hostname = self.hostname.clone();
+            let runs = Arc::clone(&self.passkey_runs);
+            let task_key = key.clone();
+            let task_token = task_cancellation.clone();
+            let progress = wait.progress.unwrap_or(ProgressMode::Plain);
+            let mut task = tokio::spawn(async move {
+                let armed = std::sync::atomic::AtomicBool::new(false);
+                let execution = palladin_inject::inject_with_passkey_notice(
+                    &service,
+                    InjectOperation {
+                        surface: InvocationSurface::Mcp,
+                        profile: Some(&task_key.0),
+                        hostname: &hostname,
+                        connection: &connection,
+                        vault_id: &task_key.1,
+                        entry_id: &task_key.2,
+                        submission_id: None,
+                        reason: input.reason.as_deref(),
+                        wait,
+                        provider: &provider,
+                        target: input.target_tab_id.zip(input.target_url.as_deref()).map(
+                            |(tab_id, page_url)| BrowserTarget {
+                                tab_id,
+                                page_url,
+                                browser_session: input.browser_session.as_deref(),
+                            },
+                        ),
+                        fallback_form: None,
+                    },
+                    &task_token,
+                    move |heartbeat| {
+                        if let Some(line) = heartbeat_line(progress, &heartbeat) {
+                            eprint!("{line}");
+                        }
+                    },
+                    || {
+                        armed.store(true, Ordering::SeqCst);
+                        runs.lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(task_key.clone(), None);
+                        let _ = armed_tx.send(());
+                    },
+                )
+                .await;
+                let outcome = inject_outcome(execution);
+                if armed.load(Ordering::SeqCst) {
+                    runs.lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(task_key, Some(outcome));
+                    None
+                } else {
+                    Some(outcome)
+                }
+            });
+            tokio::select! {
+                result = &mut task => match result {
+                    Ok(Some(outcome)) => outcome,
+                    Ok(None) => self
+                        .passkey_runs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(&key)
+                        .flatten()
+                        .unwrap_or_else(|| ToolOutcome::error("The Inject operation failed.")),
+                    Err(_) => ToolOutcome::error("The Inject operation failed."),
+                },
+                Ok(()) = armed_rx => passkey_armed(
+                    "Click the site's passkey sign-in button in the target tab within 2 minutes, then call inject_credential again for this Entry to get the result.",
+                ),
+                () = cancellation.cancelled() => {
+                    task_cancellation.cancel();
+                    let _ = task.await;
+                    ToolOutcome::error("Credential injection was cancelled.")
+                }
             }
         })
     }
@@ -1797,7 +1844,7 @@ fn load_tools() -> Result<Vec<Tool>, ContractError> {
     let contract: ContractFile =
         serde_json::from_str(CONTRACT_JSON).map_err(|_| ContractError::Invalid)?;
     if contract.contract != "palladin-agent-mcp-tools"
-        || contract.version != "2.4.0"
+        || contract.version != "2.5.0"
         || contract.status != "draft"
         || contract.server.name != "Palladin Agents"
         || contract.server.title != "Palladin Agent Runtime"
@@ -2390,6 +2437,77 @@ fn exec_failure(error: &RuntimeError) -> ToolOutcome {
     ToolOutcome::error(message)
 }
 
+fn inject_outcome(execution: Result<InjectExecution, InjectServiceError>) -> ToolOutcome {
+    match execution {
+        Ok(InjectExecution::Injected {
+            provider,
+            candidate_recording_failed,
+        }) => pretty_result(&InjectToolResult {
+            outcome: "injected",
+            provider: &provider,
+            credential: "withheld",
+            note: if candidate_recording_failed {
+                "Credential injection completed. The value-free form candidate could not be recorded. No credential value was returned or persisted."
+            } else {
+                "Credential injection completed. No credential value was returned to the MCP client."
+            },
+        }),
+        Ok(InjectExecution::LiveFlow {
+            provider,
+            steps,
+            outcome,
+        }) => pretty_result(&serde_json::json!({
+            "outcome": outcome,
+            "provider": provider,
+            "submittedSteps": steps,
+            "credential": "withheld",
+            "note": "One bounded login flow ended. This is not proof of authentication. Inspect the page before any further action; never retry an ambiguous submitted step."
+        })),
+        Ok(InjectExecution::NotGranted(access)) => {
+            let message = access_message(&access, CredentialMethod::Inject)
+                .unwrap_or_else(|| "Credential access is unavailable.".to_owned());
+            pretty_result(&AccessResult {
+                access: access_name(&access),
+                message: &message,
+            })
+        }
+        Ok(InjectExecution::Passkey(execution)) => passkey_outcome(execution),
+        Err(error) => inject_failure(&error),
+    }
+}
+
+fn passkey_armed(note: &str) -> ToolOutcome {
+    pretty_result(&serde_json::json!({
+        "outcome": "armed",
+        "credential": "withheld",
+        "note": note,
+    }))
+}
+
+fn passkey_outcome(execution: palladin_inject::PasskeyExecution) -> ToolOutcome {
+    use palladin_inject::PasskeyExecution;
+    match execution {
+        PasskeyExecution::Signed => pretty_result(&serde_json::json!({
+            "outcome": "signed-in",
+            "credential": "withheld",
+            "note": "Palladin signed the site's passkey request in its own process. No key or signature was returned to the MCP client. Inspect the page to confirm the sign-in.",
+        })),
+        PasskeyExecution::NotGranted(access) => {
+            let message = access_message(&access, CredentialMethod::Inject)
+                .unwrap_or_else(|| "Credential access is unavailable.".to_owned());
+            pretty_result(&AccessResult {
+                access: access_name(&access),
+                message: &message,
+            })
+        }
+        other => pretty_result(&serde_json::json!({
+            "outcome": other.outcome(),
+            "credential": "withheld",
+            "note": "No signature was made. Prepare the page and call inject_credential again.",
+        })),
+    }
+}
+
 fn inject_failure(error: &InjectServiceError) -> ToolOutcome {
     if error.is_authorization_expired() {
         return ToolOutcome::error("The authenticated browser authorization expired.");
@@ -2429,6 +2547,9 @@ fn inject_failure(error: &InjectServiceError) -> ToolOutcome {
         }
         InjectServiceError::TargetUrlMismatch => {
             "The browser framework target URL no longer matches the live tab."
+        }
+        InjectServiceError::PasskeySiteMismatch(_) => {
+            "The target page is not on the passkey's site, or the site's request did not match it. Open the site's sign-in page in the target tab; no signature was made."
         }
         InjectServiceError::NoForm => {
             "No verified Form Discovery Map or bounded fallback form is available."
@@ -2477,6 +2598,7 @@ fn access_name(access: &CredentialAccess) -> &'static str {
         CredentialAccess::Consumed => "consumed",
         CredentialAccess::MethodNotAllowed => "method-not-allowed",
         CredentialAccess::ScriptExecOnly => "script-exec-only",
+        CredentialAccess::InjectOnly => "inject-only",
         CredentialAccess::Unavailable => "unavailable",
         CredentialAccess::Blocked => "blocked",
     }

@@ -331,10 +331,11 @@ fn frozen_inject_contract_requires_the_trusted_inject_method() {
         .expect("inject compatibility tool");
     let description = inject.description.as_deref().expect("description");
 
-    assert_eq!(
-        description,
+    assert!(description.starts_with(
         "Inject an approved credential through a trusted Palladin browser provider without returning the secret to the model. The provider re-checks HTTPS and the encrypted entry domain immediately before fill and submit."
-    );
+    ));
+    assert!(description.contains("close cookie or consent dialogs"));
+    assert!(description.contains("the key never reaches you or the page"));
     assert_eq!(
         inject.input_schema.get("required"),
         Some(&json!(["profile", "vaultId", "entryId"]))
