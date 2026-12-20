@@ -10296,11 +10296,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn grant_payload_v4_vectors_open_for_every_approved_browser_channel() {
+    async fn grant_payload_v5_vectors_open_for_every_approved_browser_channel() {
         let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../contracts/grant-payload/v4/vectors.json"
+            "../../../contracts/grant-payload/v5/vectors.json"
         ))
-        .expect("v4 fixture");
+        .expect("v5 fixture");
         let deliver = |plaintext: String, approved_methods: u16, method: CredentialMethod| async move {
             let parsed: serde_json::Value = serde_json::from_str(&plaintext).expect("plaintext");
             let field_ids = parsed["fields"]
@@ -10363,7 +10363,7 @@ mod tests {
                 opened += 1;
             }
         }
-        assert_eq!(opened, 4);
+        assert_eq!(opened, 7);
         for invalid in fixture["invalidPayloads"].as_array().expect("invalid") {
             let approved =
                 u16::try_from(invalid["approvedMethods"].as_u64().expect("mask")).expect("u16");
@@ -10381,7 +10381,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fill_opens_only_a_v4_grant_that_approves_the_requested_channel() {
+    async fn fill_opens_only_a_v5_grant_that_approves_the_requested_channel() {
         let fixture = |encryption: &AgentEncryptionKeys, schema: &str, approved_methods| {
             let payload = format!(
                 r#"{{"entryType":"credential","fields":[{{"id":"credential.password","kind":"concealed","mode":"value","value":"synthetic-password"}},{{"id":"credential.url","kind":"url","mode":"value","value":"https://login.example.test"}},{{"id":"credential.username","kind":"text","mode":"value","value":"synthetic-user"}}],"schema":"{schema}"}}"#
@@ -10421,7 +10421,7 @@ mod tests {
             (delivery, sent)
         };
 
-        let (delivery, sent) = deliver("palladin.grant-payload.v4", 17, FillChannel::Hermes).await;
+        let (delivery, sent) = deliver("palladin.grant-payload.v5", 17, FillChannel::Hermes).await;
         assert!(sent.contains(r#""method":"Hermes""#));
         assert!(sent.contains(r#""includeDiscoveryBinding":true"#));
         let Ok(CredentialDelivery::Granted(delivered)) = delivery else {
@@ -10433,7 +10433,7 @@ mod tests {
             Some("synthetic-user")
         );
 
-        let (delivery, _) = deliver("palladin.grant-payload.v4", 17, FillChannel::Playwright).await;
+        let (delivery, _) = deliver("palladin.grant-payload.v5", 17, FillChannel::Playwright).await;
         assert!(delivery.is_err(), "Playwright is not approved by mask 17");
         let (delivery, _) = deliver("palladin.grant-payload.v3", 17, FillChannel::Hermes).await;
         assert!(delivery.is_err(), "GrantPayload v3 never approves Hermes");

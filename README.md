@@ -348,7 +348,7 @@ releases any value, the runtime applies the Inject origin rule to the authentica
 the origin must use HTTPS and its host must equal the domain or be a subdomain of it. A mismatch, an
 insecure origin or an Entry without a URL fails without output. The origin never reaches the
 server; the audit trail records only the channel. Only `key` and `credential` Entries with a URL
-can use the channels, and an older runtime cannot open a GrantPayload v4 grant, so update the Agent
+can use the channels, and an older runtime cannot open a GrantPayload v5 grant, so update the Agent
 before approving Hermes or Playwright.
 
 `fill` takes the same `--reason`, `--wait`, `--no-wait`, `--poll-interval` and `--progress` options

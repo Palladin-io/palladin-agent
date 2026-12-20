@@ -49,5 +49,5 @@
     "values": ["get", "exec", "inject"],
     "mask": 7
   },
-  "grantPayload": "contracts/grant-payload/v4"
+  "grantPayload": "contracts/grant-payload/v5"
 }
