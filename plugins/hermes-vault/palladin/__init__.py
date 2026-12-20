@@ -70,17 +70,18 @@ class PalladinLoginBackend(LoginBackend):
     def __init__(self) -> None:
         super().__init__()
         # Hermes asks for the password and then the code; one fill serves both, so a login
-        # consumes one grant use. Only the current code is kept, in memory, until it expires.
-        self._pending_otp: dict[str, tuple[str, float]] = {}
+        # consumes one grant use. Only the current code, or its absence, is kept in memory.
+        self._pending_otp: dict[str, tuple[Optional[str], float]] = {}
 
     def resolve_password(self, handle: str) -> str:
         delivered = self._fill(handle)
         totp = delivered.get("totp")
-        self._pending_otp.pop(handle, None)
-        if isinstance(totp, dict) and isinstance(totp.get("code"), str):
+        if isinstance(totp, dict) and isinstance(totp.get("code"), str) and totp["code"]:
             expires_in = totp.get("expiresIn")
             lifetime = expires_in if isinstance(expires_in, int) and expires_in > 0 else 0
             self._pending_otp[handle] = (totp["code"], time.monotonic() + lifetime)
+        else:
+            self._pending_otp[handle] = (None, 0.0)
         password = delivered.get("password")
         if not isinstance(password, str) or not password:
             raise RuntimeError("entry has no password")
@@ -88,9 +89,13 @@ class PalladinLoginBackend(LoginBackend):
 
     def resolve_otp(self, handle: str) -> Optional[str]:
         # None makes Hermes ask the user for the code instead.
-        code, valid_until = self._pending_otp.pop(handle, (None, 0.0))
-        if code is not None and time.monotonic() < valid_until:
-            return code
+        pending = self._pending_otp.pop(handle, None)
+        if pending is not None:
+            code, valid_until = pending
+            if code is None:
+                return None
+            if time.monotonic() < valid_until:
+                return code
         totp = self._fill(handle).get("totp")
         code = totp.get("code") if isinstance(totp, dict) else None
         return code if isinstance(code, str) and code else None
@@ -197,6 +202,9 @@ def _handle_cli(args) -> int:
     set_config_value("vault.palladin.profile", alias)
     set_config_value("vault.palladin.enabled", "true")
     print(f"Hermes profile '{profile}' now uses Palladin Agent '{alias}'.", file=sys.stderr)
+    if not settings.get("domains"):
+        print("Add the login domains Hermes may fill to vault.palladin.domains in this profile's "
+              "config, for example: domains: [github.com]", file=sys.stderr)
     return 0
 
 

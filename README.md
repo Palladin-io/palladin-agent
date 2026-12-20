@@ -354,7 +354,9 @@ before approving Hermes or Playwright.
 `fill` takes the same `--reason`, `--wait`, `--no-wait`, `--poll-interval` and `--progress` options
 as `get`; without a grant it requests access for the selected channel. There is deliberately no MCP
 tool for `fill`. The Hermes browser-vault backend in `plugins/hermes-vault/palladin/` uses one
-`fill --channel hermes` call per login; Hermes restricts the item to the Entry origin.
+`fill --channel hermes` call per login; Hermes restricts the item to the Entry origin. It lists only
+Entries whose URL domain is in the profile setting `vault.palladin.domains` (for example
+`domains: [github.com]`); `hermes palladin pair` reminds you when the list is empty.
 
 ## Security notes
 
