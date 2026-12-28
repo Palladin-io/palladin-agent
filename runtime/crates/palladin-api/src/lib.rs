@@ -6,7 +6,10 @@ mod types;
 
 pub use client::{
     AgentSubmissionList, AgentSubmissionSummary, ApiClient, ApiError, ApproverManifestsResponse,
-    BrowserPairingClient, SigningContext, SubmissionAccepted, SubmissionDecision,
+    BrowserPairingClient, McpAccessItem, McpAccessPage, McpAccessResponse, McpAuthorizationSource,
+    McpCatalogChanges, McpCatalogResponse, McpConnectionState, McpEntryDeliveryPolicy,
+    McpLeasePurpose, McpReconnectReason, McpRefreshLease, McpRejection, McpToolCallEvent,
+    McpToolCallOutcome, McpVaultEntry, SigningContext, SubmissionAccepted, SubmissionDecision,
     SubmissionRejection, SubmissionTargetResponse,
 };
 pub use palladin_browser_bridge::FormDiscoveryMap;
@@ -15,12 +18,11 @@ pub use types::{
     AgentDiscoverySnapshotResponse, AgentDiscoverySyncItem, AgentEncryptionKeyStatus,
     AgentRegistrationResult, AgentSigningKeyStatus, AgentVaultDiscoveryEnvelope,
     AgentVaultManifestItem, AgentVaultManifestsResponse, AgentVisibleField,
-    ApprovedCredentialMethods, BrowserPairingCredentialEnvelopeResponse,
-    BrowserPairingStatusResponse, CredentialAccess, CredentialCiphertext, CredentialGrantType,
-    CredentialMethod, EntrySearchItem, EntrySearchResult, EnvelopeScopeContract,
-    GetCredentialOptions, GrantStatus, GrantStatusResponse, GrantedCredential,
-    InjectDiscoveryBinding, ReportCredentialStaleInput, ScriptExecutionDiscovery,
-    ScriptExecutionPackageResponse, ScriptExecutionVaultEntry, SignInAlternative, SignInMethod,
-    SignInProviderEntry, StaleReasonCode, StartBrowserPairingResponse, VaultManifest,
-    X25519WrappedKey, X25519WrapperDescriptor,
+    BrowserPairingCredentialEnvelopeResponse, BrowserPairingStatusResponse, CredentialAccess,
+    CredentialCiphertext, CredentialGrantType, CredentialMethod, EntrySearchItem,
+    EntrySearchResult, EnvelopeScopeContract, GetCredentialOptions, GrantStatus,
+    GrantStatusResponse, InjectDiscoveryBinding, ReportCredentialStaleInput,
+    ScriptExecutionDiscovery, ScriptExecutionPackageResponse, ScriptExecutionVaultEntry,
+    SignInAlternative, SignInMethod, SignInProviderEntry, StaleReasonCode,
+    StartBrowserPairingResponse, VaultManifest, X25519WrappedKey, X25519WrapperDescriptor,
 };

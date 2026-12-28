@@ -46,8 +46,18 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> BrowserE
         request: QueuedExchange,
         local: &UnixStream,
     ) -> Result<T, NativeBrowserError> {
+        self.receive_within(request, local, OPERATION_TIMEOUT).await
+    }
+
+    /// Like [`Self::receive`] for a reply the page decides when to send, bounded by `budget`.
+    pub(super) async fn receive_within<T: DeserializeOwned>(
+        &mut self,
+        request: QueuedExchange,
+        local: &UnixStream,
+        budget: Duration,
+    ) -> Result<T, NativeBrowserError> {
         tokio::select! {
-            result = self.receive_inner(request) => result,
+            result = self.receive_inner(request, budget) => result,
             error = local_disconnect(local) => Err(error),
         }
     }
@@ -55,6 +65,7 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> BrowserE
     async fn receive_inner<T: DeserializeOwned>(
         &mut self,
         request: QueuedExchange,
+        budget: Duration,
     ) -> Result<T, NativeBrowserError> {
         match (self, request) {
             (
@@ -71,7 +82,7 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> BrowserE
                     timeout(OPERATION_TIMEOUT, write_message(*output, &frame))
                         .await
                         .map_err(|_| NativeBrowserError::Unavailable)??;
-                    Instant::now() + OPERATION_TIMEOUT
+                    Instant::now() + budget
                 };
                 let frame: SecureFrame = timeout_at(deadline, read_message(*input))
                     .await
@@ -89,8 +100,8 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> BrowserE
                     .as_deref()
                     .map(authorization_remaining_until)
                     .transpose()?
-                    .unwrap_or(OPERATION_TIMEOUT)
-                    .min(OPERATION_TIMEOUT);
+                    .unwrap_or(budget)
+                    .min(budget);
                 response.receive(budget).await
             }
             _ => Err(NativeBrowserError::InvalidMessage),

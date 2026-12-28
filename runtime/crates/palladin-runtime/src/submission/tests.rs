@@ -24,6 +24,8 @@ use super::*;
 use crate::discovery::LocalDiscoveryIndex;
 use crate::{ManifestRevisionPersistence, RuntimeOperation};
 
+mod mcp;
+
 const FIXTURE: &str = include_str!("../../../../contracts/agent-submission/v1/fixture.json");
 const ORGANIZATION_ID: &str = "0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a";
 const AGENT_ID: &str = "0b0b0b0b-0b0b-4b0b-8b0b-0b0b0b0b0b0b";
@@ -357,7 +359,7 @@ fn test_session<'a>(
             signing_key: None,
             binding_signature: String::new(),
         },
-        api,
+        api: std::sync::Arc::new(api),
         encryption,
         lease: lease(),
         operation,
@@ -365,7 +367,8 @@ fn test_session<'a>(
         discovery: Arc::new(tokio::sync::Mutex::new(LocalDiscoveryIndex::new())),
         manifest_persistence: Some(persistence),
         profile_signing: Some(AgentSigningIdentity::new(agent_signing(), None)),
-        form_map_root: std::path::PathBuf::new(),
+        profile_root: std::path::PathBuf::new(),
+        mcp_network: palladin_mcp_upstream::Network::public(),
         approver_anchor: Mutex::new(None),
     }
 }

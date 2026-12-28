@@ -76,6 +76,9 @@ child.stdout.on('data', (chunk) => {
         'inject_credential',
         'report_credential_stale',
         'list_browser_sessions',
+        'mcp_servers',
+        'mcp_tools',
+        'mcp_call',
       ];
       if (message?.id !== 2 || JSON.stringify(names) !== JSON.stringify(expected)) {
         fail();

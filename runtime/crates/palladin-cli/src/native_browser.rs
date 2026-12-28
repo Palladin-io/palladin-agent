@@ -42,8 +42,12 @@ mod lifecycle_tests;
 mod live_flow;
 mod multiplex;
 mod negotiation;
+mod passkey;
 #[cfg(test)]
 mod test_peer;
+#[cfg(test)]
+#[path = "../../palladin-inject/src/transport/test_socket_root.rs"]
+mod test_socket_root;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -132,6 +136,9 @@ pub struct InjectResult {
 struct OwnedPrepareRequest {
     #[serde(default, skip_serializing)]
     capture_mode: bool,
+    /// Local-only, like `captureMode`: this operation arms one passkey sign-in.
+    #[serde(default, skip_serializing)]
+    passkey_mode: bool,
     protocol: String,
     #[serde(rename = "type")]
     message_type: String,
@@ -644,6 +651,9 @@ where
         return capture::serve_capture(local, local_session, exchange, prepare, lifecycle_guard)
             .await;
     }
+    if prepare.passkey_mode {
+        return passkey::serve_passkey(local, local_session, exchange, lifecycle_guard).await;
+    }
     live_flow::serve_inject_flow_with(
         local,
         local_session,
@@ -668,6 +678,7 @@ fn validate_prepare(request: &OwnedPrepareRequest) -> Result<(), NativeBrowserEr
         || !valid_target
         || (request.capture_mode
             && (request.target_tab_id.is_none() || request.live_detection != Some(false)))
+        || (request.passkey_mode && (request.capture_mode || request.live_detection == Some(true)))
         || (request.live_detection == Some(true) && request.target_tab_id.is_none())
     {
         return Err(NativeBrowserError::InvalidMessage);
@@ -1042,6 +1053,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::task::Waker;
 
+    use super::test_socket_root::socket_root;
     use super::*;
 
     fn host_identity() -> BrowserHostIdentity {
@@ -1280,6 +1292,7 @@ mod tests {
     fn old_extension_prepare_rejection_reports_incompatibility_instead_of_closing_transport() {
         let request = OwnedPrepareRequest {
             capture_mode: false,
+            passkey_mode: false,
             protocol: INJECT_PROVIDER_PROTOCOL.to_owned(),
             message_type: "prepare".to_owned(),
             nonce: "a".repeat(64),
@@ -1581,7 +1594,7 @@ mod tests {
 
     #[tokio::test]
     async fn cli_and_host_complete_mutually_authenticated_prepare_over_socket() {
-        let root = tempfile::tempdir().expect("root");
+        let root = socket_root();
         let identity = BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).unwrap();
         let (listener, _guard) = bind_local_listener(root.path()).await.expect("listener");
         let host_identity = BrowserHostIdentity::from_secret_slice(&[41_u8; 64]).unwrap();
@@ -1671,7 +1684,7 @@ mod tests {
 
     #[tokio::test]
     async fn fake_socket_with_wrong_host_identity_is_rejected() {
-        let root = tempfile::tempdir().expect("root");
+        let root = socket_root();
         let identity = BrowserHostIdentity::from_secret_slice(&[43_u8; 64]).unwrap();
         let attacker = BrowserHostIdentity::from_secret_slice(&[47_u8; 64]).unwrap();
         let (listener, _guard) = bind_local_listener(root.path()).await.expect("listener");

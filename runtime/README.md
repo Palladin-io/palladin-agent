@@ -70,7 +70,7 @@ appear in search output. Legacy-only `palladin.signin.v1` stays available as
 `signInMethod`; a collection suppresses that singleton, including when malformed.
 Unknown or malformed collections expose no alternatives.
 
-MCP contract v2.3 and the browser-login skill require the Agent to ask the user
+MCP contract v2.4 and the browser-login skill require the Agent to ask the user
 when alternatives are ambiguous. A provider Entry reference always requires its
 own normal grant, and injection retains its exact HTTPS origin checks. FULL
 grants recognize v2 MemberSecret fields only under Credential `never`/`discovery`
@@ -205,6 +205,136 @@ Native `exec` starts programs without an implicit shell, rebuilds the child envi
 Script entries resolve an allowlisted interpreter and all credential references before starting. Temporary script files use a private directory and explicit cleanup on every handled completion, error, and cancellation path.
 
 These controls are defense in depth inside the selected platform tier. The precise residual risks and the separate cross-platform boundary requirements are recorded in [ADR 0002](docs/adr/0002-exec-process-boundary.md).
+
+## MCP server Entries
+
+`palladin mcp call <server> <tool>` calls a tool of a remote MCP server stored in Palladin. The
+model sees the tool result, never the token or API key. `<server>` is the Entry ID or its exact
+Discovery label; `--vault <vaultId>` with the Entry ID names a server that is not discoverable. The contract is `mcp-access/v1` of palladin-protocol; the vendored vectors are in
+[`contracts/mcp-access`](contracts/mcp-access/README.md).
+
+`palladin mcp request <server> --reason <text>` asks the Vault members for access, with
+`--read-only` (default), `--read-write`, `--all` or `--tools a,b`. The wanted tools are sealed
+inside the encrypted reason, so Palladin does not see them. Names that the catalog of a discoverable
+server does not list are mentioned on standard error; the request is sent anyway.
+
+- `palladin-mcp-upstream` is the only code that sends the credential. It accepts named HTTPS
+  hosts whose every DNS answer is a public address and connects to exactly the checked address.
+  It uses no proxy, cookies or decompression, follows one 307/308 inside the same origin, and
+  bounds sizes and times. It speaks MCP 2026-07-28 and falls back to `initialize`. `rmcp` stays
+  server-only: its HTTP client re-sends requests by itself and CI bans its features.
+- The runtime opens the `McpAccess` package, or for FULL the Vault key, and compares every
+  binding with its own identity, the verified Vault manifest and the fields next to the package.
+- `list_tools` of palladin-crypto reads the raw `tools/list` responses and decides which tools
+  exist. Each call reads the list again, so the scope is checked against the current hints.
+- A call is denied before it is sent when the grant scope does not cover the tool, when the
+  arguments contain a secret of this server or one that `get_credential` released in the same
+  process, or when a member still has to approve the tool.
+- Where a member turned automatic approval of tool changes off, only the catalog that the tool
+  policy names by reference and digest counts. A changed tool is offered as it was approved, a new
+  one or one without a visible schema is hidden, and the difference is proposed to the members. If
+  the catalog is not the approved one, the server offers nothing.
+- Otherwise the runtime publishes changed tools to the members' catalog. Both happen after the
+  call and never delay or stop it.
+- A server that shows one of its secrets in any tool definition offers no tools at all. Hiding only
+  that tool would let it change the others without the members seeing it.
+- `tools/call` is sent once. Only after 401, and only with another credential, is it sent a second
+  time.
+- An access token with less than five minutes or a fifth of its life left, or one that the server
+  rejected, is renewed. The refresh token is sent under a lease of the Palladin server, only to
+  the token endpoint in the metadata of the configured issuer, and by a task that a cancelled call
+  cannot stop. New tokens are used at once and saved for up to ten minutes; a process that is told to
+  stop waits for that, unless it is interrupted once more. A crash in between loses the sign-in.
+- When the answer of the provider is lost, the old access token is used for as long as it works.
+  Then the same refresh token is sent once more, at the earliest after 30 seconds. Only an answer
+  of the provider, or a second loss, reports that a member must reconnect the server.
+- A serving process also renews a sign-in that nobody uses, at half the life of its refresh token
+  or after seven days.
+- A result or error that contains a secret of this server is withheld. The scan compares exact
+  values; it does not recognise an encoded secret.
+
+`palladin --id <profile> mcp serve --entry <entryId> --vault <vaultId>` is an MCP server with the
+tools of one stored server. Names, descriptions, schemas and results pass unchanged; where a
+member classified a tool, its hints follow that classification. `--id` is required, because
+foreign tools have no `profile` argument. Without access the process keeps running with an empty
+list and sends `tools/list_changed` when that changes. Plain `palladin mcp serve` offers the same
+servers through `mcp_servers`, `mcp_tools` and `mcp_call`.
+
+`palladin mcp add <url>` connects a new server and submits it to the members. It finds the sign-in
+server from the 401 of the MCP server, waits for a sign-in in the browser, reads the tool list and
+sends everything encrypted for the approvers. `--api-key-prompt --header <name> [--prefix <text>]`
+uses a key instead, which a person types into a masked prompt; no argument or variable takes one.
+Before a sign-in or a key it names the host that will get it, and warns when that is another host than
+the one where the user signs in. At a terminal it asks first.
+
+- Nobody can use the server before a member approves it, also not the Agent that submitted it. The
+  runtime keeps no token or key, and ends a sign-in that was not handed over.
+- The resource metadata must name exactly this server. Only where a server has none at all, every
+  well-known address answers 404, its own origin is taken as the sign-in server.
+- A provider that neither registers clients nor accepts Palladin's document is not supported; use an
+  API key there. A server that needs no sign-in is refused, because there is nothing to protect.
+
+`palladin mcp reconnect <server>` signs in again after the provider ended the sign-in, where the
+members allow it, at most once an hour. It prints an address for a browser on the same computer and
+waits five minutes for the answer on `127.0.0.1`, or ten when the members chose a Credential for the
+sign-in form, which the Agent fills in with `palladin inject`.
+
+- The sign-in server is the configured one. Without an advertised `iss` its sign-in and token
+  endpoints must be at the origin of the issuer. PKCE with S256 is required.
+- The client is Palladin's public document where the provider supports it and names itself with
+  `iss`; otherwise one that is registered for this sign-in only. It never has a secret.
+- The earlier session is ended before the code is exchanged, under the lease that keeps every other
+  process from using it. A warning says when the provider did not confirm it.
+- Tokens for another account, or with scopes the members did not configure, are dropped and ended.
+  Where the account is unknown, only a member can reconnect.
+
+`palladin --id <profile> mcp install --client claude|vscode|codex` adds one server to the client for
+each server the Agent has access to, and `uninstall` removes them. It asks first, or takes `--yes`.
+After that agreement, which counts for one client and one profile, the entries follow the access: at
+the start of `mcp serve`, after `mcp request` was granted, and when `mcp call` is refused. Every
+change goes through the command of the client: `claude`, `codex`, and for VS Code `copilot`, the
+GitHub Copilot command line, whose configuration VS Code reads. Only entries that Palladin added and
+that are still exactly as the client wrote them are ever changed or removed, so a limit that the
+user set stays. Which servers the Agent can use comes from a list that releases no material; an
+incomplete list changes nothing. The note about a new server shows its label and host, because its
+short name could imitate another service. The configuration holds the profile name
+and the two IDs, no secret. The agreement belongs to the configuration it was given for; with another
+`HOME` than that of the account nothing is changed. Cursor is not supported yet.
+
+A serving process keeps the opened access material, also the credential, in memory only. It asks
+Palladin again after `recheckAfter` and, while Palladin cannot be reached, works until
+`offlineUntil`, at most 60 minutes. A refusal clears the material at once. Grants with a use
+limit do not work offline. The process sends audit events every 30 seconds or after 50 calls,
+and says once on standard error when that does not work for two minutes.
+
+Palladin's own messages between foreign texts start with `[Palladin]`; the runtime replaces that
+mark in everything an MCP server sends. Letters that only look alike are not recognised. A result
+or tool list is passed on up to 8 MiB and 100 levels, otherwise that one request fails with
+`upstream-response-too-large`; outgoing frames may therefore have 16 MiB. Eight requests run at
+once, and the answers that are read and processed at the same time share 10 MiB. An answer that
+finds no room within five seconds fails with a message that says so. One server gets at most 8 MiB of
+it, so that a slow one cannot stop the others. After a call was sent, every lost answer says that the
+call may have run. Eight of the densest results
+of 4 MiB then take about 230 MB of live memory, eight of the densest lists of 8 MiB about 390 MB.
+
+Every call, also a failed or denied one, is written to `mcp-audit-queue.jsonl` in the profile
+directory before its result is shown. An intent is written and synced before the call is sent; if
+that fails, nothing is sent. When a process ends without the final event, the next MCP command
+reports the call as `interrupted`, which means that the result is unknown. A running call is
+recognised by the system lock on `mcp-call-<instance>.lock`, not by age or process ID. A damaged
+line, or a call that Palladin refuses for good, is removed and counted on standard error, so it
+cannot hold back the others. No call waits longer than two seconds for another process that uses
+the queue. The file holds IDs, the keyed tool reference, the outcome and
+the time; never a tool name, argument or result. All processes of the profile share it and send it
+to the Palladin audit log after a command. With 10,000 unsent calls new calls are refused. The
+owner of the machine can still delete the file.
+
+The scope is a policy of this runtime, not a cryptographic boundary: an Agent with the package
+holds the credential. Hardened Linux and Windows brokers refuse `mcp call`, as they refuse every
+command they do not know. Reconnecting and `mcp add` are not implemented.
+
+Tests use `palladin-mcp-fake`, a local MCP and authorization server. The `test-support` feature of
+`palladin-mcp-upstream` replaces DNS and the dialled address, never the address check.
 
 ## Browser injection
 

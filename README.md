@@ -21,6 +21,7 @@ The approving user chooses which delivery methods a grant allows. Each method ha
 | `get` | Returns an approved credential value. | The caller receives plaintext; an MCP result may enter the model context or transcript. |
 | `exec` | Uses approved fields in a child process. | The child receives the values; MCP withholds child stdout and stderr from the model. |
 | `inject` | Sends approved fields to the authenticated browser integration. | The target page receives the values; the tool returns a value-free outcome to the model. |
+| `fill --channel hermes` / `fill --channel playwright` | Returns the login fields for one HTTPS origin of the Entry domain to a Hermes or Playwright browser process (CLI only). | The calling browser process receives plaintext; there is no MCP tool, so the values do not enter a model context through Palladin. |
 
 Prefer `exec` or `inject` when an agent needs to use a credential without receiving its value. Browser injection is currently implemented for macOS Google Chrome and, with Linux Convenience key protection, for Google Chrome or Chromium on Linux; installed-browser acceptance remains pending. See [credential delivery methods](#credential-delivery-methods) and [browser providers](#browser-providers) for the complete boundaries and limitations.
 
@@ -79,7 +80,7 @@ All three modes run the same script-free launcher and exact platform package. Th
 
 ### Updating
 
-When a newer version is available, the CLI prints one line on stderr after a command, and the MCP server adds one separate text block to a tool result. Commands with `--json` or `--quiet`, `exec` and `inject` print nothing, and exit codes do not change. To install the new version, run this in your own terminal:
+When a newer version is available, the CLI prints one line on stderr after a command, and the MCP server adds one separate text block to a tool result, but never to the result of another MCP server. Commands with `--json` or `--quiet`, `exec`, `fill` and `inject` print nothing, and exit codes do not change. To install the new version, run this in your own terminal:
 
 ```bash
 palladin update
@@ -218,7 +219,9 @@ API keys in argv or environment variables are rejected. Connecting a second prof
 | `palladin get <vaultId> <entryId>` | Intentionally return a granted credential to the operator. |
 | `palladin exec <vaultId> <entryId> -- <program>` | Run an allowlisted program with delivered values in a sanitized child environment. |
 | `palladin inject <vaultId> <entryId> --provider extension --target-tab-id <id> --page-url <URL> --form-json <JSON>` | Use the code-enabled authenticated Chrome extension route on macOS, or Chrome/Chromium on Linux Convenience, and bind a framework-prepared operation to one exact WebExtensions tab. Other providers and platforms fail closed before profile, grant, or credential access. Release acceptance remains gated on the signed/notarized package and real Chrome E2E. |
+| `palladin fill <vaultId> <entryId> --channel hermes\|playwright --origin <https-url>` | Return the login fields of one granted Entry to a Hermes or Playwright browser process for an origin of the Entry domain. |
 | `palladin mcp serve` | Serve Palladin tools over MCP stdio. |
+| `palladin --id <profile> mcp serve --entry <id> --vault <id>` | Serve the tools of one stored MCP server under their own names. |
 | `palladin security upgrade` | Explicitly migrate pre-production schema v2 state and secret slots to integrity-bound schema v3. |
 | `palladin security legacy-status` | Inspect legacy TypeScript state without opening config or private-key contents. |
 | `palladin security legacy-cutover --confirm-pre-production-reset` | In a dev build, archive legacy TypeScript profiles and generate fresh native X-Wing/Ed25519 identities. |
@@ -296,10 +299,18 @@ validated profile, including separate profiles within an MCP batch.
 | `exec_with_credential` | Execute without returning child stdout/stderr to the model. |
 | `inject_credential` | Invoke the same native Inject service as the CLI, through the authenticated extension provider, without returning the credential to the model. MCP contract v1.1 adds the paired `targetTabId`/`targetUrl` routing hints. |
 | `report_credential_stale` | Report a stale credential without sending its value. |
+| `mcp_servers` | List the remote MCP servers that the Agent can discover. |
+| `mcp_tools` | List the tools of one server that the grant covers. |
+| `mcp_call` | Call one of these tools without returning the credential of the server. |
 
 ## Credential delivery methods
 
-`get`, `exec`, and `inject` are three grant-controlled ways to deliver one approved Entry. They use
+`get`, `exec`, `inject` and the browser channels `hermes` and `playwright` are grant-controlled
+ways to deliver one approved Entry. The grant method bits follow the protocol GrantMethods
+registry: Get = 1, Exec = 2, Inject = 4, Call = 8 (MCP servers only), Hermes = 16 and
+Playwright = 32. A granular grant may approve any non-empty set of 1, 2, 4, 16 and 32; a FULL grant
+may also approve Call and still delivers its credential methods. Unknown bits fail closed. Each
+delivery requests exactly one method. They use
 the same request, approval, expiry, usage-limit, and audit lifecycle, but have different output
 contracts. The approving user chooses which methods a grant allows; the runtime cannot silently
 substitute a method that was not granted.
@@ -346,6 +357,44 @@ remaining-use limit, and records successful delivery in the audit trail. Script 
   withheld and the tool returns only the exit status.
 - `inject` sends approved fields to an authenticated provider and returns a value-free outcome.
   Unsupported providers fail before credential delivery; values are never forwarded to an unauthenticated provider.
+- A passkey Entry is Inject-only: `get` and `exec` refuse it with access `inject-only`. Prepare the
+  page first (close cookie or consent dialogs, find the site's passkey button). `inject` then arms the
+  exact target tab for 2 minutes and the Agent clicks the passkey button. The runtime checks the page
+  origin and rpId against the Grant, signs the first matching WebAuthn request in its own process and
+  returns only `signed-in`; the private key never leaves palladin-crypto and the assertion goes only to
+  the extension. Navigation, a timeout or another requested credential ends the attempt without a
+  signature; a Grant use is spent only once the page sent a matching request. The CLI waits for the result;
+  MCP returns `armed` at once and the next `inject_credential` call for the same Entry returns it.
+
+### `fill`: Hermes and Playwright browser channels
+
+```bash
+palladin fill <vaultId> <entryId> --channel hermes --origin https://login.example.com
+palladin fill <vaultId> <entryId> --channel playwright --origin https://example.com/login --no-wait
+```
+
+`fill` makes one delivery with the Hermes (16) or Playwright (32) grant method and writes a
+secret-bearing JSON object to stdout:
+
+```json
+{ "entryId": "…", "origin": "https://login.example.com", "username": "…", "password": "…", "totp": { "code": "123456", "expiresIn": 21 } }
+```
+
+The fields are those Inject delivers: username, password and the current TOTP code. Notes and the
+TOTP seed are never returned; `username` and `totp` are omitted when the Entry has none. Before it
+releases any value, the runtime applies the Inject origin rule to the authenticated Entry domain:
+the origin must use HTTPS and its host must equal the domain or be a subdomain of it. A mismatch, an
+insecure origin or an Entry without a URL fails without output. The origin never reaches the
+server; the audit trail records only the channel. Only `key` and `credential` Entries with a URL
+can use the channels, and an older runtime cannot open a GrantPayload v5 grant, so update the Agent
+before approving Hermes or Playwright.
+
+`fill` takes the same `--reason`, `--wait`, `--no-wait`, `--poll-interval` and `--progress` options
+as `get`; without a grant it requests access for the selected channel. There is deliberately no MCP
+tool for `fill`. The Hermes browser-vault backend in `plugins/hermes-vault/palladin/` uses one
+`fill --channel hermes` call per login; Hermes restricts the item to the Entry origin. It lists only
+Entries whose URL domain is in the profile setting `vault.palladin.domains` (for example
+`domains: [github.com]`); `hermes palladin pair` reminds you when the list is empty.
 
 ## Security notes
 

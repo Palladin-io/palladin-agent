@@ -1,3 +1,4 @@
+use super::test_socket_root::socket_root;
 use super::*;
 use palladin_browser_bridge::local_transport::{LocalSecureSession, accept_local_client};
 use serde_json::{Value, json};
@@ -72,7 +73,7 @@ async fn connect(root: &Path) -> Result<(ExtensionClient, PrepareResult), Native
 
 #[tokio::test]
 async fn explicit_browser_session_routes_only_to_that_profile() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let first_path = root.path().join(format!("b-{}.sock", "a".repeat(32)));
     let second_id = "b".repeat(32);
     let second_path = root.path().join(format!("b-{second_id}.sock"));
@@ -116,7 +117,7 @@ async fn explicit_browser_session_routes_only_to_that_profile() {
 
 #[tokio::test]
 async fn crashed_profile_socket_does_not_hide_the_only_live_profile() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let stale_path = root.path().join(format!("b-{}.sock", "a".repeat(32)));
     let stale = UnixListener::bind(&stale_path).unwrap();
     std::fs::set_permissions(&stale_path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -142,7 +143,7 @@ async fn crashed_profile_socket_does_not_hide_the_only_live_profile() {
 
 #[tokio::test]
 async fn multiple_profiles_without_an_exact_target_are_rejected_before_handshake() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let first = listener(root.path());
     let path = root.path().join(format!("b-{}.sock", "a".repeat(32)));
     let second = UnixListener::bind(&path).unwrap();
@@ -175,7 +176,7 @@ async fn multiple_profiles_without_an_exact_target_are_rejected_before_handshake
 
 #[tokio::test]
 async fn missing_explicit_profile_never_falls_back_to_another_live_profile() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let other = listener(root.path());
     let result = ExtensionClient::connect(
         root.path(),
@@ -192,7 +193,7 @@ async fn missing_explicit_profile_never_falls_back_to_another_live_profile() {
 }
 #[tokio::test]
 async fn closed_prepare_reconnects_without_credential_delivery() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let socket = listener(root.path());
     let host = tokio::spawn(async move {
         let (mut first, mut session) = authenticate_prepared(&socket).await;
@@ -210,7 +211,7 @@ async fn closed_prepare_reconnects_without_credential_delivery() {
 }
 #[tokio::test]
 async fn closed_handshake_reconnects() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let socket = listener(root.path());
     let host = tokio::spawn(async move {
         let (first, _) = socket.accept().await.expect("first");
@@ -224,7 +225,7 @@ async fn closed_handshake_reconnects() {
 }
 #[tokio::test]
 async fn missing_socket_waits_for_extension_reconnect() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let path = root.path().to_owned();
     let host = tokio::spawn(async move {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -238,7 +239,7 @@ async fn missing_socket_waits_for_extension_reconnect() {
 }
 #[tokio::test]
 async fn invalid_authenticated_response_is_not_retried() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let socket = listener(root.path());
     let host = tokio::spawn(async move {
         let (mut stream, mut session) = authenticate_prepared(&socket).await;
@@ -264,7 +265,7 @@ async fn invalid_authenticated_response_is_not_retried() {
 }
 #[tokio::test]
 async fn unsafe_socket_is_not_retried() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     std::fs::write(root.path().join("browser-bridge.sock"), "not a socket").expect("file");
     assert!(matches!(
         connect(root.path()).await,
@@ -273,7 +274,7 @@ async fn unsafe_socket_is_not_retried() {
 }
 #[tokio::test]
 async fn cancellation_interrupts_reconnect_wait() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let cancellation = tokio_util::sync::CancellationToken::new();
     let cancel = cancellation.clone();
     tokio::spawn(async move {
@@ -289,7 +290,7 @@ async fn cancellation_interrupts_reconnect_wait() {
 
 #[tokio::test]
 async fn unavailable_host_has_a_bounded_retry_budget() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let started = Instant::now();
     let result = ExtensionClient::connect_prepared_with_budget(
         root.path(),
@@ -307,7 +308,7 @@ async fn unavailable_host_has_a_bounded_retry_budget() {
 
 #[tokio::test]
 async fn dropped_inject_response_is_never_replayed() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let socket = listener(root.path());
     let host = tokio::spawn(async move {
         let (mut stream, mut session) = authenticate_prepared(&socket).await;
@@ -358,7 +359,7 @@ async fn dropped_inject_response_is_never_replayed() {
 
 #[tokio::test]
 async fn unauthenticated_host_response_is_not_retried() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let socket = listener(root.path());
     let host = tokio::spawn(async move {
         let (mut stream, mut session) = authenticate_prepared(&socket).await;
@@ -389,7 +390,7 @@ async fn unauthenticated_host_response_is_not_retried() {
 
 #[tokio::test]
 async fn incompatible_live_provider_is_terminal_without_reconnect() {
-    let root = tempfile::tempdir().expect("root");
+    let root = socket_root();
     let socket = listener(root.path());
     let host = tokio::spawn(async move {
         let (mut stream, mut session) = authenticate_prepared(&socket).await;
@@ -414,7 +415,7 @@ async fn incompatible_live_provider_is_terminal_without_reconnect() {
 #[tokio::test]
 async fn absent_browser_session_selects_the_unique_exact_target_before_preparing() {
     for candidates in [vec![('b', true)], vec![('a', false), ('b', true)]] {
-        let root = tempfile::tempdir().unwrap();
+        let root = socket_root();
         let mut hosts = Vec::new();
         for (id, matches) in candidates {
             let path = root
@@ -473,7 +474,7 @@ async fn target_resolution_never_guesses_when_matches_are_ambiguous_or_incomplet
         (vec!["match", "unavailable"], "incomplete"),
         (vec!["match", "wrong-nonce"], "invalid"),
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = socket_root();
         let mut hosts = Vec::new();
         for (index, outcome) in outcomes.into_iter().enumerate() {
             let path = root.path().join(format!("b-{index:032x}.sock"));

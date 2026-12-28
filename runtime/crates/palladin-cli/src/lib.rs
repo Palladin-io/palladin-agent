@@ -3,6 +3,7 @@
 pub mod args;
 pub mod browser;
 pub mod captured_submission;
+pub mod mcp_clients;
 #[cfg(unix)]
 pub mod native_browser;
 pub mod output;

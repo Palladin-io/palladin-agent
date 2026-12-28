@@ -1,0 +1,121 @@
+{
+  "contract": "native-cli-v2",
+  "version": "1.3.0",
+  "status": "draft",
+  "syntheticOnly": true,
+  "compatibilityBase": "../v1.2/cli.json",
+  "additionalCommands": [
+    {
+      "argv": ["--id", "codex", "mcp", "call", "analytics", "query-run"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": [
+        "--id",
+        "codex",
+        "mcp",
+        "call",
+        "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
+        "query-run",
+        "--vault",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e",
+        "--arguments",
+        "{\"limit\":10}",
+        "--json"
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["mcp", "call", "analytics", "query-run", "--arguments-stdin"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": [
+        "--id",
+        "codex",
+        "mcp",
+        "request",
+        "analytics",
+        "--tools",
+        "query-run,insight-list",
+        "--reason",
+        "Build the weekly report",
+        "--no-wait"
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["mcp", "request", "analytics", "--read-only", "--reason", "Weekly report", "--wait"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": [
+        "--id",
+        "codex",
+        "mcp",
+        "serve",
+        "--entry",
+        "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
+        "--vault",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e"
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["--id", "codex", "mcp", "install", "--client", "claude", "--yes"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["mcp", "install", "--client", "codex"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": [
+        "--id",
+        "codex",
+        "mcp",
+        "add",
+        "https://mcp.example.com/mcp",
+        "--name",
+        "Analytics",
+        "--suggested-vault",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e",
+        "--json"
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": [
+        "mcp",
+        "add",
+        "https://mcp.example.com/mcp",
+        "--api-key-prompt",
+        "--header",
+        "Authorization",
+        "--prefix",
+        "Bearer "
+      ],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["--id", "codex", "mcp", "reconnect", "analytics"],
+      "name": "mcp",
+      "secretOutput": false
+    },
+    {
+      "argv": ["--id", "codex", "mcp", "uninstall", "--client", "vscode"],
+      "name": "mcp",
+      "secretOutput": false
+    }
+  ]
+}

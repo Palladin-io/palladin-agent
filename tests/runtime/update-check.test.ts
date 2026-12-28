@@ -89,7 +89,7 @@ describe('update check', () => {
 
   it.each([
     ['search', 'github', '--json'], ['get', 'v', 'e', '--quiet'], ['exec', 'v', 'e', '--', 'env'],
-    ['inject', 'v', 'e'], ['mcp', 'serve'], ['--id', 'a', 'mcp', 'serve'], ['--version'], [],
+    ['inject', 'v', 'e'], ['fill', 'v', 'e', '--channel', 'hermes'], ['mcp', 'serve'], ['--id', 'a', 'mcp', 'serve'], ['--version'], [],
   ])('stays silent for %j', (...args: string[]) => {
     expect(updateNotice(args, '0.0.25', '0.0.26')).toBeUndefined();
   });

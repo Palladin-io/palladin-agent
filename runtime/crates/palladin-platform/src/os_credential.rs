@@ -21,15 +21,24 @@ impl<'a> OsCredential<'a> {
         Self { service, account }
     }
 
+    fn reachable(&self) -> Result<(), OsCredentialUnavailable> {
+        crate::account_key_store_allowed()
+            .then_some(())
+            .ok_or(OsCredentialUnavailable)
+    }
+
     pub(crate) fn get(&self) -> Result<Option<SecretSlice<u8>>, OsCredentialUnavailable> {
+        self.reachable()?;
         backend::get(self.service, self.account).map(|secret| secret.map(into_secret_slice))
     }
 
     pub(crate) fn set(&self, secret: &[u8]) -> Result<(), OsCredentialUnavailable> {
+        self.reachable()?;
         backend::set(self.service, self.account, secret)
     }
 
     pub(crate) fn delete(&self) -> Result<OsCredentialDeletion, OsCredentialUnavailable> {
+        self.reachable()?;
         backend::delete(self.service, self.account)
     }
 }

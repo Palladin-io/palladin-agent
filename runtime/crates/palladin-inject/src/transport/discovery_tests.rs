@@ -1,3 +1,4 @@
+use super::test_socket_root::socket_root;
 use super::*;
 use palladin_browser_bridge::local_transport::accept_local_client;
 use serde_json::{Value, json};
@@ -6,7 +7,7 @@ use tokio::net::UnixListener;
 
 #[tokio::test]
 async fn discovery_does_not_treat_a_socket_named_regular_file_as_a_browser() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     std::fs::write(
         root.path().join(format!("b-{}.sock", "a".repeat(32))),
         "synthetic-not-a-socket",
@@ -24,7 +25,7 @@ async fn discovery_does_not_treat_a_socket_named_regular_file_as_a_browser() {
 
 #[tokio::test]
 async fn discovery_authenticates_each_live_session_and_ignores_sockets_left_by_exited_hosts() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let mut hosts = Vec::new();
     for (id, concurrent) in [("a".repeat(32), true), ("b".repeat(32), false)] {
         let path = root.path().join(format!("b-{id}.sock"));
@@ -92,7 +93,7 @@ async fn discovery_authenticates_each_live_session_and_ignores_sockets_left_by_e
 
 #[tokio::test]
 async fn discovery_does_not_probe_a_pre_discovery_legacy_host() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let path = root.path().join("browser-bridge.sock");
     let listener = UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -165,7 +166,7 @@ async fn status_requires_both_the_request_nonce_and_the_selected_socket_session(
 
 #[tokio::test]
 async fn discovery_still_reports_a_live_host_that_drops_the_handshake() {
-    let root = tempfile::tempdir().unwrap();
+    let root = socket_root();
     let path = root.path().join(format!("b-{}.sock", "a".repeat(32)));
     let listener = UnixListener::bind(&path).unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -179,4 +180,67 @@ async fn discovery_still_reports_a_live_host_that_drops_the_handshake() {
     assert!(report.sessions.is_empty());
     assert_eq!(report.unavailable_connections, 1);
     host.await.unwrap();
+}
+
+/// Returns a root whose session socket path is `excess` bytes over the platform limit.
+fn root_over_socket_limit(parent: &Path, excess: usize) -> std::path::PathBuf {
+    let sun_path = if cfg!(target_os = "macos") { 104 } else { 108 };
+    let socket_name = format!("/b-{}.sock", "a".repeat(32));
+    let root_length = sun_path - 1 - socket_name.len() + excess;
+    let padding = root_length - parent.as_os_str().len() - 1;
+    let root = parent.join("r".repeat(padding));
+    std::fs::create_dir(&root).unwrap();
+    root
+}
+
+#[tokio::test]
+async fn overlong_root_is_reported_instead_of_a_missing_browser() {
+    let parent = socket_root();
+    let identity = BrowserHostIdentity::from_secret_slice(&[41; 64]).unwrap();
+    let session = "a".repeat(32);
+
+    let fitting = root_over_socket_limit(parent.path(), 0);
+    let report = discover_browser_sessions(&fitting, &identity)
+        .await
+        .unwrap();
+    assert!(report.sessions.is_empty());
+    let overlong = root_over_socket_limit(parent.path(), 1);
+    assert!(matches!(
+        discover_browser_sessions(&overlong, &identity).await,
+        Err(NativeBrowserError::SocketPathTooLong)
+    ));
+    for selected in [None, Some(session.as_str())] {
+        assert!(matches!(
+            connect_browser_socket(&fitting, selected).await,
+            Err(NativeBrowserError::Unavailable)
+        ));
+        assert!(matches!(
+            connect_browser_socket(&overlong, selected).await,
+            Err(NativeBrowserError::SocketPathTooLong)
+        ));
+    }
+    let prepared = timeout(
+        Duration::from_secs(5),
+        ExtensionClient::connect_prepared(&overlong, &identity, &"A".repeat(64), None, false),
+    )
+    .await
+    .expect("an overlong root must not consume the reconnect budget");
+    assert!(matches!(
+        prepared,
+        Err(NativeBrowserError::SocketPathTooLong)
+    ));
+
+    let name = format!("b-{session}.sock");
+    UnixListener::bind(fitting.join(&name)).unwrap();
+    assert!(UnixListener::bind(overlong.join(&name)).is_err());
+}
+
+#[tokio::test]
+async fn overlong_root_keeps_a_live_legacy_host_reachable() {
+    let parent = socket_root();
+    let root = root_over_socket_limit(parent.path(), 1);
+    let path = root.join("browser-bridge.sock");
+    let _listener = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(connect_browser_socket(&root, None).await.is_ok());
 }

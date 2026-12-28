@@ -3,7 +3,8 @@ use serde::Deserialize;
 
 use super::{ApiClient, ApiError, encode_component, read_bounded_response_with_limit};
 
-const MAX_SUBMISSION_RESPONSE_BYTES: usize = 256 * 1024;
+/// An MCP server with its tools has up to 393 216 characters.
+const MAX_SUBMISSION_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_MANIFEST_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_SUBMISSION_LIST_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 

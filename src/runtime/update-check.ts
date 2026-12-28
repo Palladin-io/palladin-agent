@@ -12,7 +12,7 @@ const RETRY_INTERVAL_MS = 60 * 60 * 1000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 const EXACT_VERSION = /^(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})\.(?:0|[1-9]\d{0,8})$/;
 /** Their stderr belongs to another program or protocol, or they already report versions. */
-const SILENT_COMMANDS = new Set(['exec', 'inject', 'mcp', 'update', 'verify-release-policy']);
+const SILENT_COMMANDS = new Set(['exec', 'fill', 'inject', 'mcp', 'update', 'verify-release-policy']);
 const SILENT_OPTIONS = new Set(['--json', '--quiet', '--help', '-h', '--version', '-V']);
 
 interface UpdateState {

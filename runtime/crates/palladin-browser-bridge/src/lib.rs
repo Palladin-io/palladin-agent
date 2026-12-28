@@ -3,6 +3,7 @@ pub mod capture;
 #[cfg(test)]
 mod contract_vectors;
 pub mod discovery;
+pub mod passkey;
 pub mod target_probe;
 
 pub mod framing;

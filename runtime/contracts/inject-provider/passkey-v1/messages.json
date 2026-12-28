@@ -1,0 +1,101 @@
+{
+  "contract": "palladin.inject-provider.passkey.v1",
+  "syntheticOnly": true,
+  "arm": {
+    "protocol": "palladin.inject-provider.v1",
+    "type": "passkey.arm",
+    "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "rpId": "example.com"
+  },
+  "request": {
+    "protocol": "palladin.inject-provider.v1",
+    "type": "passkey.request",
+    "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "outcome": "request",
+    "request": {
+      "requestId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "origin": "https://login.example.com",
+      "rpId": "example.com",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQVFJRCIsIm9yaWdpbiI6Imh0dHBzOi8vbG9naW4uZXhhbXBsZS5jb20iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+      "allowCredentials": []
+    }
+  },
+  "endedOutcomes": [
+    "timeout",
+    "navigated",
+    "rejected",
+    "provider-unavailable"
+  ],
+  "answer": {
+    "protocol": "palladin.inject-provider.v1",
+    "type": "passkey.answer",
+    "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requestId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "assertion": {
+      "credentialId": "AAAAAAAAAAAAAAAAAAAAAA",
+      "authenticatorData": "AAAA",
+      "signature": "AAAA",
+      "userHandle": null
+    }
+  },
+  "refusal": {
+    "protocol": "palladin.inject-provider.v1",
+    "type": "passkey.answer",
+    "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "requestId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "assertion": null
+  },
+  "answered": {
+    "protocol": "palladin.inject-provider.v1",
+    "type": "passkey.answered",
+    "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "outcome": "delivered"
+  },
+  "invalid": [
+    {
+      "name": "arm-with-page-origin",
+      "message": {
+        "protocol": "palladin.inject-provider.v1",
+        "type": "passkey.arm",
+        "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rpId": "example.com",
+        "origin": "https://evil.example"
+      }
+    },
+    {
+      "name": "arm-upper-case-rp-id",
+      "message": {
+        "protocol": "palladin.inject-provider.v1",
+        "type": "passkey.arm",
+        "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rpId": "Example.com"
+      }
+    },
+    {
+      "name": "answer-with-private-key",
+      "message": {
+        "protocol": "palladin.inject-provider.v1",
+        "type": "passkey.answer",
+        "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "requestId": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "assertion": {
+          "credentialId": "AAAAAAAAAAAAAAAAAAAAAA",
+          "authenticatorData": "AAAA",
+          "signature": "AAAA",
+          "userHandle": null,
+          "privateKey": "AAAA"
+        }
+      }
+    },
+    {
+      "name": "answer-short-request-id",
+      "message": {
+        "protocol": "palladin.inject-provider.v1",
+        "type": "passkey.answer",
+        "transactionId": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "requestId": "bb",
+        "assertion": null
+      }
+    }
+  ]
+}

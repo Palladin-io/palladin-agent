@@ -1,4 +1,8 @@
+mod support;
+
 use std::process::{Command, Output};
+
+use support::Sandbox;
 
 fn assert_unbrokered_linux_refused(output: &Output) -> bool {
     if !cfg!(all(target_os = "linux", not(feature = "local-development"))) {
@@ -13,9 +17,8 @@ fn assert_unbrokered_linux_refused(output: &Output) -> bool {
     true
 }
 
-fn runtime() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_palladin"));
-    command.env_clear();
+fn runtime(sandbox: &Sandbox) -> Command {
+    let mut command = sandbox.command();
     // Without a Hardened installation the Linux worker would select Convenience
     // automatically; an explicit Hardened requirement must refuse instead.
     if cfg!(target_os = "linux") {
@@ -33,7 +36,8 @@ fn version_works_without_reading_project_files() {
     )
     .expect("malicious fixture");
 
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .current_dir(project.path())
         .arg("--version")
         .output()
@@ -50,7 +54,8 @@ fn version_works_without_reading_project_files() {
 #[test]
 fn deprecated_cdp_is_rejected_before_profile_or_grant_access() {
     let project = tempfile::tempdir().expect("temp project");
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .current_dir(project.path())
         .args([
             "inject",
@@ -73,7 +78,8 @@ fn deprecated_cdp_is_rejected_before_profile_or_grant_access() {
 #[test]
 fn doctor_is_secretless_in_a_clean_environment() {
     let project = tempfile::tempdir().expect("temp project");
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .current_dir(project.path())
         .arg("doctor")
         .output()
@@ -94,7 +100,8 @@ fn doctor_is_secretless_in_a_clean_environment() {
 #[test]
 fn doctor_reports_only_the_name_of_a_dangerous_variable() {
     let synthetic_value = "synthetic-value-must-not-appear";
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .env("NODE_OPTIONS", synthetic_value)
         .arg("doctor")
         .output()
@@ -116,7 +123,8 @@ fn doctor_reports_only_the_name_of_a_dangerous_variable() {
 #[test]
 fn doctor_reports_legacy_environment_names_without_values() {
     let synthetic = "pl_legacy_value_must_never_appear";
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .env("CLAW_VAULT_PRIVATE_KEY_BUILD", synthetic)
         .env("PALLADIN_SIGNING_KEY", synthetic)
         .arg("doctor")
@@ -145,7 +153,8 @@ fn doctor_reports_legacy_environment_names_without_values() {
 #[test]
 fn mcp_startup_failure_never_writes_plain_text_to_protocol_stdout() {
     let synthetic_value = "synthetic-value-must-not-appear";
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .env("NODE_OPTIONS", synthetic_value)
         .args(["mcp", "serve"])
         .output()
@@ -161,7 +170,8 @@ fn mcp_startup_failure_never_writes_plain_text_to_protocol_stdout() {
 #[test]
 fn legacy_positional_api_key_is_rejected_without_echoing_it() {
     let synthetic = "pl_synthetic_must_not_appear";
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .args(["connect", synthetic])
         .output()
         .expect("run connect");
@@ -181,7 +191,8 @@ fn api_key_inside_non_utf8_argv_is_rejected_before_clap_can_echo_it() {
     use std::os::unix::ffi::OsStringExt;
 
     let argument = OsString::from_vec(b"--fixture=\xffpl_synthetic_non_utf8".to_vec());
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .args([OsString::from("connect"), argument])
         .output()
         .expect("run non-UTF-8 argv");
@@ -197,7 +208,8 @@ fn api_key_inside_non_utf8_argv_is_rejected_before_clap_can_echo_it() {
 
 #[test]
 fn connect_help_has_no_api_key_positional_argument() {
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .args(["connect", "--help"])
         .output()
         .expect("connect help");
@@ -221,7 +233,8 @@ fn invalid_stdin_api_key_is_not_echoed() {
     use std::process::Stdio;
 
     let synthetic = "synthetic-invalid-key-must-not-appear";
-    let mut child = runtime()
+    let sandbox = Sandbox::new();
+    let mut child = runtime(&sandbox)
         .args(["connect", "--api-key-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -249,7 +262,8 @@ fn secret_shaped_stdin_is_never_echoed_for_lf_crlf_or_no_final_newline() {
 
     for suffix in ["\n", "\r\n", ""] {
         let synthetic = "pl_synthetic_stdin_contract_must_not_echo";
-        let mut child = runtime()
+        let sandbox = Sandbox::new();
+        let mut child = runtime(&sandbox)
             .args(["connect", "--api-key-stdin", "--host", "not-a-valid-url"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -284,7 +298,8 @@ fn stdin_api_key_length_limit_fails_without_echo() {
     use std::process::Stdio;
 
     let synthetic = format!("pl_{}", "s".repeat(4_094));
-    let mut child = runtime()
+    let sandbox = Sandbox::new();
+    let mut child = runtime(&sandbox)
         .args(["connect", "--api-key-stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -312,7 +327,8 @@ fn stdin_api_key_length_limit_fails_without_echo() {
 #[test]
 fn palladin_home_is_rejected_without_revealing_its_value() {
     let synthetic = "/synthetic/private/path/must-not-appear";
-    let output = runtime()
+    let sandbox = Sandbox::new();
+    let output = runtime(&sandbox)
         .env("PALLADIN_HOME", synthetic)
         .arg("agents")
         .arg("list")

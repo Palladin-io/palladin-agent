@@ -538,6 +538,7 @@ const fn access_name(access: &CredentialAccess) -> &'static str {
         CredentialAccess::Consumed => "consumed",
         CredentialAccess::MethodNotAllowed => "method-not-allowed",
         CredentialAccess::ScriptExecOnly => "script-exec-only",
+        CredentialAccess::InjectOnly => "inject-only",
         CredentialAccess::Unavailable => "unavailable",
         CredentialAccess::Blocked => "blocked",
     }

@@ -11,17 +11,20 @@ use palladin_crypto::{
     OrganizationApproverManifest, PinnedApproverTrust, RecipientPublicKey, SignatureSuite,
     SubmissionAuthority, SubmissionBuildContext, SubmissionContent, SubmissionEntryType,
     SubmissionError, SubmissionIdentity, SubmissionKind, SubmissionRecipient, SubmissionTarget,
-    approver_reintroduction_candidate, build_agent_submission, open_agent_submission,
-    reintroduce_approver_manifest, rewrap_agent_submission, verify_approver_manifest_chain,
+    approver_reintroduction_candidate, build_agent_submission, build_agent_submission_v3,
+    open_agent_submission, reintroduce_approver_manifest, rewrap_agent_submission,
+    verify_approver_manifest_chain,
 };
 use secrecy::{ExposeSecret, SecretString};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use unicode_normalization::is_nfc;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::{DeliveredCredential, RuntimeError, RuntimeOperation, RuntimeSession};
 
-const LABEL_MAX_BYTES: usize = 256;
+pub(crate) const LABEL_MAX_BYTES: usize = 256;
 const USERNAME_MAX_BYTES: usize = 1024;
 const PASSWORD_MAX_BYTES: usize = 4096;
 const KEY_VALUE_MAX_BYTES: usize = 16_384;
@@ -172,20 +175,40 @@ pub struct SubmissionStatusItem {
     pub rewrap: RewrapOutcome,
 }
 
-struct TrustedApprover {
+/// A document with secrets. It is wiped when it is dropped.
+pub(crate) struct SensitiveJson(pub(crate) Value);
+
+impl Drop for SensitiveJson {
+    fn drop(&mut self) {
+        fn wipe(value: &mut Value) {
+            match value {
+                Value::String(text) => text.zeroize(),
+                Value::Array(items) => items.iter_mut().for_each(wipe),
+                Value::Object(members) => members.values_mut().for_each(wipe),
+                Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            }
+        }
+        wipe(&mut self.0);
+    }
+}
+
+pub(crate) struct TrustedApprover {
     pin: PinnedApproverTrust,
     agent_key_version: u32,
     agent_access_epoch: u64,
 }
 
-enum Failure {
+pub(crate) enum Failure {
     NotSaved(SubmissionNotSaved),
     Reintroduction([u8; 32]),
     Runtime(RuntimeError),
 }
 
 impl Failure {
-    fn into_result(self, kind: SubmissionKind) -> Result<SubmissionResult, RuntimeError> {
+    pub(crate) fn into_result(
+        self,
+        kind: SubmissionKind,
+    ) -> Result<SubmissionResult, RuntimeError> {
         let (code, hints) = match self {
             Self::NotSaved(code) => (code, Vec::new()),
             Self::Reintroduction(fingerprint) => (
@@ -303,7 +326,7 @@ impl RuntimeSession<'_> {
                 url,
                 notes: None,
             },
-            SubmissionEntryType::Key => {
+            SubmissionEntryType::Key | SubmissionEntryType::Mcp => {
                 return Ok(not_saved(SubmissionNotSaved::InvalidInput, None));
             }
         };
@@ -314,65 +337,20 @@ impl RuntimeSession<'_> {
             entry_type,
             target,
         };
-        let mut approver = approver;
-        let mut rotated = false;
-        loop {
-            let submission = match self.build(&identity, &approver, label.as_deref(), &content) {
-                Ok(submission) => submission,
-                Err(RuntimeError::Submission(SubmissionError::InvalidInput)) => {
-                    return Ok(not_saved(SubmissionNotSaved::InvalidInput, None));
-                }
-                Err(error) => return Err(error),
-            };
-            self.ensure_authorized()?;
-            let result = self.api.create_submission(&submission.to_value()).await;
-            self.ensure_authorized()?;
-            let outcome = match result {
-                Ok(accepted) if accepted.submission_id == submission_id.to_string() => {
-                    Ok(SubmissionSaved {
-                        state: accepted.state,
-                    })
-                }
-                Ok(_) => Err(RuntimeError::Api(ApiError::InvalidResponse)),
-                Err(ApiError::SubmissionRejected(SubmissionRejection::ApproverKeyRotated))
-                    if !rotated =>
-                {
-                    rotated = true;
-                    approver = match self.trusted_approver().await {
-                        Ok(next) if next.pin.key_version > approver.pin.key_version => next,
-                        Ok(_) => {
-                            return Ok(not_saved(SubmissionNotSaved::ApproverKeyUnavailable, None));
-                        }
-                        Err(failure) => return failure.into_result(kind),
-                    };
-                    continue;
-                }
-                Err(ApiError::SubmissionRejected(rejection)) => {
-                    return Ok(not_saved(rejection_code(rejection), None));
-                }
-                Err(ApiError::Http(400)) => {
-                    return Ok(not_saved(SubmissionNotSaved::InvalidInput, None));
-                }
-                Err(_) => self.reconcile(&submission_id).await,
-            };
-            let username_missing = matches!(
+        let mut result = self
+            .upload(&identity, approver, |approver| {
+                self.build(&identity, approver, label.as_deref(), &content)
+            })
+            .await?;
+        if result.outcome.is_ok()
+            && matches!(
                 &content,
                 SubmissionContent::Credential { username: None, .. }
-            );
-            return Ok(match outcome {
-                Ok(saved) => SubmissionResult {
-                    kind,
-                    outcome: Ok(saved),
-                    submission_id: Some(submission_id.to_string()),
-                    hints: if username_missing {
-                        vec![SubmissionHint::UsernameNeededForAutofill]
-                    } else {
-                        Vec::new()
-                    },
-                },
-                Err(_) => not_saved(SubmissionNotSaved::ServiceUnavailable, Some(&submission_id)),
-            });
+            )
+        {
+            result.hints.push(SubmissionHint::UsernameNeededForAutofill);
         }
+        Ok(result)
     }
 
     /// Encrypts locally captured values; no values are returned or persisted.
@@ -429,16 +407,40 @@ impl RuntimeSession<'_> {
             entry_type,
             target,
         };
-        let mut approver = approver;
+        let mut result = self
+            .upload(&identity, approver, |approver| {
+                self.build_captured(&identity, approver, label.as_deref(), description, &content)
+            })
+            .await?;
+        if result.outcome.is_ok()
+            && content.entry_type == SubmissionEntryType::Credential
+            && kind == SubmissionKind::New
+            && content.username.is_none()
+        {
+            result.hints.push(SubmissionHint::UsernameNeededForAutofill);
+        }
+        Ok(result)
+    }
+
+    /// Sends one submission. After a rotation of the approver key it is built once more; after a
+    /// lost answer it is looked up, never sent again.
+    async fn upload(
+        &self,
+        identity: &SubmissionIdentity,
+        mut approver: TrustedApprover,
+        build: impl Fn(&TrustedApprover) -> Result<AgentEntrySubmission, RuntimeError>,
+    ) -> Result<SubmissionResult, RuntimeError> {
+        let kind = identity.kind();
+        let not_saved = |code, submission_id: Option<&Uuid>| SubmissionResult {
+            kind,
+            outcome: Err(code),
+            submission_id: submission_id.map(Uuid::to_string),
+            hints: Vec::new(),
+        };
+        let submission_id = identity.submission_id;
         let mut rotated = false;
         loop {
-            let submission = match self.build_captured(
-                &identity,
-                &approver,
-                label.as_deref(),
-                description,
-                &content,
-            ) {
+            let submission = match build(&approver) {
                 Ok(submission) => submission,
                 Err(RuntimeError::Submission(SubmissionError::InvalidInput)) => {
                     return Ok(not_saved(SubmissionNotSaved::InvalidInput, None));
@@ -476,23 +478,62 @@ impl RuntimeSession<'_> {
                 }
                 Err(_) => self.reconcile(&submission_id).await,
             };
-            let username_missing = content.entry_type == SubmissionEntryType::Credential
-                && kind == SubmissionKind::New
-                && content.username.is_none();
             return Ok(match outcome {
                 Ok(saved) => SubmissionResult {
                     kind,
                     outcome: Ok(saved),
                     submission_id: Some(submission_id.to_string()),
-                    hints: if username_missing {
-                        vec![SubmissionHint::UsernameNeededForAutofill]
-                    } else {
-                        Vec::new()
-                    },
+                    hints: Vec::new(),
                 },
                 Err(_) => not_saved(SubmissionNotSaved::ServiceUnavailable, Some(&submission_id)),
             });
         }
+    }
+
+    /// Proposes a new MCP server. `content` is wiped here; the caller holds no other copy.
+    pub(crate) async fn submit_mcp_server(
+        &self,
+        approver: TrustedApprover,
+        label: &str,
+        suggested_vault_id: Option<Uuid>,
+        content: SensitiveJson,
+    ) -> Result<SubmissionResult, RuntimeError> {
+        let identity = SubmissionIdentity {
+            organization_id: approver.pin.organization_id,
+            submission_id: random_uuid()?,
+            agent_id: self.agent_uuid()?,
+            entry_type: SubmissionEntryType::Mcp,
+            target: SubmissionTarget::New { suggested_vault_id },
+        };
+        self.upload(&identity, approver, |approver| {
+            let signing = self
+                .profile_signing
+                .as_ref()
+                .ok_or(RuntimeError::IntegrityViolation)?;
+            let built = build_agent_submission_v3(
+                &SubmissionBuildContext {
+                    identity: identity.clone(),
+                    agent_access_epoch: approver.agent_access_epoch,
+                    agent_key_version: approver.agent_key_version,
+                    agent_encryption_key: &self.encryption.current().recipient_public_key(),
+                    agent_signing: signing,
+                    approver: &approver.pin,
+                },
+                label,
+                None,
+                // The core wipes what it gets.
+                content.0.clone(),
+            );
+            built.map_err(|error| {
+                RuntimeError::Submission(match error {
+                    SubmissionError::InvalidField | SubmissionError::FieldTooLarge => {
+                        SubmissionError::InvalidInput
+                    }
+                    error => error,
+                })
+            })
+        })
+        .await
     }
 
     /// Lists the Agent's own submissions and re-wraps pending ones whose approver key rotated.
@@ -626,7 +667,7 @@ impl RuntimeSession<'_> {
         })
     }
 
-    async fn trusted_approver(&self) -> Result<TrustedApprover, Failure> {
+    pub(crate) async fn trusted_approver(&self) -> Result<TrustedApprover, Failure> {
         let stored = self.current_approver_anchor();
         let pinned = stored.as_ref().map(pinned_approver).transpose()?;
         let response = match self
@@ -1015,6 +1056,7 @@ fn validate_request(
                 ("password", PASSWORD_MAX_BYTES, "must be 1 to 4096 bytes")
             }
             SubmissionEntryType::Key => ("value", KEY_VALUE_MAX_BYTES, "must be 1 to 16384 bytes"),
+            SubmissionEntryType::Mcp => return problem("type", "must be credential or key"),
         };
         let length = secret.expose_secret().len();
         if length == 0 || length > limit {
@@ -1034,7 +1076,7 @@ fn valid_https_url(value: &str) -> bool {
 }
 
 /// Trims surrounding whitespace only; Unicode normalization is never applied silently.
-fn normalize_label(value: &str) -> String {
+pub(crate) fn normalize_label(value: &str) -> String {
     value.trim().to_owned()
 }
 
@@ -1113,7 +1155,7 @@ fn pinned_approver(
     })
 }
 
-fn parse_uuid(value: &str) -> Result<Uuid, RuntimeError> {
+pub(crate) fn parse_uuid(value: &str) -> Result<Uuid, RuntimeError> {
     Uuid::parse_str(value)
         .ok()
         .filter(|parsed| parsed.to_string() == value)

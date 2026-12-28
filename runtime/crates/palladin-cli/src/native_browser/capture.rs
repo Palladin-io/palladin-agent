@@ -149,6 +149,7 @@ mod tests {
             let host = tokio::spawn(async move {
                 let prepare = OwnedPrepareRequest {
                     capture_mode: true,
+                    passkey_mode: false,
                     protocol: INJECT_PROVIDER_PROTOCOL.into(),
                     message_type: "prepare".into(),
                     nonce: "a".repeat(32),

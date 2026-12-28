@@ -114,6 +114,10 @@ fn invoke_helper(
     secret: &[u8],
 ) -> Result<HelperResponse, StoreError> {
     validate_request(operation, owner_id, secret)?;
+    // Its helper would be in the test directory too, but the rule must not depend on that.
+    if !crate::account_key_store_allowed() {
+        return Err(StoreError::Unavailable);
+    }
     let helper = helper_path()?;
     validate_helper(&helper)?;
 

@@ -15,6 +15,9 @@ pub struct OsLegacyCredentialDeleter;
 
 impl LegacyCredentialDeleter for OsLegacyCredentialDeleter {
     fn delete_credential(&self, service: &str, account: &str) -> Result<(), LegacyCredentialError> {
+        if !crate::account_key_store_allowed() {
+            return Err(LegacyCredentialError::Unavailable);
+        }
         delete_os_credential(service, account)
     }
 }
