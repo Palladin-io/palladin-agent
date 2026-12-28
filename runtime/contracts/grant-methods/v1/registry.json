@@ -1,0 +1,53 @@
+{
+  "contract": "palladin.grant-methods.v1",
+  "schemaVersion": 1,
+  "protocolVersion": 2,
+  "supersedes": {
+    "registry": "contracts/vault-v2/v1/registry.json",
+    "enum": "GrantMethods",
+    "allowedMask": 7
+  },
+  "wireType": "u16",
+  "aadEncoding": "unchanged: GrantMethods stays a u16 in the Vault Protocol 2 AAD; no protocol version change",
+  "rejectZero": true,
+  "unknownBits": "reject",
+  "values": [
+    { "id": 1, "name": "get", "class": "credentialDelivery", "originBound": false },
+    { "id": 2, "name": "exec", "class": "credentialDelivery", "originBound": false },
+    { "id": 4, "name": "inject", "class": "credentialDelivery", "originBound": true },
+    { "id": 8, "name": "call", "class": "mcpCall", "originBound": false },
+    { "id": 16, "name": "hermes", "class": "credentialDelivery", "originBound": true },
+    { "id": 32, "name": "playwright", "class": "credentialDelivery", "originBound": true }
+  ],
+  "registeredMask": 63,
+  "credentialDeliveryMask": 55,
+  "grantTypes": {
+    "granular": { "allowedMask": 55, "call": "forbidden" },
+    "full": { "allowedMask": 63, "call": "allowed" },
+    "mcpAccess": { "exactMask": 8 }
+  },
+  "requestedMethod": {
+    "credentialDelivery": "exactly one bit of credentialDeliveryMask that the grant approves",
+    "values": [1, 2, 4, 16, 32],
+    "call": "requested only through an McpAccess or FULL MCP call, never as a credential delivery"
+  },
+  "deliveryPolicy": {
+    "execOnly": { "id": 1, "requestedMethod": 2 },
+    "injectOnly": { "id": 2, "requestedMethod": 4 }
+  },
+  "originBoundDelivery": {
+    "methods": ["inject", "hermes", "playwright"],
+    "entryTypes": ["key", "credential"],
+    "requires": "a non-empty URL field in the delivered credential",
+    "runtimeRule": "deliver only to an https origin whose host equals the URL host or is its subdomain",
+    "fields": "the Inject field set: username, password, URL, custom text and concealed fields and the current TOTP code; never a TOTP seed, never notes",
+    "originSentToServer": false,
+    "audit": "the channel name only"
+  },
+  "discoveryCapabilities": {
+    "unchanged": true,
+    "values": ["get", "exec", "inject"],
+    "mask": 7
+  },
+  "grantPayload": "contracts/grant-payload/v5"
+}

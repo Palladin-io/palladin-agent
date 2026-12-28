@@ -30,8 +30,8 @@ artifact-specific SPDX SBOM for every published native package.
 - [libcrux-secrets 0.0.8](https://github.com/cryspen/libcrux)
 - [libcrux-sha3 0.0.12](https://github.com/cryspen/libcrux)
 - [libcrux-traits 0.0.10](https://github.com/cryspen/libcrux)
-- [palladin-crypto-primitives 0.24.0](https://github.com/Palladin-io/palladin-crypto)
-- [palladin-crypto 0.24.0](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-crypto-primitives 0.25.0](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-crypto 0.25.0](https://github.com/Palladin-io/palladin-crypto)
 - [rmcp 3.12.1](https://github.com/modelcontextprotocol/rust-sdk/)
 - [rpassword 7.5.4](https://github.com/conradkleinespel/rpassword)
 - [rtoolbox 0.0.5](https://github.com/conradkleinespel/rtoolbox)
@@ -40,7 +40,7 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## Apache-2.0 AND (Apache-2.0 OR ISC OR MIT)
 
-- [palladin-mldsa 0.24.0](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-mldsa 0.25.0](https://github.com/Palladin-io/palladin-crypto)
 
 ## Apache-2.0 AND ISC
 
@@ -209,12 +209,13 @@ artifact-specific SPDX SBOM for every published native package.
 - [uds_windows 1.2.1](https://github.com/haraldh/rust_uds_windows)
 - [want 0.3.1](https://github.com/seanmonstar/want)
 - [winnow 1.0.4](https://github.com/winnow-rs/winnow)
-- [zbus_macros 6.6.0](https://github.com/z-galaxy/zbus/)
+- [zbus_macros 6.9.0](https://github.com/z-galaxy/zbus/)
 - [zbus_utils 6.2.0](https://github.com/z-galaxy/zbus/)
-- [zbus 6.6.0](https://github.com/z-galaxy/zbus/)
+- [zbus 6.9.0](https://github.com/z-galaxy/zbus/)
 - [zcheapstr 1.4.0](https://github.com/z-galaxy/zcheapstr/)
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
-- [zruntime 0.2.4](https://github.com/z-galaxy/zruntime)
+- [zocket 0.2.2](https://github.com/z-galaxy/zocket)
+- [zruntime 0.2.5](https://github.com/z-galaxy/zruntime)
 
 ## MIT OR Apache-2.0
 
@@ -300,7 +301,7 @@ artifact-specific SPDX SBOM for every published native package.
 - [js-sys 0.3.103](https://github.com/wasm-bindgen/wasm-bindgen/tree/master/crates/js-sys)
 - [keyring-core 1.0.0](https://github.com/open-source-cooperative/keyring-core.git)
 - [lazy_static 1.5.0](https://github.com/rust-lang-nursery/lazy-static.rs)
-- [libc 0.2.189](https://github.com/rust-lang/libc)
+- [libc 0.2.192](https://github.com/rust-lang/libc)
 - [linux-keyutils-keyring-store 1.0.0](https://github.com/open-source-cooperative/linux-keyutils-keyring-store.git)
 - [log 0.4.33](https://github.com/rust-lang/log)
 - [num-bigint 0.4.8](https://github.com/rust-num/num-bigint)
@@ -399,12 +400,14 @@ artifact-specific SPDX SBOM for every published native package.
 - [windows-future 0.3.2](https://github.com/microsoft/windows-rs)
 - [windows-implement 0.60.2](https://github.com/microsoft/windows-rs)
 - [windows-interface 0.59.3](https://github.com/microsoft/windows-rs)
+- [windows-link 0.101.0](https://github.com/microsoft/windows-rs)
 - [windows-link 0.2.1](https://github.com/microsoft/windows-rs)
 - [windows-native-keyring-store 1.1.0](https://github.com/open-source-cooperative/windows-native-keyring-store.git)
 - [windows-numerics 0.3.1](https://github.com/microsoft/windows-rs)
 - [windows-result 0.4.1](https://github.com/microsoft/windows-rs)
 - [windows-service 0.8.1](https://github.com/mullvad/windows-service-rs)
 - [windows-strings 0.5.1](https://github.com/microsoft/windows-rs)
+- [windows-sys 0.101.0](https://github.com/microsoft/windows-rs)
 - [windows-sys 0.52.0](https://github.com/microsoft/windows-rs)
 - [windows-sys 0.59.0](https://github.com/microsoft/windows-rs)
 - [windows-sys 0.61.2](https://github.com/microsoft/windows-rs)

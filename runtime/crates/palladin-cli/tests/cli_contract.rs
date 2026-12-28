@@ -138,6 +138,7 @@ fn command_name(command: &Commands) -> &'static str {
         Commands::Get(_) => "get",
         Commands::Exec(_) => "exec",
         Commands::Inject(_) => "inject",
+        Commands::Fill(_) => "fill",
         Commands::Browser { .. } => "browser",
         Commands::ReportStale(_) => "report-stale",
         Commands::Submit { .. } => "submit",
@@ -253,6 +254,38 @@ fn mcp_contract_extension_is_additive_and_never_emits_secrets() {
     let both = ["--arguments", "{}", "--arguments-stdin"];
     let argv = ["palladin", "mcp", "call", "analytics", "query"];
     assert!(Cli::try_parse_from(argv.into_iter().chain(both)).is_err());
+}
+
+#[test]
+fn fill_contract_extension_names_a_channel_and_an_origin() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct FillExtension {
+        #[serde(flatten)]
+        extension: CliContractExtension,
+        rejected_commands: Vec<Vec<String>>,
+    }
+    let fill: FillExtension =
+        serde_json::from_str(include_str!("../../../contracts/cli/v1.4/cli.json"))
+            .expect("fill CLI contract extension");
+    let extension = fill.extension;
+    assert_eq!(extension.contract, "native-cli-v2");
+    assert_eq!(extension.version, "1.4.0");
+    assert_eq!(extension.compatibility_base, "../v1.3/cli.json");
+    for case in extension.additional_commands {
+        let argv = std::iter::once("palladin".to_owned()).chain(case.argv);
+        let parsed = Cli::try_parse_from(argv)
+            .unwrap_or_else(|error| panic!("contract case {} did not parse: {error}", case.name));
+        assert_eq!(command_name(&parsed.command), case.name);
+        assert!(
+            case.secret_output,
+            "fill writes the Inject field set to stdout"
+        );
+    }
+    for argv in fill.rejected_commands {
+        let argv = std::iter::once("palladin".to_owned()).chain(argv);
+        assert!(Cli::try_parse_from(argv).is_err());
+    }
 }
 
 #[test]
