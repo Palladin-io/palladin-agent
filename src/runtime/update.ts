@@ -24,7 +24,6 @@ import {
   PUBLIC_REGISTRY,
   fetchLatestVersion,
   fetchRegistryJson,
-  isExactVersion,
   isNewerVersion,
   updateStatePath,
   writeUpdateState,
@@ -146,9 +145,9 @@ export function detectLayout(host: UpdateHost): InstallLayout {
 
   const globalStyle = basename(container) === 'lib' && !existsSync(join(container, 'package.json'));
   const root = globalStyle ? dirname(container) : container;
-  if (isExactVersion(basename(root))) {
+  if (basename(root) === host.current) {
     const link = host.invokedPath;
-    if (basename(root) !== host.current || link.startsWith(root + sep)
+    if (link.startsWith(root + sep)
       || !linkTarget(link)?.startsWith(root + sep)) return unknown;
     return writable(dirname(root), dirname(link))
       ? { kind: 'versioned', root, link }

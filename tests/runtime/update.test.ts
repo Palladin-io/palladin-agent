@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
 import {
   chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
-  readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+  readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -384,6 +384,17 @@ describe.skipIf(process.platform === 'win32')('palladin update', () => {
       expect(fixture.lines.at(-1)).toMatch(message);
       rmSync(temporary, { recursive: true, force: true });
     }
+  });
+
+  it('supports a global installation under a directory named after the Node version', () => {
+    const { host, root } = setup('global');
+    const prefix = join(temporary, '24.15.0');
+    renameSync(root, prefix);
+    const packageRoot = join(prefix, 'lib', 'node_modules', '@palladin', 'cli');
+    const invokedPath = join(prefix, 'bin', 'palladin');
+    rmSync(invokedPath);
+    symlinkSync(join(packageRoot, 'dist', 'bin', 'palladin.js'), invokedPath);
+    expect(detectLayout({ ...host, packageRoot, invokedPath })).toEqual({ kind: 'global', packageRoot });
   });
 
   it.skipIf(process.getuid?.() === 0)('does not touch an installation without write access', () => {
