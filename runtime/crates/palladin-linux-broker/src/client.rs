@@ -101,6 +101,10 @@ pub async fn run(arguments: Vec<String>) -> Result<ExitCode, ClientError> {
         println!("palladin {RELEASE_VERSION}");
         return Ok(ExitCode::SUCCESS);
     }
+    // The broker rejects `update`, so the instruction has to come from here.
+    if arguments == ["update"] {
+        return Err(ClientError::UpdateUnavailable);
+    }
     let request = key_protection_request()?;
     let current = current_executable()?;
     let mapping = load_authorized_principal(Path::new("/etc/palladin/agents.d"), current_uid());
@@ -743,6 +747,10 @@ enum RuntimeTier {
 pub enum ClientError {
     #[error("Palladin command arguments are invalid")]
     InvalidArguments,
+    #[error(
+        "nothing was changed. A Linux DEB or RPM installation is updated by an administrator with the matching signed package: https://github.com/Palladin-io/palladin-agent/blob/main/packaging/linux/README.md"
+    )]
+    UpdateUnavailable,
     #[error("the dedicated Agent UID authorization is invalid or revoked")]
     AuthorizationConfiguration,
     #[error("{0}")]
@@ -809,6 +817,15 @@ mod tests {
         KeyProtectionRequest::Convenience,
         KeyProtectionRequest::Hardened,
     ];
+
+    #[tokio::test]
+    async fn update_shows_the_package_instruction_without_the_broker() {
+        let error = super::run(vec!["update".to_owned()])
+            .await
+            .expect_err("no update");
+        assert!(matches!(error, super::ClientError::UpdateUnavailable));
+        assert!(error.to_string().contains("DEB or RPM"));
+    }
 
     #[test]
     fn system_client_never_downgrades_when_mapping_is_missing() {
