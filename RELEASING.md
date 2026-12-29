@@ -4,6 +4,8 @@ Palladin Agent is a public repository and a security-sensitive credential runtim
 
 The product owner and only release approver is `@patryk-roguszewski`. A release is not complete until every verification below passes and the GitHub release is immutable.
 
+Installed clients verify a new release in `palladin update` against the workflow files `release-meta.yml` and `release-platforms.yml`, the tag `v<version>` and the manifest public key they already carry. Renaming a workflow, changing the tag format or rotating that key makes installed versions refuse the update; users then need a manual npm installation.
+
 ## Owner-authorized 0.0.26 official release with deferred manual QA — 2026-12-19
 
 0.0.26 is released from `main` after #260 and #261 (CVT-865): the runtime calls stored MCP servers as Vault Entries without the credential leaving it, and `palladin-crypto` is pinned to its release tag `v0.22.0`. On 2026-12-19 the product owner explicitly approved, in the coordinating session, publishing 0.0.26 on `latest` with deferred manual adversarial and physical lifecycle QA for this version only, because production has no users yet and the release is tested live on staging after publication; finalization works like 0.0.25 and the notes state that this QA remains pending. Keep all other gates mandatory. Do not claim deferred QA passed. Versions 0.0.27 and later receive no exception.

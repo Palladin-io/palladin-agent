@@ -1686,6 +1686,77 @@ fn browser_discovery_accepts_only_an_explicit_agent_profile() {
     }
 }
 
+#[tokio::test]
+async fn newer_version_is_a_separate_block_and_there_is_no_update_tool() {
+    let directory = tempfile::tempdir().expect("directory");
+    let state = directory.path().join("update-check.json");
+    std::fs::write(&state, r#"{"latest":"999.0.0","nextCheckAt":1}"#).expect("state");
+    let server = PalladinMcpServer::new(FakeApplication::default())
+        .expect("server")
+        .with_update_state(state);
+    assert!(
+        server
+            .tools
+            .iter()
+            .all(|tool| !tool.name.contains("update"))
+    );
+
+    let (client_stream, server_stream) = tokio::io::duplex(128 * 1024);
+    let (server_read, server_write) = tokio::io::split(server_stream);
+    let server_task = tokio::spawn(serve_io(server, server_read, server_write));
+    let (client_read, mut client_write) = tokio::io::split(client_stream);
+    let mut client_read = BufReader::new(client_read);
+    send(
+        &mut client_write,
+        &json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{
+                "protocolVersion":"2025-06-18","capabilities":{},
+                "clientInfo":{"name":"update-fixture","version":"synthetic"}
+            }
+        }),
+    )
+    .await;
+    let _ = receive(&mut client_read).await;
+    send(
+        &mut client_write,
+        &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+    )
+    .await;
+    let search = json!({"profile":"fixture","query":"github"});
+    let mut results = Vec::new();
+    for (id, name, arguments) in [
+        (
+            2,
+            "mcp_call",
+            json!({"profile":"fixture","server":"analytics","tool":"small"}),
+        ),
+        (3, "search_entries", search.clone()),
+        (4, "search_entries", search),
+    ] {
+        send(
+            &mut client_write,
+            &json!({
+                "jsonrpc":"2.0","id":id,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}
+            }),
+        )
+        .await;
+        results.push(receive(&mut client_read).await["result"]["content"].clone());
+    }
+    let foreign = results.remove(0);
+    assert_eq!(foreign.as_array().map(Vec::len), Some(1));
+    assert_eq!(results[0].as_array().map(Vec::len), Some(2));
+    assert_eq!(results[0][0], results[1][0]);
+    let notice = results[0][1]["text"].as_str().expect("notice");
+    assert!(notice.contains("999.0.0") && notice.contains("Do not run the update yourself"));
+    assert_eq!(results[1].as_array().map(Vec::len), Some(1));
+
+    client_write.shutdown().await.expect("shutdown input");
+    drop(client_write);
+    server_task.await.expect("task").expect("server");
+}
+
 #[test]
 fn a_foreign_result_keeps_its_content_or_becomes_text() {
     let result = json!({

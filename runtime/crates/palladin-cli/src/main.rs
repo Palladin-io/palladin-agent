@@ -79,6 +79,7 @@ use zeroize::Zeroizing;
 
 const EXIT_FAILURE: u8 = 1;
 const EXIT_UNSAFE_ENVIRONMENT: u8 = 78;
+const UPDATE_UNAVAILABLE: &str = "nothing was changed. For an npm installation, run `palladin update` without other options. A Linux DEB or RPM installation is updated by an administrator with the matching signed package: https://github.com/Palladin-io/palladin-agent/blob/main/packaging/linux/README.md";
 #[cfg(windows)]
 const WINDOWS_HARDENED_TIER: &str = "Hardened - restricted LocalService service-SID broker with authenticated AppContainer and Windows Hello consent";
 #[cfg(target_os = "linux")]
@@ -132,6 +133,11 @@ async fn run() -> ExitCode {
     }
     let environment = EnvironmentReport::inspect_current();
     let cli = Cli::parse();
+
+    // The npm launcher handles `palladin update` itself, so only another installation gets here.
+    if matches!(cli.command, Commands::Update) {
+        return fail(UPDATE_UNAVAILABLE);
+    }
 
     if let Some(refused) = refuse_non_interactive_prompt(&cli.command) {
         return refused;
@@ -228,6 +234,7 @@ async fn run() -> ExitCode {
     match cli.command {
         Commands::Init { force } => init(&service, cli.id.as_deref(), force, runtime_storage_tier),
         Commands::VerifyReleasePolicy { .. } => unreachable!("release verification exits early"),
+        Commands::Update => unreachable!("update exits early"),
         Commands::Doctor => doctor(
             &environment,
             &service,
@@ -800,6 +807,7 @@ fn hardened_linux_worker_root() -> Result<Option<std::path::PathBuf>, String> {
 const fn environment_requirement(command: &Commands) -> EnvironmentRequirement {
     match command {
         Commands::Doctor
+        | Commands::Update
         | Commands::VerifyReleasePolicy { .. }
         | Commands::Security {
             command: SecurityCommand::LegacyStatus,
@@ -833,6 +841,7 @@ const fn requires_version_policy(command: &Commands) -> bool {
     !matches!(
         command,
         Commands::Doctor
+            | Commands::Update
             | Commands::VerifyReleasePolicy { .. }
             | Commands::Security {
                 command: SecurityCommand::LegacyStatus,
@@ -911,6 +920,10 @@ async fn mcp(
                 };
             let server = match authorized_profile {
                 Some(profile) => server.with_authorized_profile(profile),
+                None => server,
+            };
+            let server = match std::env::var_os("PALLADIN_UPDATE_STATE_FILE") {
+                Some(path) => server.with_update_state(path.into()),
                 None => server,
             };
             let stop = signal_cancellation_token();
