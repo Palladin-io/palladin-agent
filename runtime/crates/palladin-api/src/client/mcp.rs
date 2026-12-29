@@ -1,6 +1,7 @@
 //! Agent endpoints of one MCP server Entry (`mcp-access/v1`, contract section 2.5).
 
 use palladin_crypto::mcp_access::McpAccessPackage;
+use palladin_crypto::mcp_call_details::McpCallDetailsEnvelope;
 use palladin_crypto::mcp_objects::McpObjectEnvelope;
 use palladin_crypto::{
     AgentWrappedVaultKey, EncryptedReasonEnvelope, MemberSecretEnvelope, VaultEntryKeyEnvelope,
@@ -237,8 +238,8 @@ pub enum McpToolCallOutcome {
     Denied,
 }
 
-/// One audited tool call. It names the tool only by its keyed reference and has no place for
-/// arguments, results or error texts.
+/// One audited tool call. It names the tool only by its keyed reference; the tool name and
+/// arguments travel only sealed to the Vault members, and results or error texts not at all.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct McpToolCallEvent {
@@ -252,6 +253,9 @@ pub struct McpToolCallEvent {
     pub runtime: String,
     /// The call ran while Palladin could not be asked.
     pub offline: bool,
+    /// `mcp-call-details/v1`; absent when the runtime could not seal it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encrypted_details: Option<McpCallDetailsEnvelope>,
 }
 
 impl ApiClient {

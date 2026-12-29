@@ -20,6 +20,7 @@ use palladin_api::{ApiError, CredentialAccess, McpRejection, McpToolCallOutcome}
 use palladin_credential::wait::{
     HeartbeatInfo, WaitError, WaitHints, WaitOptions, await_grant_exponential, resolve_wait_policy,
 };
+use palladin_crypto::mcp_call_details::{McpCallDetailsEnvelope, seal_mcp_call_details};
 use palladin_crypto::{CryptoError, seal_mcp_access_reason};
 use palladin_mcp_upstream::{UpstreamClient, UpstreamError};
 use serde_json::Value;
@@ -351,10 +352,15 @@ impl RuntimeSession<'_> {
             } => opened?,
         };
         let access = &opened.access;
+        let event_id = time_ordered_uuid()?;
+        let tool_ref = access.references.tool_ref(request.tool)?;
+        let details = self.seal_mcp_call_details(&opened, request, event_id, &tool_ref);
         let record = McpCallRecord::new(
             &opened.target.scope,
+            event_id,
             access.grant_id.clone(),
-            access.references.tool_ref(request.tool)?,
+            tool_ref,
+            details,
             self.palladin_time(),
             opened.offline,
         )?;
@@ -410,6 +416,28 @@ impl RuntimeSession<'_> {
             }
             result => result,
         }
+    }
+
+    /// Sealed once, so the intent and the final event carry the same details. A call that cannot
+    /// have them, such as one to a Vault whose message key awaits migration, is reported without.
+    fn seal_mcp_call_details(
+        &self,
+        opened: &Opened,
+        request: &McpCallRequest<'_>,
+        event_id: Uuid,
+        tool_ref: &str,
+    ) -> Option<McpCallDetailsEnvelope> {
+        let signing = self.profile_signing.as_ref()?;
+        let context = self
+            .mcp_call_details_context(
+                &opened.target.manifest,
+                opened.target.scope.entry_id,
+                &opened.access.grant_id,
+                event_id,
+                tool_ref,
+            )
+            .ok()?;
+        seal_mcp_call_details(request.tool, request.arguments, context, signing).ok()
     }
 
     async fn perform_mcp_call(

@@ -10,17 +10,17 @@ use std::time::Duration;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use palladin_api::{ApiError, McpRejection, McpToolCallEvent, McpToolCallOutcome};
 use palladin_core::profiles::{McpAuditLock, McpCallLock, ProfileRepository};
+use palladin_crypto::mcp_call_details::McpCallDetailsEnvelope;
 use palladin_crypto::mcp_objects::McpEntryScope;
 use serde::{Deserialize, Serialize};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-use crate::mcp::time_ordered_uuid;
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession, generate_opaque_id};
 
 const MAX_QUEUED_CALLS: usize = 10_000;
-/// Longer than any line this runtime writes.
-const MAX_LINE_BYTES: usize = 2048;
+/// Longer than any line this runtime writes: the sealed details take at most 16384 bytes.
+const MAX_LINE_BYTES: usize = 18 * 1024;
 /// How long a call may wait for another process that uses the queue.
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const DENIED_CODES: [&str; 3] = [
@@ -64,8 +64,10 @@ impl McpCallRecord {
     /// Starts as interrupted, which is what the audit log gets if nothing more is written.
     pub(crate) fn new(
         server: &McpEntryScope,
+        event_id: Uuid,
         grant_id: String,
         tool_ref: String,
+        encrypted_details: Option<McpCallDetailsEnvelope>,
         occurred_at: OffsetDateTime,
         offline: bool,
     ) -> Result<Self, RuntimeError> {
@@ -73,7 +75,7 @@ impl McpCallRecord {
             vault_id: server.vault_id.to_string(),
             entry_id: server.entry_id.to_string(),
             event: McpToolCallEvent {
-                event_id: time_ordered_uuid()?.to_string(),
+                event_id: event_id.to_string(),
                 grant_id,
                 outcome: McpToolCallOutcome::Failed,
                 tool_ref,
@@ -86,6 +88,7 @@ impl McpCallRecord {
                 code: Some(INTERRUPTED.to_owned()),
                 runtime: "cli".to_owned(),
                 offline,
+                encrypted_details,
             },
             running: OnceLock::new(),
         })
@@ -197,6 +200,10 @@ impl QueuedCall {
                 .is_none_or(|duration| i32::try_from(duration).is_ok())
             && event.occurred_at.ends_with('Z')
             && OffsetDateTime::parse(&event.occurred_at, &Rfc3339).is_ok()
+            && event.encrypted_details.as_ref().is_none_or(|details| {
+                let binding = &details.descriptor.binding;
+                binding.event_id == event.event_id && binding.tool_ref == event.tool_ref
+            })
     }
 }
 
@@ -258,12 +265,16 @@ impl McpAuditQueue {
         duration_ms: Option<u32>,
     ) -> Result<(), RuntimeError> {
         let _lock = self.lock().await?;
-        let event = McpToolCallEvent {
+        let mut event = McpToolCallEvent {
             outcome,
             code: code.map(str::to_owned),
             duration_ms,
             ..record.event.clone()
         };
+        // Those arguments hold a protected value; the details never carry one, not even sealed.
+        if code == Some("secret-in-arguments") {
+            event.encrypted_details = None;
+        }
         self.append(record, None, event)
     }
 

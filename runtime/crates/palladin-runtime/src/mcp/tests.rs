@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::fake_palladin::{
-    FakePalladin, LABEL, agent_signing, open_access_reason, policy, token_state,
+    FakePalladin, LABEL, agent_signing, open_access_reason, open_call_details, policy, token_state,
 };
 use super::{
     McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure, McpServers,
@@ -1206,6 +1206,77 @@ async fn every_kind_of_call_is_queued_without_names_or_values() {
             assert!(!file.contains(hidden), "{hidden}");
         }
     }
+}
+
+#[tokio::test]
+async fn the_intent_and_the_final_event_carry_one_sealed_copy_of_the_call() {
+    let (palladin, upstream) = connected().await;
+    let arguments = json!({ "command": "posthog query run", "limit": 5 });
+    call_with(&palladin, &upstream, "query", arguments.clone())
+        .await
+        .expect("outcome");
+    let queued = queued(&palladin);
+    assert_eq!(queued.len(), 2);
+    let (intent, done) = (&queued[0]["event"], &queued[1]["event"]);
+    assert_eq!(intent["encryptedDetails"], done["encryptedDetails"]);
+    assert_eq!(
+        open_call_details(palladin.ids(), done).expect("details"),
+        json!({ "arguments": arguments, "tool": "query", "truncated": false })
+    );
+    assert_eq!(send_audit(&palladin).await, 0);
+    let sent = &palladin.received("/events")[0].body["events"][0];
+    assert_eq!(sent["encryptedDetails"], done["encryptedDetails"]);
+}
+
+#[tokio::test]
+async fn a_denied_call_keeps_its_details_unless_its_arguments_hold_a_secret() {
+    let (palladin, upstream) = connected().await;
+    let state = palladin.served().token_state.clone().expect("state");
+    call_with(&palladin, &upstream, "absent", json!({ "a": 1 }))
+        .await
+        .expect("outcome");
+    let secret = json!({ "text": state["accessToken"] });
+    call_with(&palladin, &upstream, "query", secret)
+        .await
+        .expect("outcome");
+    let queued = queued(&palladin);
+    assert_eq!(queued.len(), 2);
+    let details = open_call_details(palladin.ids(), &queued[0]["event"]).expect("details");
+    assert_eq!(details["tool"], "absent");
+    assert_eq!(queued[1]["event"]["code"], "secret-in-arguments");
+    assert!(queued[1]["event"].get("encryptedDetails").is_none());
+}
+
+#[tokio::test]
+async fn details_of_long_arguments_are_shortened_and_fit_the_queue() {
+    let (palladin, upstream) = connected().await;
+    let arguments = json!({ "text": "\n".repeat(20_000) });
+    call_with(&palladin, &upstream, "query", arguments)
+        .await
+        .expect("outcome");
+    assert_eq!(send_audit(&palladin).await, 0);
+    let sent = &palladin.received("/events")[0].body["events"][0];
+    let details = open_call_details(palladin.ids(), sent).expect("details");
+    assert_eq!(details["truncated"], true);
+    let shortened = details["arguments"].as_str().expect("prefix");
+    assert!(shortened.starts_with(r#"{"text":"\n\n"#), "{shortened}");
+}
+
+#[tokio::test]
+async fn a_call_whose_details_cannot_be_sealed_is_reported_without_them() {
+    let (palladin, upstream) = connected().await;
+    let mut deep = json!("leaf");
+    for _ in 0..130 {
+        deep = json!({ "a": deep });
+    }
+    let _ = call_with(&palladin, &upstream, "query", deep).await;
+    let queued = queued(&palladin);
+    assert!(!queued.is_empty());
+    for line in &queued {
+        assert!(line["event"].get("encryptedDetails").is_none());
+    }
+    assert_eq!(send_audit(&palladin).await, 0);
+    assert_eq!(palladin.received("/events").len(), 1);
 }
 
 #[tokio::test]
