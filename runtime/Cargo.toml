@@ -50,7 +50,7 @@ libc = "0.2.180"
 linux-keyutils-keyring-store = "1.0.0"
 nix = { version = "0.31.3", default-features = false, features = ["fs", "process", "socket", "time", "user"] }
 # Shared Palladin crypto core, the protected release tag v0.25.0.
-palladin-crypto = { git = "https://github.com/Palladin-io/palladin-crypto", rev = "8b621f2a2bd83b90dec24052d6a0eb5c8f6ecc28" }
+palladin-crypto = { git = "https://github.com/Palladin-io/palladin-crypto", rev = "d786bed0ed8ecb055609ca9f584b0ba5c6527fdc" }
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }
