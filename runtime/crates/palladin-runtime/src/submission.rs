@@ -12,7 +12,7 @@ use palladin_crypto::{
     SubmissionAuthority, SubmissionBuildContext, SubmissionContent, SubmissionEntryType,
     SubmissionError, SubmissionIdentity, SubmissionKind, SubmissionRecipient, SubmissionTarget,
     approver_reintroduction_candidate, build_agent_submission, build_agent_submission_v3,
-    open_agent_submission, reintroduce_approver_manifest, rewrap_agent_submission,
+    open_agent_submission_for_inject, reintroduce_approver_manifest, rewrap_agent_submission,
     verify_approver_manifest_chain,
 };
 use secrecy::{ExposeSecret, SecretString};
@@ -26,6 +26,11 @@ use crate::{DeliveredCredential, RuntimeError, RuntimeOperation, RuntimeSession}
 
 pub(crate) const LABEL_MAX_BYTES: usize = 256;
 const USERNAME_MAX_BYTES: usize = 1024;
+const URL_MAX_BYTES: usize = 2048;
+const DESCRIPTION_MAX_BYTES: usize = 4096;
+const NOTES_MAX_BYTES: usize = 8192;
+const CUSTOM_FIELDS_MAX: usize = 64;
+const CUSTOM_LABEL_MAX_BYTES: usize = 128;
 const PASSWORD_MAX_BYTES: usize = 4096;
 const KEY_VALUE_MAX_BYTES: usize = 16_384;
 
@@ -112,6 +117,56 @@ impl SubmissionRequest<'_> {
         field(self.username);
         field(Some(if generated { "generate" } else { "provided" }));
         hasher.finalize().into()
+    }
+}
+
+/// Entry content beyond the login fields. Any of it moves the submission to payload v4.
+#[derive(Default)]
+pub struct SubmissionDetails<'a> {
+    pub description: Option<&'a str>,
+    pub notes: Option<&'a str>,
+    pub custom_fields: Vec<SubmissionCustomField>,
+}
+
+pub struct SubmissionCustomField {
+    pub label: String,
+    pub value: SubmissionCustomValue,
+}
+
+pub enum SubmissionCustomValue {
+    Text(String),
+    Concealed(SecretString),
+    /// The structured TOTP object of the payload as JSON.
+    Totp(SecretString),
+}
+
+impl SubmissionDetails<'_> {
+    fn is_empty(&self) -> bool {
+        self.description.is_none() && self.notes.is_none() && self.custom_fields.is_empty()
+    }
+
+    fn into_custom_fields(
+        self,
+    ) -> Result<Vec<palladin_crypto::SubmissionCustomFieldV2>, RuntimeError> {
+        self.custom_fields
+            .into_iter()
+            .map(|field| {
+                let (field_type, value) = match field.value {
+                    SubmissionCustomValue::Text(value) if value.contains('\n') => {
+                        ("multiline", SecretString::from(value))
+                    }
+                    SubmissionCustomValue::Text(value) => ("text", SecretString::from(value)),
+                    SubmissionCustomValue::Concealed(value) => ("concealed", value),
+                    SubmissionCustomValue::Totp(value) => ("totp", value),
+                };
+                Ok(palladin_crypto::SubmissionCustomFieldV2 {
+                    id: format!("custom:{}", random_uuid()?),
+                    label: Some(normalize_label(&field.label)),
+                    field_type: field_type.to_owned(),
+                    value,
+                })
+            })
+            .collect()
     }
 }
 
@@ -244,6 +299,17 @@ impl RuntimeSession<'_> {
         request: SubmissionRequest<'_>,
         secret: SubmissionSecret,
     ) -> Result<SubmissionResult, RuntimeError> {
+        self.submit_detailed_entry(request, secret, SubmissionDetails::default())
+            .await
+    }
+
+    /// [`Self::submit_entry`] with a description, notes and custom fields.
+    pub async fn submit_detailed_entry(
+        &self,
+        request: SubmissionRequest<'_>,
+        secret: SubmissionSecret,
+        details: SubmissionDetails<'_>,
+    ) -> Result<SubmissionResult, RuntimeError> {
         self.begin_operation(RuntimeOperation::SubmitEntry)?;
         let kind = match request.target {
             SubmissionRequestTarget::New { .. } => SubmissionKind::New,
@@ -263,7 +329,9 @@ impl RuntimeSession<'_> {
                 None,
             ));
         }
-        if let Err(problem) = validate_request(&request, &secret) {
+        if let Err(problem) =
+            validate_request(&request, &secret).and_then(|()| validate_details(&details))
+        {
             return Ok(SubmissionResult {
                 hints: vec![SubmissionHint::InvalidInput {
                     field: problem.field,
@@ -314,22 +382,10 @@ impl RuntimeSession<'_> {
             .username
             .map(|value| SecretString::from(value.to_owned()));
         let url = request.url.map(str::to_owned);
-        let content = match entry_type {
-            SubmissionEntryType::Credential => SubmissionContent::Credential {
-                username,
-                password: secret,
-                url,
-                notes: None,
-            },
-            SubmissionEntryType::Key if username.is_none() => SubmissionContent::Key {
-                value: secret,
-                url,
-                notes: None,
-            },
-            SubmissionEntryType::Key | SubmissionEntryType::Mcp => {
-                return Ok(not_saved(SubmissionNotSaved::InvalidInput, None));
-            }
-        };
+        if entry_type == SubmissionEntryType::Key && username.is_some() {
+            return Ok(not_saved(SubmissionNotSaved::InvalidInput, None));
+        }
+        let username_missing = entry_type == SubmissionEntryType::Credential && username.is_none();
         let identity = SubmissionIdentity {
             organization_id: approver.pin.organization_id,
             submission_id,
@@ -337,17 +393,45 @@ impl RuntimeSession<'_> {
             entry_type,
             target,
         };
-        let mut result = self
-            .upload(&identity, approver, |approver| {
+        // Payload v1 allows only https addresses; anything else needs v4.
+        let plain = details.is_empty() && url.as_deref().is_none_or(is_https_url);
+        let mut result = if plain {
+            let content = plain_content(entry_type, username, secret, url)?;
+            self.upload(&identity, approver, |approver| {
                 self.build(&identity, approver, label.as_deref(), &content)
             })
-            .await?;
-        if result.outcome.is_ok()
-            && matches!(
-                &content,
-                SubmissionContent::Credential { username: None, .. }
-            )
-        {
+            .await?
+        } else {
+            let description = details.description;
+            let notes = details
+                .notes
+                .map(|notes| SecretString::from(notes.to_owned()));
+            let (password, value) = match entry_type {
+                SubmissionEntryType::Credential => (Some(secret), None),
+                _ => (None, Some(secret)),
+            };
+            let content = palladin_crypto::SubmissionContentV2 {
+                entry_type,
+                username,
+                password,
+                value,
+                url: url.map(SecretString::from),
+                notes,
+                custom_fields: details.into_custom_fields()?,
+            };
+            self.upload(&identity, approver, |approver| {
+                self.build_extended(
+                    &identity,
+                    approver,
+                    label.as_deref(),
+                    description,
+                    &content,
+                    palladin_crypto::build_agent_submission_v4,
+                )
+            })
+            .await?
+        };
+        if result.outcome.is_ok() && username_missing {
             result.hints.push(SubmissionHint::UsernameNeededForAutofill);
         }
         Ok(result)
@@ -409,7 +493,14 @@ impl RuntimeSession<'_> {
         };
         let mut result = self
             .upload(&identity, approver, |approver| {
-                self.build_captured(&identity, approver, label.as_deref(), description, &content)
+                self.build_extended(
+                    &identity,
+                    approver,
+                    label.as_deref(),
+                    description,
+                    &content,
+                    palladin_crypto::build_agent_submission_v2,
+                )
             })
             .await?;
         if result.outcome.is_ok()
@@ -614,7 +705,7 @@ impl RuntimeSession<'_> {
             .as_ref()
             .ok_or(RuntimeError::IntegrityViolation)?;
         let hybrid = signing.hybrid().map(HybridSigningIdentity::publication);
-        let opened = open_agent_submission(
+        let opened = open_agent_submission_for_inject(
             &submission,
             &SubmissionAuthority {
                 organization_id: current.pin.organization_id,
@@ -943,19 +1034,20 @@ impl RuntimeSession<'_> {
         )?)
     }
 
-    fn build_captured(
+    fn build_extended(
         &self,
         identity: &SubmissionIdentity,
         approver: &TrustedApprover,
         label: Option<&str>,
         description: Option<&str>,
         content: &palladin_crypto::SubmissionContentV2,
+        build: ExtendedBuilder,
     ) -> Result<AgentEntrySubmission, RuntimeError> {
         let signing = self
             .profile_signing
             .as_ref()
             .ok_or(RuntimeError::IntegrityViolation)?;
-        Ok(palladin_crypto::build_agent_submission_v2(
+        Ok(build(
             &SubmissionBuildContext {
                 identity: identity.clone(),
                 agent_access_epoch: approver.agent_access_epoch,
@@ -1027,8 +1119,12 @@ fn validate_request(
         }
         _ => {}
     }
-    if request.url.is_some_and(|url| !valid_https_url(url)) {
-        return problem("url", "must be an absolute https URL of at most 2048 bytes");
+    // Any address an Entry can hold is accepted, as in the Entry form; only autofill needs https.
+    if request
+        .url
+        .is_some_and(|url| url.trim().is_empty() || url.len() > URL_MAX_BYTES)
+    {
+        return problem("url", "must be 1 to 2048 bytes");
     }
     if request.url.is_some_and(|url| !is_nfc(url)) {
         return problem("url", "must be NFC-normalized Unicode");
@@ -1069,10 +1165,88 @@ fn validate_request(
     Ok(())
 }
 
-fn valid_https_url(value: &str) -> bool {
-    value.len() <= 2048
-        && url::Url::parse(value)
-            .is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+type ExtendedBuilder = fn(
+    &SubmissionBuildContext<'_>,
+    Option<&str>,
+    Option<&str>,
+    &palladin_crypto::SubmissionContentV2,
+) -> Result<AgentEntrySubmission, SubmissionError>;
+
+fn is_https_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| url.scheme() == "https" && url.host_str().is_some())
+}
+
+fn validate_details(details: &SubmissionDetails<'_>) -> Result<(), InputProblem> {
+    let problem = |field, rule| Err(InputProblem { field, rule });
+    if details
+        .description
+        .is_some_and(|text| text.trim().is_empty() || text.len() > DESCRIPTION_MAX_BYTES)
+    {
+        return problem("description", "must be 1 to 4096 bytes");
+    }
+    if details
+        .notes
+        .is_some_and(|text| text.trim().is_empty() || text.len() > NOTES_MAX_BYTES)
+    {
+        return problem("notes", "must be 1 to 8192 bytes");
+    }
+    if details.custom_fields.len() > CUSTOM_FIELDS_MAX {
+        return problem("custom fields", "must be at most 64");
+    }
+    for field in &details.custom_fields {
+        let label = normalize_label(&field.label);
+        if label.is_empty()
+            || label.len() > CUSTOM_LABEL_MAX_BYTES
+            || label.chars().any(char::is_control)
+        {
+            return problem(
+                "custom field name",
+                "must be 1 to 128 bytes without control characters",
+            );
+        }
+        let value = match &field.value {
+            SubmissionCustomValue::Text(value) => value.as_str(),
+            SubmissionCustomValue::Concealed(value) | SubmissionCustomValue::Totp(value) => {
+                value.expose_secret()
+            }
+        };
+        if value.is_empty() || value.len() > KEY_VALUE_MAX_BYTES {
+            return problem("custom field value", "must be 1 to 16384 bytes");
+        }
+        if !is_nfc(&label) || !is_nfc(value) {
+            return problem("custom field", "must be NFC-normalized Unicode");
+        }
+    }
+    if [details.description, details.notes]
+        .into_iter()
+        .flatten()
+        .any(|text| !is_nfc(text))
+    {
+        return problem("description and notes", "must be NFC-normalized Unicode");
+    }
+    Ok(())
+}
+
+fn plain_content(
+    entry_type: SubmissionEntryType,
+    username: Option<SecretString>,
+    secret: SecretString,
+    url: Option<String>,
+) -> Result<SubmissionContent, RuntimeError> {
+    match entry_type {
+        SubmissionEntryType::Credential => Ok(SubmissionContent::Credential {
+            username,
+            password: secret,
+            url,
+            notes: None,
+        }),
+        SubmissionEntryType::Key => Ok(SubmissionContent::Key {
+            value: secret,
+            url,
+            notes: None,
+        }),
+        SubmissionEntryType::Mcp => Err(SubmissionError::InvalidInput.into()),
+    }
 }
 
 /// Trims surrounding whitespace only; Unicode normalization is never applied silently.

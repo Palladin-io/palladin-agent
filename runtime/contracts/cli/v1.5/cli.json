@@ -1,0 +1,81 @@
+{
+  "contract": "native-cli-v2",
+  "version": "1.5.0",
+  "status": "draft",
+  "syntheticOnly": true,
+  "compatibilityBase": "../v1.4/cli.json",
+  "additionalCommands": [
+    {
+      "argv": [
+        "submit",
+        "new",
+        "--type",
+        "credential",
+        "--label",
+        "Example router",
+        "--url",
+        "192.0.2.1:8291",
+        "--username",
+        "admin",
+        "--description",
+        "Router in the studio",
+        "--notes",
+        "Fallback on ether5",
+        "--field",
+        "Location=Studio",
+        "--secret-field",
+        "PIN",
+        "--totp-field",
+        "Code",
+        "--from-prompt"
+      ],
+      "name": "submit",
+      "secretOutput": false
+    },
+    {
+      "argv": [
+        "submit",
+        "update",
+        "--type",
+        "credential",
+        "--vault",
+        "0e0e0e0e-0e0e-4e0e-8e0e-0e0e0e0e0e0e",
+        "--entry",
+        "0f0f0f0f-0f0f-4f0f-8f0f-0f0f0f0f0f0f",
+        "--url",
+        "vnc://192.0.2.1",
+        "--description",
+        "Moved to the attic",
+        "--generate"
+      ],
+      "name": "submit",
+      "secretOutput": false
+    }
+  ],
+  "rejectedCommands": [
+    [
+      "submit",
+      "new",
+      "--type",
+      "credential",
+      "--label",
+      "Example",
+      "--from-browser",
+      "{}",
+      "--notes",
+      "literal"
+    ],
+    [
+      "submit",
+      "new",
+      "--type",
+      "credential",
+      "--label",
+      "Example",
+      "--username",
+      "admin",
+      "--description",
+      "No secret source"
+    ]
+  ]
+}

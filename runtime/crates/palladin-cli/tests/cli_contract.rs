@@ -305,6 +305,33 @@ fn fill_contract_extension_names_a_channel_and_an_origin() {
 }
 
 #[test]
+fn submission_details_contract_extension_never_emits_secrets() {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct DetailsExtension {
+        #[serde(flatten)]
+        extension: CliContractExtension,
+        rejected_commands: Vec<Vec<String>>,
+    }
+    let details: DetailsExtension =
+        serde_json::from_str(include_str!("../../../contracts/cli/v1.5/cli.json"))
+            .expect("submission details CLI contract extension");
+    assert_eq!(details.extension.version, "1.5.0");
+    assert_eq!(details.extension.compatibility_base, "../v1.4/cli.json");
+    for case in details.extension.additional_commands {
+        let argv = std::iter::once("palladin".to_owned()).chain(case.argv);
+        let parsed = Cli::try_parse_from(argv)
+            .unwrap_or_else(|error| panic!("contract case {} did not parse: {error}", case.name));
+        assert_eq!(command_name(&parsed.command), case.name);
+        assert!(!case.secret_output);
+    }
+    for argv in details.rejected_commands {
+        let argv = std::iter::once("palladin".to_owned()).chain(argv);
+        assert!(Cli::try_parse_from(argv).is_err());
+    }
+}
+
+#[test]
 fn mcp_results_keep_text_and_lose_terminal_sequences() {
     let result = serde_json::json!({ "content": [
         { "type": "text", "text": "a\tb\r\n\u{1b}[2Jc" },
