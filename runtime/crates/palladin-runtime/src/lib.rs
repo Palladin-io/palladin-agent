@@ -66,6 +66,7 @@ use palladin_credential::wait::{
     HeartbeatInfo, WaitError, WaitHints, WaitOptions, WaitPolicyError, await_grant_exponential,
     resolve_wait_policy,
 };
+use palladin_crypto::mcp_call_details::McpCallDetailsContext;
 use palladin_crypto::{
     AGENT_ED25519_SIGNING_KEY_VERSION, AGENT_SIGNING_KEY_KIND, AgentEncryptionKeys,
     AgentEntrySubmission, AgentIdentityBinding, AgentSigningIdentity, AgentSigningKeyPins,
@@ -74,11 +75,11 @@ use palladin_crypto::{
     EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose, EnvelopeScope,
     ExpectedScriptExecutionPackageContext, FullCredentialEnvelopeContext,
     FullScriptMemberSecretContext, HybridSigningIdentity, PinnedSigningKey, PinnedVaultTrust,
-    RecipientKeyKind, SIGNATURE_SUITE_ED25519_V1, SecretBytes, SigningKeyPublication,
-    VAULT_SIGNING_KEY_KIND, VaultManifestV2, VaultSigningKeyChainItem, WrapperContext,
-    WrapperPurpose, X25519Identity, XChaChaVaultSuite, browser_pairing_agent_key_identifier,
-    decode_base64url, decrypt_credential, decrypt_full_credential,
-    decrypt_full_passkey_credential_at, decrypt_full_script_member_secret,
+    RecipientKeyKind, RecipientPublicKey, SIGNATURE_SUITE_ED25519_V1, SecretBytes,
+    SigningKeyPublication, VAULT_SIGNING_KEY_KIND, VaultManifestV2, VaultSigningKeyChainItem,
+    WrapperContext, WrapperPurpose, X25519Identity, XChaChaVaultSuite,
+    browser_pairing_agent_key_identifier, decode_base64url, decrypt_credential,
+    decrypt_full_credential, decrypt_full_passkey_credential_at, decrypt_full_script_member_secret,
     decrypt_passkey_credential_at, encode_script_execution_parameters, key_fingerprint,
     manifest_signing_key_pin, open_browser_pairing_credential, open_script_execution_package,
     pin_signing_key, verify_agent_wrapped_vault_key_producer, verify_current_manifest,
@@ -5016,15 +5017,7 @@ impl RuntimeSession<'_> {
         getrandom::fill(&mut request_id).map_err(|_| RuntimeError::RandomGenerationFailed)?;
         request_id[6] = (request_id[6] & 0x0f) | 0x40;
         request_id[8] = (request_id[8] & 0x3f) | 0x80;
-        // The signed manifest publishes the message key and its suite; a key a member client has
-        // not yet republished with the active suite is never sealed to.
-        let recipient_key = manifest
-            .agent_message_recipient_key()
-            .map_err(|_| RuntimeError::UntrustedVaultManifest)?;
-        if !recipient_key.can_seal() {
-            return Err(RuntimeError::KeyMigrationPending);
-        }
-        let recipient_fingerprint = decode_32_url(&manifest.vault_agent_message_key_fingerprint)?;
+        let (recipient_key, recipient_fingerprint) = vault_message_recipient(manifest)?;
         Ok(EncryptedReasonContext {
             organization_id: identity.organization_id,
             vault_id: Uuid::parse_str(&manifest.vault_id)
@@ -5037,6 +5030,33 @@ impl RuntimeSession<'_> {
             agent_message_key_version: manifest.agent_message_key_version,
             member_key_generation: manifest.agent_message_key_version,
             requested_methods,
+            recipient_agent_message_public_key: recipient_key,
+            recipient_agent_message_key_fingerprint: recipient_fingerprint,
+        })
+    }
+
+    /// The coordinates of one audited MCP call, for the details sealed to the Vault members.
+    fn mcp_call_details_context(
+        &self,
+        manifest: &VaultManifestV2,
+        entry_id: Uuid,
+        grant_id: &str,
+        event_id: Uuid,
+        tool_ref: &str,
+    ) -> Result<McpCallDetailsContext, RuntimeError> {
+        let identity = self.agent_identity_binding_for_organization(&manifest.organization_id)?;
+        let (recipient_key, recipient_fingerprint) = vault_message_recipient(manifest)?;
+        Ok(McpCallDetailsContext {
+            organization_id: identity.organization_id,
+            vault_id: Uuid::parse_str(&manifest.vault_id)
+                .map_err(|_| RuntimeError::InvalidPublicConfig)?,
+            entry_id,
+            grant_id: Uuid::parse_str(grant_id).map_err(|_| RuntimeError::InvalidPublicConfig)?,
+            agent_id: identity.agent_id,
+            event_id,
+            tool_ref: tool_ref.to_owned(),
+            agent_message_key_version: manifest.agent_message_key_version,
+            member_key_generation: manifest.agent_message_key_version,
             recipient_agent_message_public_key: recipient_key,
             recipient_agent_message_key_fingerprint: recipient_fingerprint,
         })
@@ -7050,6 +7070,21 @@ fn validate_discovery_envelope_scope(
         member_key_generation: descriptor.member_key_generation,
         binding: EnvelopeBinding::None,
     })
+}
+
+/// The signed manifest publishes the message key and its suite; a key a member client has not yet
+/// republished with the active suite is never sealed to.
+fn vault_message_recipient(
+    manifest: &VaultManifestV2,
+) -> Result<(RecipientPublicKey, [u8; 32]), RuntimeError> {
+    let recipient_key = manifest
+        .agent_message_recipient_key()
+        .map_err(|_| RuntimeError::UntrustedVaultManifest)?;
+    if !recipient_key.can_seal() {
+        return Err(RuntimeError::KeyMigrationPending);
+    }
+    let fingerprint = decode_32_url(&manifest.vault_agent_message_key_fingerprint)?;
+    Ok((recipient_key, fingerprint))
 }
 
 fn decode_32_url(value: &str) -> Result<[u8; 32], RuntimeError> {

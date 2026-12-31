@@ -13,10 +13,12 @@ use palladin_crypto::mcp_access_producer::{
     McpAccessGrant, McpKeyEntry, SealBasis, SealMcpAccessInput, SealedCopy, VaultSigner,
     reseal_package, seal_package,
 };
+use palladin_crypto::mcp_call_details::{ExpectedMcpCallDetails, open_mcp_call_details};
 use palladin_crypto::mcp_objects::{self, GrantScopeRecipient, McpEntryScope, McpObjectContext};
+use palladin_crypto::vault_entry::seal_vault_derived_envelope;
 use palladin_crypto::vault_plaintext::encode_member_secret;
 use palladin_crypto::{
-    AgentEncryptionKeys, AgentSigningIdentity, AgentWrappedVaultKey, Ed25519Identity,
+    AgentEncryptionKeys, AgentSigningIdentity, AgentWrappedVaultKey, CryptoError, Ed25519Identity,
     EncodedSuitePayload, EncryptionIdentity, EnvelopeBinding, EnvelopeDescriptor, EnvelopePurpose,
     EnvelopeScope, HybridSigningIdentity, RecipientKeyKind, SIGNATURE_SUITE_ED25519_MLDSA65_V1,
     SigningKeyPublication, VaultManifestV2, WrapperContext, WrapperPurpose, XChaChaVaultSuite,
@@ -216,6 +218,44 @@ pub(super) fn open_access_reason(ids: &Ids, envelope: &Value) -> Value {
     let key = XChaChaVaultSuite::derive_key(dek.expose_secret(), &expected).expect("key");
     let plaintext = XChaChaVaultSuite::open(&key, &payload, &aad).expect("reason");
     serde_json::from_slice(plaintext.expose_secret()).expect("reason JSON")
+}
+
+/// What a Vault member reads next to the audit row of `event`, expecting only its values.
+pub(super) fn open_call_details(ids: &Ids, event: &Value) -> Result<Value, CryptoError> {
+    let private_key = seal_vault_derived_envelope(
+        &VAULT_KEY,
+        &json!({
+            "protocolVersion": 2, "cryptoSuiteId": XCHACHA, "purpose": 3,
+            "scope": {
+                "organizationId": ids.scope.organization_id.to_string(),
+                "vaultId": ids.scope.vault_id.to_string(),
+            },
+            "resourceRevision": "1", "keyVersion": 1, "memberKeyGeneration": 1,
+            "binding": { "wrappingVaultKeyVersion": 1 },
+        }),
+        &[44; 32],
+    )
+    .expect("message private key");
+    let text = |name: &str| event[name].as_str().expect(name).to_owned();
+    let expected = ExpectedMcpCallDetails {
+        organization_id: ids.scope.organization_id.to_string(),
+        vault_id: ids.scope.vault_id.to_string(),
+        entry_id: ids.scope.entry_id.to_string(),
+        grant_id: text("grantId"),
+        agent_id: ids.agent.to_string(),
+        event_id: text("eventId"),
+        tool_ref: text("toolRef"),
+        vault_agent_message_key_suite_id: "palladin-xwing-v1".to_owned(),
+    };
+    let publication = agent_signing().hybrid().expect("hybrid").publication();
+    open_mcp_call_details(
+        &event["encryptedDetails"],
+        &[private_key],
+        &VAULT_KEY,
+        &publication,
+        &expected,
+    )
+    .map(|document| document.as_value().clone())
 }
 
 fn vault_signing() -> (SigningKeyPublication, SecretSlice<u8>) {

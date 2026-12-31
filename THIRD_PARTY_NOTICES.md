@@ -30,8 +30,8 @@ artifact-specific SPDX SBOM for every published native package.
 - [libcrux-secrets 0.0.8](https://github.com/cryspen/libcrux)
 - [libcrux-sha3 0.0.12](https://github.com/cryspen/libcrux)
 - [libcrux-traits 0.0.10](https://github.com/cryspen/libcrux)
-- [palladin-crypto-primitives 0.25.0](https://github.com/Palladin-io/palladin-crypto)
-- [palladin-crypto 0.25.0](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-crypto-primitives 0.28.0](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-crypto 0.28.0](https://github.com/Palladin-io/palladin-crypto)
 - [rmcp 3.12.1](https://github.com/modelcontextprotocol/rust-sdk/)
 - [rpassword 7.5.4](https://github.com/conradkleinespel/rpassword)
 - [rtoolbox 0.0.5](https://github.com/conradkleinespel/rtoolbox)
@@ -40,7 +40,7 @@ artifact-specific SPDX SBOM for every published native package.
 
 ## Apache-2.0 AND (Apache-2.0 OR ISC OR MIT)
 
-- [palladin-mldsa 0.25.0](https://github.com/Palladin-io/palladin-crypto)
+- [palladin-mldsa 0.28.0](https://github.com/Palladin-io/palladin-crypto)
 
 ## Apache-2.0 AND ISC
 
@@ -209,13 +209,14 @@ artifact-specific SPDX SBOM for every published native package.
 - [uds_windows 1.2.1](https://github.com/haraldh/rust_uds_windows)
 - [want 0.3.1](https://github.com/seanmonstar/want)
 - [winnow 1.0.4](https://github.com/winnow-rs/winnow)
-- [zbus_macros 6.9.0](https://github.com/z-galaxy/zbus/)
-- [zbus_utils 6.2.0](https://github.com/z-galaxy/zbus/)
-- [zbus 6.9.0](https://github.com/z-galaxy/zbus/)
+- [zbus_macros 6.11.1](https://github.com/z-galaxy/zbus/)
+- [zbus_utils 6.2.2](https://github.com/z-galaxy/zbus/)
+- [zbus 6.11.1](https://github.com/z-galaxy/zbus/)
 - [zcheapstr 1.4.0](https://github.com/z-galaxy/zcheapstr/)
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
-- [zocket 0.2.2](https://github.com/z-galaxy/zocket)
+- [zocket 0.3.0](https://github.com/z-galaxy/zocket)
 - [zruntime 0.2.5](https://github.com/z-galaxy/zruntime)
+- [zruntime 0.3.1](https://github.com/z-galaxy/zruntime)
 
 ## MIT OR Apache-2.0
 
