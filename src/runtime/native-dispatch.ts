@@ -50,7 +50,7 @@ const FORWARDED_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 const ELF_PREFIX_LIMIT = 1024 * 1024;
 const ELF64_PROGRAM_HEADER_BYTES = 56;
 const PT_INTERP = 3;
-export const NATIVE_RUNTIME_VERSION = '0.0.27';
+export const NATIVE_RUNTIME_VERSION = '0.0.28';
 
 export interface NativeDispatchHost {
   platform: NodeJS.Platform;
