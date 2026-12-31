@@ -377,7 +377,7 @@ pub struct SubmitNewArgs {
     /// Proposed Entry name; the reviewer may change it.
     #[arg(long)]
     pub label: String,
-    /// Absolute https URL of the account.
+    /// Address of the account in any form: a URL with any scheme, a host or host:port.
     #[arg(long)]
     pub url: Option<String>,
     /// Account username; required for a credential.
@@ -405,7 +405,7 @@ pub struct SubmitUpdateArgs {
     /// Proposed new Entry name; omit to keep the current name.
     #[arg(long)]
     pub label: Option<String>,
-    /// New absolute https URL; omit to keep the current URL.
+    /// New address in any form; omit to keep the current one.
     #[arg(long)]
     pub url: Option<String>,
     /// New username for a credential; omit to keep the current username.
@@ -422,11 +422,23 @@ pub struct SubmitUpdateArgs {
 #[derive(Debug, Args)]
 pub struct SubmitSecretArgs {
     /// Declarative browser capture plan JSON; values are read only inside the extension.
-    #[arg(long, conflicts_with_all = ["generate", "from_prompt", "username", "url", "length", "classes", "require", "symbols"])]
+    #[arg(long, conflicts_with_all = ["generate", "from_prompt", "username", "url", "notes", "field", "secret_field", "totp_field", "length", "classes", "require", "symbols"])]
     pub from_browser: Option<String>,
-    /// Proposed Entry description; reviewed with the captured changes.
-    #[arg(long, requires = "from_browser")]
+    /// Proposed Entry description.
+    #[arg(long)]
     pub description: Option<String>,
+    /// Proposed Entry notes.
+    #[arg(long)]
+    pub notes: Option<String>,
+    /// Add a visible custom field as 'Name=value'; repeatable. Never put a secret here.
+    #[arg(long, value_name = "NAME=VALUE")]
+    pub field: Vec<String>,
+    /// Add a concealed custom field; its value is read from a masked prompt. Repeatable.
+    #[arg(long, value_name = "NAME")]
+    pub secret_field: Vec<String>,
+    /// Add a one-time code field; its otpauth URI or base32 key is read from a masked prompt.
+    #[arg(long, value_name = "NAME")]
+    pub totp_field: Vec<String>,
     /// Generate the secret with the native CSPRNG; it is never printed.
     #[arg(
         long,
@@ -459,6 +471,22 @@ pub struct SubmitSecretArgs {
     /// Allowed symbol characters, for example '!@#-_'.
     #[arg(long, conflicts_with = "from_prompt", allow_hyphen_values = true)]
     pub symbols: Option<String>,
+}
+
+impl SubmitSecretArgs {
+    /// The first option whose value a human types into a masked prompt.
+    #[must_use]
+    pub fn prompted_option(&self) -> Option<&'static str> {
+        if self.from_prompt {
+            Some("--from-prompt")
+        } else if !self.secret_field.is_empty() {
+            Some("--secret-field")
+        } else if !self.totp_field.is_empty() {
+            Some("--totp-field")
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -934,6 +962,10 @@ mod submit_tests {
             &["--from-prompt"],
             &["--generate"],
             &["--length", "20"],
+            &["--notes", "literal"],
+            &["--field", "Port=1"],
+            &["--secret-field", "PIN"],
+            &["--totp-field", "Code"],
         ] {
             assert!(parse(&[&base[..], flag].concat()).is_err());
         }

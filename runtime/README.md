@@ -113,6 +113,12 @@ before anything else) or from a masked, confirmed prompt on an interactive termi
 output, an environment variable or a file). It is never accepted in argv or environment variables, printed,
 logged, returned to MCP, or persisted.
 
+The Agent may also propose every other field: `--url` in any form an Entry can hold
+(any scheme, a host or `host:port`), `--description`, `--notes` and visible custom fields
+with `--field 'Name=value'`. `--secret-field <name>` and `--totp-field <name>` add a
+concealed or one-time code field whose value is read from its own masked prompt. These
+fields and any non-https address use submission payload v4; other submissions stay on v1.
+
 Before any secret is generated or encrypted, the runtime verifies the organization's
 approver manifest chain. The first manifest is a trust-on-first-use introduction from
 the authenticated backend, with the same boundary as a first Vault manifest; its

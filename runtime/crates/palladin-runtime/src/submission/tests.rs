@@ -397,7 +397,7 @@ fn approver_password(body: &Value, approver_seed: &str, key_version: u32) -> Str
     let submission = AgentEntrySubmission::from_value(body).expect("strict transport");
     let signing = agent_signing();
     let approver = box_identity(approver_seed);
-    let opened = open_agent_submission(
+    let opened = palladin_crypto::open_agent_submission(
         &submission,
         &SubmissionAuthority {
             organization_id: Uuid::parse_str(ORGANIZATION_ID).unwrap(),
@@ -522,7 +522,7 @@ async fn invalid_new_requests_are_rejected_before_any_request() {
     let base = new_credential_request();
     let cases = [
         SubmissionRequest {
-            url: Some("http://example.invalid"),
+            url: Some(" "),
             ..base
         },
         SubmissionRequest {
@@ -1119,7 +1119,7 @@ fn approver_payload(body: &Value) -> Value {
     let submission = AgentEntrySubmission::from_value(body).expect("strict transport");
     let signing = agent_signing();
     let approver = box_identity("approverV1X25519Seed");
-    let opened = open_agent_submission(
+    let opened = palladin_crypto::open_agent_submission(
         &submission,
         &SubmissionAuthority {
             organization_id: Uuid::parse_str(ORGANIZATION_ID).unwrap(),
@@ -2026,7 +2026,7 @@ async fn contract_field_limits_are_named_and_enforced_before_any_request() {
         ),
         (
             SubmissionRequest {
-                url: Some("https://"),
+                url: Some(""),
                 ..base
             },
             SubmissionSecret::Generate(policy()),
@@ -2204,7 +2204,7 @@ async fn own_submission_with_an_invalid_payload_is_never_injected() {
     let stored = fixture()["submissions"][0].clone();
     let parsed = AgentEntrySubmission::from_value(&stored).unwrap();
     let mut payload = fixture()["expectedPlaintext"].clone();
-    payload["content"]["url"] = json!("http://example.invalid/login");
+    payload["content"]["url"] = json!(42);
     let dek: [u8; 32] = seed("submissionDek");
     let nonce: [u8; 24] = hex::decode(
         fixture()["deterministicInputs"]["payloadNonce"]
@@ -2659,6 +2659,161 @@ async fn rewrap_source_refusal_is_reported_once_without_retry() {
     assert!(requests.iter().all(|request| !request.starts_with("PUT")));
 }
 
+#[tokio::test]
+async fn detailed_submission_keeps_every_field_and_any_address() {
+    let (host, requests) = server(vec![
+        respond(200, manifests_response(&[manifest(0)])),
+        accept_post(),
+    ])
+    .await;
+    let persistence = RecordingPersistence::default();
+    let session = test_session(
+        &host,
+        RuntimeOperation::SubmitEntry,
+        &persistence,
+        None,
+        Some(ORGANIZATION_ID),
+    );
+    let custom = |label: &str, value| SubmissionCustomField {
+        label: label.to_owned(),
+        value,
+    };
+    let totp = r#"{"algorithm":"SHA1","digits":6,"period":30,"secret":"MZXW6YTB"}"#;
+    let result = session
+        .submit_detailed_entry(
+            SubmissionRequest {
+                url: Some("192.0.2.1:8291"),
+                ..new_credential_request()
+            },
+            SubmissionSecret::Provided(SecretString::from("synthetic-password".to_owned())),
+            SubmissionDetails {
+                description: Some("Router in the studio"),
+                notes: Some("Fallback on ether5"),
+                custom_fields: vec![
+                    custom("Port", SubmissionCustomValue::Text("8291".to_owned())),
+                    custom(
+                        "PIN",
+                        SubmissionCustomValue::Concealed(SecretString::from("1234".to_owned())),
+                    ),
+                    custom(
+                        "Code",
+                        SubmissionCustomValue::Totp(SecretString::from(totp.to_owned())),
+                    ),
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(result.outcome.is_ok());
+    let requests = requests.lock().unwrap();
+    let opened = open_extended_body(&request_body(&requests[1]), true);
+    assert_eq!(opened.description.as_deref(), Some("Router in the studio"));
+    let content = opened.content;
+    assert!(content.url.unwrap().expose_secret() == "192.0.2.1:8291");
+    assert!(content.notes.unwrap().expose_secret() == "Fallback on ether5");
+    assert!(content.password.unwrap().expose_secret() == "synthetic-password");
+    let fields: Vec<_> = content
+        .custom_fields
+        .iter()
+        .map(|field| (field.label.as_deref().unwrap(), field.field_type.as_str()))
+        .collect();
+    assert_eq!(
+        fields,
+        [("Port", "text"), ("PIN", "concealed"), ("Code", "totp")]
+    );
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("Router in the studio"))
+    );
+}
+
+#[tokio::test]
+async fn an_address_that_is_not_https_is_saved_without_other_details() {
+    let (host, requests) = server(vec![
+        respond(200, manifests_response(&[manifest(0)])),
+        accept_post(),
+    ])
+    .await;
+    let persistence = RecordingPersistence::default();
+    let session = test_session(
+        &host,
+        RuntimeOperation::SubmitEntry,
+        &persistence,
+        None,
+        Some(ORGANIZATION_ID),
+    );
+    let result = session
+        .submit_entry(
+            SubmissionRequest {
+                url: Some("vnc://192.0.2.1"),
+                ..new_credential_request()
+            },
+            SubmissionSecret::Generate(policy()),
+        )
+        .await
+        .unwrap();
+    assert!(result.outcome.is_ok());
+    let requests = requests.lock().unwrap();
+    let opened = open_extended_body(&request_body(&requests[1]), true);
+    assert!(opened.content.url.unwrap().expose_secret() == "vnc://192.0.2.1");
+}
+
+#[tokio::test]
+async fn invalid_details_are_named_and_never_dropped() {
+    let long = "d".repeat(4097);
+    for (details, field) in [
+        (
+            SubmissionDetails {
+                description: Some(&long),
+                ..SubmissionDetails::default()
+            },
+            "description",
+        ),
+        (
+            SubmissionDetails {
+                notes: Some(" "),
+                ..SubmissionDetails::default()
+            },
+            "notes",
+        ),
+        (
+            SubmissionDetails {
+                custom_fields: vec![SubmissionCustomField {
+                    label: " ".to_owned(),
+                    value: SubmissionCustomValue::Text("value".to_owned()),
+                }],
+                ..SubmissionDetails::default()
+            },
+            "custom field name",
+        ),
+    ] {
+        let (host, requests) = server(Vec::new()).await;
+        let persistence = RecordingPersistence::default();
+        let session = test_session(
+            &host,
+            RuntimeOperation::SubmitEntry,
+            &persistence,
+            None,
+            None,
+        );
+        let result = session
+            .submit_detailed_entry(
+                new_credential_request(),
+                SubmissionSecret::Generate(policy()),
+                details,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Err(SubmissionNotSaved::InvalidInput));
+        assert!(matches!(
+            result.hints.as_slice(),
+            [SubmissionHint::InvalidInput { field: named, .. }] if *named == field
+        ));
+        assert!(requests.lock().unwrap().is_empty());
+    }
+}
+
 fn captured_content() -> palladin_crypto::SubmissionContentV2 {
     palladin_crypto::SubmissionContentV2 {
         entry_type: SubmissionEntryType::Credential,
@@ -2681,10 +2836,19 @@ fn captured_content() -> palladin_crypto::SubmissionContentV2 {
 }
 
 fn open_captured_body(body: &Value) -> palladin_crypto::OpenedSubmissionV2 {
+    open_extended_body(body, false)
+}
+
+fn open_extended_body(body: &Value, v4: bool) -> palladin_crypto::OpenedSubmissionV2 {
     let submission = AgentEntrySubmission::from_value(body).unwrap();
     let signing = agent_signing();
     let approver = box_identity("approverV1X25519Seed");
-    palladin_crypto::open_agent_submission_v2(
+    let open = if v4 {
+        palladin_crypto::open_agent_submission_v4
+    } else {
+        palladin_crypto::open_agent_submission_v2
+    };
+    open(
         &submission,
         &SubmissionAuthority {
             organization_id: Uuid::parse_str(ORGANIZATION_ID).unwrap(),

@@ -66,7 +66,8 @@ use palladin_runtime::{
     BrowserPairingMetadata, CredentialOutputPolicy, FillChannel, InvocationSurface,
     McpAccessDecision, McpAccessRequest, McpAddOutcome, McpApiKey, McpCallOutcome, McpCallRequest,
     McpFailure, McpReconnectOutcome, McpServerProposal, McpServers, McpSignIn, OperationConnection,
-    OperationDescriptor, ServedMcpServer, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
+    OperationDescriptor, ServedMcpServer, SubmissionCustomField, SubmissionCustomValue,
+    SubmissionDetails, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
     SubmissionRequestTarget, SubmissionResult, SubmissionSecret, mcp_server_host,
     open_system_browser,
 };
@@ -1134,7 +1135,7 @@ fn read_mcp_api_key(receiver: &str) -> Result<secrecy::SecretString, String> {
     )) {
         return Err("nothing was sent or submitted".to_owned());
     }
-    read_submission_secret()
+    read_submission_secret("secret")
 }
 
 async fn mcp_install(
@@ -2374,6 +2375,20 @@ async fn submit_entry(
             json,
         ))
     };
+    let literal_fields = match literal_custom_fields(secret_args) {
+        Ok(fields) => fields,
+        Err(hint) => {
+            return emit_output(render_submission_result(
+                &SubmissionResult {
+                    kind,
+                    outcome: Err(SubmissionNotSaved::InvalidInput),
+                    submission_id: None,
+                    hints: vec![hint],
+                },
+                json,
+            ));
+        }
+    };
     let secret = if secret_args.generate {
         let policy = password_policy(secret_args);
         if policy.validate().is_err() {
@@ -2381,10 +2396,14 @@ async fn submit_entry(
         }
         SubmissionSecret::Generate(policy)
     } else {
-        match read_submission_secret() {
+        match read_submission_secret("secret") {
             Ok(secret) => SubmissionSecret::Provided(secret),
             Err(error) => return fail(&error),
         }
+    };
+    let details = match submission_details(secret_args, literal_fields) {
+        Ok(details) => details,
+        Err(error) => return fail(&error),
     };
     let hostname = match operating_system_hostname() {
         Ok(hostname) => hostname,
@@ -2396,7 +2415,7 @@ async fn submit_entry(
     };
     let descriptor = OperationDescriptor::SubmitEntry {
         surface: InvocationSurface::Cli,
-        request_digest: request.digest(secret_args.generate),
+        request_digest: submission_digest(&request, secret_args),
     };
     let session = match service
         .open_session(profile, &hostname, &connection, descriptor)
@@ -2405,7 +2424,10 @@ async fn submit_entry(
         Ok(session) => session,
         Err(error) => return fail(&error.to_string()),
     };
-    match session.submit_entry(request, secret).await {
+    match session
+        .submit_detailed_entry(request, secret, details)
+        .await
+    {
         Ok(result) => emit_output(render_submission_result(&result, json)),
         Err(RuntimeError::UntrustedApproverManifest) => {
             not_saved(SubmissionNotSaved::ApproverKeyUntrusted)
@@ -2614,7 +2636,128 @@ fn password_policy(args: &SubmitSecretArgs) -> PasswordPolicy {
     }
 }
 
-/// `--from-prompt` accepts only a human at an interactive terminal. A pipe or file on stdin could
+/// Splits `--field` options and checks every field name before it can appear in a prompt.
+fn literal_custom_fields(
+    args: &SubmitSecretArgs,
+) -> Result<Vec<SubmissionCustomField>, SubmissionHint> {
+    let invalid = |field, rule| SubmissionHint::InvalidInput { field, rule };
+    let valid_name = |name: &str| !name.trim().is_empty() && is_safe_terminal_text(name);
+    if !args
+        .secret_field
+        .iter()
+        .chain(&args.totp_field)
+        .all(|name| valid_name(name))
+    {
+        return Err(invalid(
+            "--secret-field/--totp-field",
+            "must name the field",
+        ));
+    }
+    args.field
+        .iter()
+        .map(|field| match field.split_once('=') {
+            Some((name, value)) if valid_name(name) && !value.is_empty() => {
+                Ok(SubmissionCustomField {
+                    label: name.to_owned(),
+                    value: SubmissionCustomValue::Text(value.to_owned()),
+                })
+            }
+            _ => Err(invalid("--field", "must be 'Name=value'")),
+        })
+        .collect()
+}
+
+fn submission_details(
+    args: &SubmitSecretArgs,
+    mut custom_fields: Vec<SubmissionCustomField>,
+) -> Result<SubmissionDetails<'_>, String> {
+    for name in &args.secret_field {
+        custom_fields.push(SubmissionCustomField {
+            label: name.clone(),
+            value: SubmissionCustomValue::Concealed(read_submission_secret(name.trim())?),
+        });
+    }
+    for name in &args.totp_field {
+        let source = read_submission_secret(name.trim())?;
+        custom_fields.push(SubmissionCustomField {
+            label: name.clone(),
+            value: SubmissionCustomValue::Totp(totp_parameters(source.expose_secret())?),
+        });
+    }
+    Ok(SubmissionDetails {
+        description: args.description.as_deref(),
+        notes: args.notes.as_deref(),
+        custom_fields,
+    })
+}
+
+/// The structured TOTP object of the submission payload from an otpauth URI or a base32 key.
+fn totp_parameters(source: &str) -> Result<secrecy::SecretString, String> {
+    let invalid = || {
+        "the one-time code key must be an otpauth://totp URI or a base32 key; nothing was submitted"
+            .to_owned()
+    };
+    let mut parameters = if source.trim_start().starts_with("otpauth:") {
+        palladin_crypto::totp_uri::parse_otpauth_uri(source).map_err(|_| invalid())?
+    } else {
+        palladin_crypto::totp_uri::params_from_secret(source, &serde_json::Value::Null)
+    }
+    .ok_or_else(invalid)?;
+    let encoded = serde_json::to_string(&parameters);
+    if let Some(serde_json::Value::String(secret)) = parameters.get_mut("secret") {
+        zeroize::Zeroize::zeroize(secret);
+    }
+    let encoded = secrecy::SecretString::from(encoded.map_err(|_| invalid())?);
+    let supported = matches!(parameters["digits"].as_u64(), Some(6 | 8))
+        && parameters["period"]
+            .as_u64()
+            .is_some_and(|period| (15..=120).contains(&period));
+    if !supported {
+        return Err(
+            "one-time codes need 6 or 8 digits and a period of 15 to 120 seconds; nothing was submitted"
+                .to_owned(),
+        );
+    }
+    Ok(encoded)
+}
+
+/// Binds every literal option and prompted field name, never a prompted value.
+fn submission_digest(request: &SubmissionRequest<'_>, args: &SubmitSecretArgs) -> [u8; 32] {
+    let base = request.digest(args.generate);
+    let groups: [(&str, Vec<&str>); 5] = [
+        (
+            "description",
+            args.description.as_deref().into_iter().collect(),
+        ),
+        ("notes", args.notes.as_deref().into_iter().collect()),
+        ("field", args.field.iter().map(String::as_str).collect()),
+        (
+            "secret-field",
+            args.secret_field.iter().map(String::as_str).collect(),
+        ),
+        (
+            "totp-field",
+            args.totp_field.iter().map(String::as_str).collect(),
+        ),
+    ];
+    if groups.iter().all(|(_, values)| values.is_empty()) {
+        return base;
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"palladin.detailed-submission.v2\0");
+    digest.update(base);
+    for (name, values) in groups {
+        for value in values {
+            for part in [name, value] {
+                digest.update((part.len() as u64).to_be_bytes());
+                digest.update(part.as_bytes());
+            }
+        }
+    }
+    digest.finalize().into()
+}
+
+/// A prompted option accepts only a human at an interactive terminal. A pipe or file on stdin could
 /// carry model output, an environment variable or a file, which the submission contract forbids
 /// as secret sources; it is refused before any profile access or read.
 fn refuse_non_interactive_prompt(command: &Commands) -> Option<ExitCode> {
@@ -2627,7 +2770,8 @@ fn refuse_non_interactive_prompt(command: &Commands) -> Option<ExitCode> {
         } => (SubmissionKind::Update, &args.secret, args.json),
         _ => return None,
     };
-    if !secret.from_prompt || io::stdin().is_terminal() {
+    let option = secret.prompted_option()?;
+    if io::stdin().is_terminal() {
         return None;
     }
     Some(emit_output(render_submission_result(
@@ -2636,8 +2780,12 @@ fn refuse_non_interactive_prompt(command: &Commands) -> Option<ExitCode> {
             outcome: Err(SubmissionNotSaved::InvalidInput),
             submission_id: None,
             hints: vec![SubmissionHint::InvalidInput {
-                field: "--from-prompt",
-                rule: "requires an interactive terminal; use --generate or run it in a terminal",
+                field: option,
+                rule: if option == "--from-prompt" {
+                    "requires an interactive terminal; use --generate or run it in a terminal"
+                } else {
+                    "requires an interactive terminal"
+                },
             }],
         },
         json,
@@ -2646,17 +2794,17 @@ fn refuse_non_interactive_prompt(command: &Commands) -> Option<ExitCode> {
 
 /// Reads the secret twice from the masked controlling terminal (`/dev/tty`, `CONIN$`), never
 /// from stdin.
-fn read_submission_secret() -> Result<secrecy::SecretString, String> {
+fn read_submission_secret(name: &str) -> Result<secrecy::SecretString, String> {
     const MAX_SECRET_BYTES: usize = 16_384;
     if !io::stdin().is_terminal() {
         return Err("the masked prompt requires an interactive terminal".to_owned());
     }
     let first = Zeroizing::new(
-        rpassword::prompt_password("New secret: ")
+        rpassword::prompt_password(format!("New {name}: "))
             .map_err(|_| "could not read the secret from the masked prompt".to_owned())?,
     );
     let confirmation = Zeroizing::new(
-        rpassword::prompt_password("Confirm secret: ")
+        rpassword::prompt_password(format!("Confirm {name}: "))
             .map_err(|_| "could not read the secret from the masked prompt".to_owned())?,
     );
     if *first != *confirmation {
@@ -3393,6 +3541,84 @@ mod mcp_scope_tests {
         }
         assert_eq!(scope(&["--all", "--read-only"]), None);
         assert_eq!(scope(&["--all", "--tools", "a"]), None);
+    }
+}
+
+#[cfg(test)]
+mod submission_detail_tests {
+    use super::{literal_custom_fields, submission_digest, totp_parameters};
+    use palladin_cli::args::{Cli, Commands, SubmitCommand, SubmitSecretArgs};
+    use palladin_runtime::{SubmissionRequest, SubmissionRequestTarget};
+
+    fn secret_args(extra: &[&str]) -> SubmitSecretArgs {
+        let base = [
+            "palladin",
+            "submit",
+            "new",
+            "--type",
+            "key",
+            "--label",
+            "x",
+            "--generate",
+        ];
+        let cli = <Cli as clap::Parser>::try_parse_from(base.iter().chain(extra)).expect("submit");
+        match cli.command {
+            Commands::Submit {
+                command: SubmitCommand::New(args),
+            } => args.secret,
+            _ => panic!("submit new"),
+        }
+    }
+
+    #[test]
+    fn literal_fields_need_a_name_and_a_value() {
+        assert!(matches!(
+            literal_custom_fields(&secret_args(&["--field", "Query=a=b"])).as_deref(),
+            Ok([field]) if field.label == "Query"
+        ));
+        for field in ["Port", "=8291", "Port=", "\u{1b}[2J=1"] {
+            assert!(literal_custom_fields(&secret_args(&["--field", field])).is_err());
+        }
+        assert!(literal_custom_fields(&secret_args(&["--secret-field", " "])).is_err());
+    }
+
+    #[test]
+    fn totp_accepts_a_uri_or_a_key_within_the_contract() {
+        assert!(totp_parameters("mzxw 6ytb").is_ok());
+        assert!(totp_parameters("otpauth://totp/A:b?secret=MZXW6YTB&digits=8").is_ok());
+        for source in [
+            "not a key!",
+            "otpauth://hotp/A?secret=MZXW6YTB",
+            "otpauth://totp/A?secret=MZXW6YTB&digits=7",
+            "otpauth://totp/A?secret=MZXW6YTB&period=5",
+        ] {
+            assert!(totp_parameters(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn authorization_digest_covers_every_detail() {
+        let request = SubmissionRequest {
+            target: SubmissionRequestTarget::New {
+                suggested_vault_id: None,
+            },
+            entry_type: None,
+            label: Some("x"),
+            url: None,
+            username: None,
+        };
+        let digests: std::collections::HashSet<_> = [
+            &[][..],
+            &["--description", "a"],
+            &["--notes", "a"],
+            &["--field", "a=b"],
+            &["--secret-field", "a"],
+            &["--totp-field", "a"],
+        ]
+        .iter()
+        .map(|extra| submission_digest(&request, &secret_args(extra)))
+        .collect();
+        assert_eq!(digests.len(), 6);
     }
 }
 

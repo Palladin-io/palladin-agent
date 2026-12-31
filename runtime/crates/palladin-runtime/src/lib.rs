@@ -29,7 +29,8 @@ pub use mcp::{
 };
 pub use mcp_audit::McpAuditReport;
 pub use submission::{
-    ReTrustedApproverKey, RewrapOutcome, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
+    ReTrustedApproverKey, RewrapOutcome, SubmissionCustomField, SubmissionCustomValue,
+    SubmissionDetails, SubmissionHint, SubmissionNotSaved, SubmissionRequest,
     SubmissionRequestTarget, SubmissionResult, SubmissionSaved, SubmissionSecret,
     SubmissionStatusItem,
 };

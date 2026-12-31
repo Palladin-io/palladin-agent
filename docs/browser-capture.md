@@ -15,7 +15,7 @@ The plan contains routing metadata only. Do not put field values into it. Suppor
 
 For an update, use `submit update --type credential --vault <vault-uuid> --entry <entry-uuid> --from-browser <plan>`. Omit fields to preserve them. The runtime retains active-grant and revision checks. The panel must review all proposed fields before encrypting the replacement and retaining existing field policies. No deletion operation is exposed. An explicitly captured empty string clears only fields allowed by the v2 schema.
 
-Only `--label` and `--description` are agent-supplied literal entry values. `--username`, `--url`, `--generate`, `--from-prompt`, and password-generation options conflict with `--from-browser`. Prompt and generation flows retain their existing v1 semantics. Capture never bypasses a protected prompt.
+Only `--label` and `--description` are agent-supplied literal entry values. `--username`, `--url`, `--generate`, `--from-prompt`, and password-generation options conflict with `--from-browser`. The other field options (`--notes`, `--field`, `--secret-field`, `--totp-field`) conflict with it too. Capture never bypasses a protected prompt.
 
 Builtin capture IDs are `username`, `password` for Credential; `value` for Key; and `url`, `notes` for both. Other entry types fail closed.
 

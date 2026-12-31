@@ -1605,7 +1605,14 @@ mod tests {
     #[test]
     fn every_entry_type_of_the_crypto_core_is_handled() {
         for entry_type in palladin_crypto::vault_plaintext::ENTRY_TYPES {
-            assert!(super::is_known_entry_type(entry_type), "{entry_type}");
+            // A bank account is never discoverable or granted to an Agent on its own,
+            // so it stays an unsupported type that is refused before any request.
+            let handled = entry_type != "bankAccount";
+            assert_eq!(
+                super::is_known_entry_type(entry_type),
+                handled,
+                "{entry_type}"
+            );
         }
     }
 
