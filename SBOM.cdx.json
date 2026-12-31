@@ -10075,11 +10075,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zbus_macros@6.9.0",
+      "bom-ref": "pkg:cargo/zbus_macros@6.11.1",
       "type": "library",
       "name": "zbus_macros",
-      "version": "6.9.0",
-      "purl": "pkg:cargo/zbus_macros@6.9.0",
+      "version": "6.11.1",
+      "purl": "pkg:cargo/zbus_macros@6.11.1",
       "licenses": [
         {
           "expression": "MIT"
@@ -10099,11 +10099,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zbus_utils@6.2.0",
+      "bom-ref": "pkg:cargo/zbus_utils@6.2.2",
       "type": "library",
       "name": "zbus_utils",
-      "version": "6.2.0",
-      "purl": "pkg:cargo/zbus_utils@6.2.0",
+      "version": "6.2.2",
+      "purl": "pkg:cargo/zbus_utils@6.2.2",
       "licenses": [
         {
           "expression": "MIT"
@@ -10123,11 +10123,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zbus@6.9.0",
+      "bom-ref": "pkg:cargo/zbus@6.11.1",
       "type": "library",
       "name": "zbus",
-      "version": "6.9.0",
-      "purl": "pkg:cargo/zbus@6.9.0",
+      "version": "6.11.1",
+      "purl": "pkg:cargo/zbus@6.11.1",
       "licenses": [
         {
           "expression": "MIT"
@@ -10415,11 +10415,11 @@
       ]
     },
     {
-      "bom-ref": "pkg:cargo/zocket@0.2.2",
+      "bom-ref": "pkg:cargo/zocket@0.3.0",
       "type": "library",
       "name": "zocket",
-      "version": "0.2.2",
-      "purl": "pkg:cargo/zocket@0.2.2",
+      "version": "0.3.0",
+      "purl": "pkg:cargo/zocket@0.3.0",
       "licenses": [
         {
           "expression": "MIT"
@@ -10444,6 +10444,30 @@
       "name": "zruntime",
       "version": "0.2.5",
       "purl": "pkg:cargo/zruntime@0.2.5",
+      "licenses": [
+        {
+          "expression": "MIT"
+        }
+      ],
+      "externalReferences": [
+        {
+          "type": "vcs",
+          "url": "https://github.com/z-galaxy/zruntime"
+        }
+      ],
+      "properties": [
+        {
+          "name": "palladin:cargo-source",
+          "value": "registry+https://github.com/rust-lang/crates.io-index"
+        }
+      ]
+    },
+    {
+      "bom-ref": "pkg:cargo/zruntime@0.3.1",
+      "type": "library",
+      "name": "zruntime",
+      "version": "0.3.1",
+      "purl": "pkg:cargo/zruntime@0.3.1",
       "licenses": [
         {
           "expression": "MIT"

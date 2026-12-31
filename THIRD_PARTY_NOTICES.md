@@ -209,13 +209,14 @@ artifact-specific SPDX SBOM for every published native package.
 - [uds_windows 1.2.1](https://github.com/haraldh/rust_uds_windows)
 - [want 0.3.1](https://github.com/seanmonstar/want)
 - [winnow 1.0.4](https://github.com/winnow-rs/winnow)
-- [zbus_macros 6.9.0](https://github.com/z-galaxy/zbus/)
-- [zbus_utils 6.2.0](https://github.com/z-galaxy/zbus/)
-- [zbus 6.9.0](https://github.com/z-galaxy/zbus/)
+- [zbus_macros 6.11.1](https://github.com/z-galaxy/zbus/)
+- [zbus_utils 6.2.2](https://github.com/z-galaxy/zbus/)
+- [zbus 6.11.1](https://github.com/z-galaxy/zbus/)
 - [zcheapstr 1.4.0](https://github.com/z-galaxy/zcheapstr/)
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
-- [zocket 0.2.2](https://github.com/z-galaxy/zocket)
+- [zocket 0.3.0](https://github.com/z-galaxy/zocket)
 - [zruntime 0.2.5](https://github.com/z-galaxy/zruntime)
+- [zruntime 0.3.1](https://github.com/z-galaxy/zruntime)
 
 ## MIT OR Apache-2.0
 
