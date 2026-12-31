@@ -2709,8 +2709,8 @@ async fn detailed_submission_keeps_every_field_and_any_address() {
     let opened = open_extended_body(&request_body(&requests[1]), true);
     assert_eq!(opened.description.as_deref(), Some("Router in the studio"));
     let content = opened.content;
-    assert_eq!(content.url.unwrap().expose_secret(), "192.0.2.1:8291");
-    assert_eq!(content.notes.unwrap().expose_secret(), "Fallback on ether5");
+    assert!(content.url.unwrap().expose_secret() == "192.0.2.1:8291");
+    assert!(content.notes.unwrap().expose_secret() == "Fallback on ether5");
     assert!(content.password.unwrap().expose_secret() == "synthetic-password");
     let fields: Vec<_> = content
         .custom_fields
@@ -2756,10 +2756,7 @@ async fn an_address_that_is_not_https_is_saved_without_other_details() {
     assert!(result.outcome.is_ok());
     let requests = requests.lock().unwrap();
     let opened = open_extended_body(&request_body(&requests[1]), true);
-    assert_eq!(
-        opened.content.url.unwrap().expose_secret(),
-        "vnc://192.0.2.1"
-    );
+    assert!(opened.content.url.unwrap().expose_secret() == "vnc://192.0.2.1");
 }
 
 #[tokio::test]
