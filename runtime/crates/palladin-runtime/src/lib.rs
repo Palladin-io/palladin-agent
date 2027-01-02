@@ -131,11 +131,19 @@ const MAX_DISCOVERY_SYNC_PAGES: usize = 1_000;
 const MAX_SYNC_STATE_CHANGED_ATTEMPTS: usize = 3;
 const SYNC_STATE_CHANGED_BACKOFF_MS: u64 = 50;
 
-fn update_registered_agent_id(config: &mut PublicProfileConfig, agent_id: &str) {
-    if config.agent_id.as_deref() != Some(agent_id) {
-        config.vault_trust_anchors.clear();
+/// The backend is the party the pinned Vault and approver keys constrain, so an Agent ID it
+/// reports must never reset them. A profile without pins has no trust to lose and follows it.
+fn ensure_pins_survive_registered_agent_id(
+    config: &PublicProfileConfig,
+    agent_id: &str,
+) -> Result<(), RuntimeError> {
+    let pinned = !config.vault_trust_anchors.is_empty() || config.approver_trust_anchor.is_some();
+    match config.agent_id.as_deref() {
+        Some(registered) if pinned && registered != agent_id => {
+            Err(RuntimeError::AgentIdentityChanged)
+        }
+        _ => Ok(()),
     }
-    config.agent_id = Some(agent_id.to_owned());
 }
 
 pub use palladin_exec::{ExecError, ExecResult, OperatorOutput};
@@ -2246,6 +2254,16 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             }
             AgentRegistrationResult::Unreachable { .. } => None,
         };
+        if let (Some(existing), Some(agent_id)) = (&existing_config, &agent_id)
+            && let Err(error) = ensure_pins_survive_registered_agent_id(existing, agent_id)
+        {
+            self.cleanup_unused_new_organization(
+                &state,
+                &organization_credential_id,
+                created_organization,
+            )?;
+            return Err(error);
+        }
 
         let should_save = agent_id.is_some() || existing_config.is_none();
         if should_save {
@@ -2464,7 +2482,8 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         | AgentRegistrationResult::Active { agent_id, .. }
         | AgentRegistrationResult::Deactivated { agent_id } = &registration
         {
-            update_registered_agent_id(&mut config, agent_id);
+            ensure_pins_survive_registered_agent_id(&config, agent_id)?;
+            config.agent_id = Some(agent_id.clone());
             config.agent_active = matches!(&registration, AgentRegistrationResult::Active { .. });
             config.encryption_public_key = Some(STANDARD.encode(encryption.current().public_key()));
             config.signing_public_key = Some(STANDARD.encode(signing_public_key));
@@ -7313,6 +7332,10 @@ pub enum RuntimeError {
     EncryptionKeyMismatch,
     #[error("the Palladin API reported a different Agent signing key; the profile was not changed")]
     SigningKeyMismatch,
+    #[error(
+        "the Palladin API reported a different Agent ID for this profile; the profile and its pinned Vault and approver keys were not changed. If this Agent was removed and has to enroll again, run `palladin --id <profile> disconnect --purge --confirm` and then `palladin --id <profile> connect`"
+    )]
+    AgentIdentityChanged,
     #[error("signed runtime release manifest is not configured; no identity was opened")]
     VersionPolicyNotConfigured,
     #[error("signed runtime release manifest is unavailable; no identity was opened")]
@@ -9403,10 +9426,25 @@ mod tests {
         recipient: &AgentEncryptionKeys,
         discovery: &serde_json::Value,
     ) -> (VaultManifestV2, Vec<(u16, String)>) {
+        discovery_sync_responses_for(
+            &recipient.current().recipient_public_key(),
+            TEST_AGENT_ID,
+            None,
+            4,
+            discovery,
+        )
+    }
+
+    /// The same responses from public Agent keys only, for a chosen Agent ID and Vault signing key.
+    fn discovery_sync_responses_for(
+        recipient: &palladin_crypto::RecipientPublicKey,
+        agent_id: &str,
+        agent_signing_public_key: Option<&[u8; 32]>,
+        vault_signing_seed: u8,
+        discovery: &serde_json::Value,
+    ) -> (VaultManifestV2, Vec<(u16, String)>) {
         let vdk = SecretBox::new(Box::new([0x42; 32]));
-        let fingerprint = recipient
-            .current()
-            .fingerprint(RecipientKeyKind::AgentEncryption);
+        let fingerprint = recipient.fingerprint(RecipientKeyKind::AgentEncryption);
         let vault_scope = |entry_id: Option<&str>, agent_id: Option<&str>| EnvelopeScope {
             organization_id: test_uuid(TEST_ORGANIZATION_ID),
             vault_id: test_uuid(TEST_VAULT_ID),
@@ -9417,9 +9455,9 @@ mod tests {
         };
         let wrapped = WrapperContext {
             protocol_version: 2,
-            wrapper_suite_id: recipient.current().suite_id().to_owned(),
+            wrapper_suite_id: recipient.suite_id().to_owned(),
             purpose: WrapperPurpose::AgentVdk,
-            scope: vault_scope(None, Some(TEST_AGENT_ID)),
+            scope: vault_scope(None, Some(agent_id)),
             resource_revision: 1,
             wrapped_key_version: 1,
             member_key_generation: None,
@@ -9428,7 +9466,7 @@ mod tests {
             recipient_fingerprint: fingerprint,
             parent_descriptor_hash: None,
         }
-        .seal(&vdk, &recipient.current().recipient_public_key())
+        .seal(&vdk, recipient)
         .expect("wrapped VDK");
 
         let (_, mut manifests) = signed_manifest_fixture();
@@ -9438,9 +9476,19 @@ mod tests {
         digest.update(2_u16.to_be_bytes());
         digest.update(wrapped.as_bytes());
         manifest.agent_wrapped_vdk_digest = URL_SAFE_NO_PAD.encode(digest.finalize());
-        manifest.wrapper_suite_id = recipient.current().suite_id().to_owned();
+        manifest.wrapper_suite_id = recipient.suite_id().to_owned();
         manifest.agent_x25519_fingerprint = URL_SAFE_NO_PAD.encode(fingerprint);
-        sign_manifest(&mut manifest, &SigningKey::from_bytes(&[4; 32]));
+        manifest.agent_id = agent_id.to_owned();
+        if let Some(public_key) = agent_signing_public_key {
+            manifest.agent_ed25519_fingerprint =
+                Some(URL_SAFE_NO_PAD.encode(key_fingerprint(2, public_key).expect("fingerprint")));
+        }
+        let vault_signing = SigningKey::from_bytes(&[vault_signing_seed; 32]);
+        let vault_signing_public_key = vault_signing.verifying_key().to_bytes();
+        manifest.vault_signing_public_key = URL_SAFE_NO_PAD.encode(vault_signing_public_key);
+        manifest.vault_signing_key_fingerprint = URL_SAFE_NO_PAD
+            .encode(key_fingerprint(3, &vault_signing_public_key).expect("fingerprint"));
+        sign_manifest(&mut manifest, &vault_signing);
 
         let descriptor = EnvelopeDescriptor {
             protocol_version: 2,
@@ -9472,14 +9520,14 @@ mod tests {
                 "manifest": &manifest,
                 "envelope": {
                     "protocolVersion": 2, "organizationId": TEST_ORGANIZATION_ID,
-                    "vaultId": TEST_VAULT_ID, "agentId": TEST_AGENT_ID, "vdkVersion": 1,
+                    "vaultId": TEST_VAULT_ID, "agentId": agent_id, "vdkVersion": 1,
                     "manifestRevision": &manifest.manifest_revision,
                     "manifestSignature": &manifest.signature,
                     "wrappedVdk": {
                         "descriptor": {
                             "protocolVersion": 2, "wrapperSuiteId": &manifest.wrapper_suite_id,
                             "purpose": AGENT_DISCOVERY_VDK_WRAPPER_PURPOSE,
-                            "scope": scope(None, Some(TEST_AGENT_ID)), "resourceRevision": "1",
+                            "scope": scope(None, Some(agent_id)), "resourceRevision": "1",
                             "wrappedKeyVersion": 1, "memberKeyGeneration": null,
                             "recipientKeyKind": AGENT_ENCRYPTION_RECIPIENT_KEY_KIND,
                             "recipientKeyVersion": 1,
@@ -11539,43 +11587,188 @@ mod tests {
         }
     }
 
-    #[test]
-    fn registration_agent_id_change_invalidates_pairing_anchors() {
-        let mut config = PublicProfileConfig {
-            schema_version: PUBLIC_SCHEMA_VERSION,
-            identity_id: "11111111111111111111111111111111".to_owned(),
-            host: "https://example.test".to_owned(),
-            organization_credential_id: "22222222222222222222222222222222".to_owned(),
-            retired_organization_credential_ids: Vec::new(),
-            agent_id: Some("agent-current".to_owned()),
-            agent_active: true,
-            encryption_public_key: None,
-            previous_encryption_public_key: None,
-            registration_public_key: None,
-            signing_public_key: None,
-            vault_trust_anchors: vec![PublicVaultTrustAnchor {
-                organization_id: TEST_ORGANIZATION_ID.to_owned(),
-                vault_id: TEST_VAULT_ID.to_owned(),
-                agent_access_epoch: 1,
-                vault_signing_key_suite_id: None,
-                vault_signing_public_key: STANDARD.encode([1_u8; 32]),
-                vault_signing_key_fingerprint: STANDARD.encode([2_u8; 32]),
-                manifest_revision: "1".to_owned(),
-                manifest_signing_key_version: 1,
-                vdk_version: 1,
-            }],
-            discovery_cache: None,
-            approver_trust_anchor: None,
-            signing_key: None,
-            binding_signature: STANDARD.encode([0_u8; 64]),
+    #[derive(Default)]
+    struct RegistrationBackend {
+        agent_id: String,
+        vault_signing_seed: u8,
+        encryption_key: Option<palladin_crypto::RecipientPublicKey>,
+        signing_key: Option<[u8; 32]>,
+    }
+
+    /// A backend that knows only the public keys the Agent registers with.
+    async fn registration_backend(state: Arc<Mutex<RegistrationBackend>>) -> String {
+        fn header(request: &str, name: &str) -> Option<String> {
+            request.lines().find_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                key.eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_owned())
+            })
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let request = read_request(&mut stream).await;
+                let line = request.lines().next().unwrap_or_default();
+                let (status, body) = {
+                    let mut backend = state.lock().expect("backend");
+                    if line.starts_with("GET /api/agent/me ") {
+                        backend.encryption_key = Some(
+                            palladin_crypto::RecipientPublicKey::new(
+                                &header(&request, "X-Agent-Encryption-Key-Suite").expect("suite"),
+                                STANDARD
+                                    .decode(
+                                        header(&request, "X-Agent-Encryption-Key").expect("key"),
+                                    )
+                                    .expect("encryption key"),
+                            )
+                            .expect("recipient"),
+                        );
+                        backend.signing_key = Some(
+                            STANDARD
+                                .decode(header(&request, "X-Agent-Signing-Key").expect("key"))
+                                .expect("signing key")
+                                .try_into()
+                                .expect("Ed25519 key"),
+                        );
+                        let body = json!({
+                            "agentId": backend.agent_id, "name": null, "status": "active"
+                        });
+                        (200, body.to_string())
+                    } else {
+                        let discovery = json!({
+                            "schema": "palladin.agent-discovery.v1", "entryType": "credential",
+                            "agentLabel": "Example service", "capabilities": ["get"],
+                            "fields": [{"id": "credential.username", "value": "alice"}]
+                        });
+                        let (_, responses) = discovery_sync_responses_for(
+                            backend.encryption_key.as_ref().expect("registered key"),
+                            &backend.agent_id,
+                            backend.signing_key.as_ref(),
+                            backend.vault_signing_seed,
+                            &discovery,
+                        );
+                        let index = if line.contains("/vault-manifests") {
+                            0
+                        } else if line.contains("/discovery/sync/snapshot") {
+                            1
+                        } else {
+                            2
+                        };
+                        responses[index].clone()
+                    }
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nX-Palladin-Vault-Protocol: 2\r\nX-Palladin-Sync-Policy: 1\r\nContent-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.expect("write");
+            }
+        });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn backend_reported_agent_id_change_never_resets_pinned_trust() {
+        const REPLACEMENT_AGENT_ID: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+        let root = tempfile::tempdir().expect("root");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("private root");
+        }
+        let service = RuntimeService::new(
+            ProfileRepository::new(root.path().to_path_buf()).expect("repository"),
+            MemorySecretStore::default(),
+        );
+        let created = service.create_profile("default", None).expect("profile");
+        let backend = Arc::new(Mutex::new(RegistrationBackend {
+            agent_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned(),
+            vault_signing_seed: 4,
+            ..RegistrationBackend::default()
+        }));
+        let host = registration_backend(Arc::clone(&backend)).await;
+        let connection = OperationConnection::new().expect("connection");
+        let connect = || {
+            service.connect(
+                Some("default"),
+                OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
+                ApiHost::parse(&host).expect("host"),
+                None,
+                None,
+                "fixture-host",
+                &connection,
+            )
+        };
+        let open_session = || async {
+            service
+                .open_session(
+                    Some("default"),
+                    "fixture-host",
+                    &connection,
+                    OperationDescriptor::SearchEntries {
+                        surface: InvocationSurface::Cli,
+                        query: "service".to_owned(),
+                        cursor: None,
+                        page_size: None,
+                    },
+                )
+                .await
+                .expect("session")
+        };
+        let stored = || {
+            service
+                .repository
+                .load_config(&created.identity_id)
+                .expect("config")
         };
 
-        update_registered_agent_id(&mut config, "agent-current");
-        assert_eq!(config.vault_trust_anchors.len(), 1);
+        connect().await.expect("connect");
+        // Without pins there is no trust to lose, so re-enrollment needs no extra step.
+        backend.lock().expect("backend").agent_id = TEST_AGENT_ID.to_owned();
+        connect().await.expect("reconnect as a new Agent");
+        service
+            .status(Some("default"), "fixture-host", &connection)
+            .await
+            .expect("status");
+        assert_eq!(stored().agent_id.as_deref(), Some(TEST_AGENT_ID));
+        open_session()
+            .await
+            .search_entries("service", None, None)
+            .await
+            .expect("first sync");
+        let pinned = stored();
+        assert_eq!(pinned.vault_trust_anchors.len(), 1);
+        assert!(pinned.discovery_cache.is_some());
 
-        update_registered_agent_id(&mut config, "agent-replacement");
-        assert_eq!(config.agent_id.as_deref(), Some("agent-replacement"));
-        assert!(config.vault_trust_anchors.is_empty());
+        backend.lock().expect("backend").agent_id = REPLACEMENT_AGENT_ID.to_owned();
+        assert!(matches!(
+            service
+                .status(Some("default"), "fixture-host", &connection)
+                .await,
+            Err(RuntimeError::AgentIdentityChanged)
+        ));
+        assert!(matches!(
+            connect().await,
+            Err(RuntimeError::AgentIdentityChanged)
+        ));
+        assert_eq!(stored(), pinned);
+
+        backend.lock().expect("backend").vault_signing_seed = 0x66;
+        let substituted = open_session()
+            .await
+            .credential_options(
+                CredentialDeliveryRequest {
+                    reason: Some("synthetic reason"),
+                    ..request()
+                },
+                CredentialMethod::Get,
+            )
+            .await;
+        assert!(substituted.is_err());
+        assert_eq!(stored(), pinned);
     }
 
     fn grant_response(

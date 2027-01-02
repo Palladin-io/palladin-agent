@@ -35,6 +35,15 @@ signing key. Later manifests must preserve that pinned key and advance
 monotonically. Vaults do not sign introductions for other Vaults and there is no
 cross-Vault trust chain.
 
+The pins belong to the registered Agent of the signed local profile, and the
+backend cannot move them. When `status` or `connect` receives an Agent ID other
+than the registered one for a profile that holds a pinned Vault or approver key,
+the command fails, the profile is left unchanged, and every pin and the
+Discovery checkpoint are kept. To enroll such a profile again after its Agent
+was removed, the operator runs `palladin --id <profile> disconnect --purge --confirm`,
+a CLI-only command with no MCP path, and connects it again. A profile without
+pins follows the reported Agent ID as before.
+
 The Discovery index is serialized without credential plaintext, encrypted to
 the Agent's X25519 identity, and written atomically. Its digest and sequence are
 bound into the signed profile plus the protected secure-store checkpoint, so a
