@@ -128,7 +128,7 @@ artifact-specific SPDX SBOM for every published native package.
 ## BSD-3-Clause
 
 - [bindgen 0.73.2](https://github.com/rust-lang/rust-bindgen)
-- [curve25519-dalek 4.1.3](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
+- [curve25519-dalek 4.1.4](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
 - [ed25519-dalek 2.2.0](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
 - [subtle 2.6.1](https://github.com/dalek-cryptography/subtle)
 - [x25519-dalek 2.0.1](https://github.com/dalek-cryptography/curve25519-dalek/tree/main/x25519-dalek)
@@ -209,9 +209,9 @@ artifact-specific SPDX SBOM for every published native package.
 - [uds_windows 1.2.1](https://github.com/haraldh/rust_uds_windows)
 - [want 0.3.1](https://github.com/seanmonstar/want)
 - [winnow 1.0.4](https://github.com/winnow-rs/winnow)
-- [zbus_macros 6.11.1](https://github.com/z-galaxy/zbus/)
-- [zbus_utils 6.2.2](https://github.com/z-galaxy/zbus/)
-- [zbus 6.11.1](https://github.com/z-galaxy/zbus/)
+- [zbus_macros 6.12.0](https://github.com/z-galaxy/zbus/)
+- [zbus_utils 6.3.0](https://github.com/z-galaxy/zbus/)
+- [zbus 6.12.0](https://github.com/z-galaxy/zbus/)
 - [zcheapstr 1.4.0](https://github.com/z-galaxy/zcheapstr/)
 - [zmij 1.0.23](https://github.com/dtolnay/zmij)
 - [zocket 0.3.0](https://github.com/z-galaxy/zocket)

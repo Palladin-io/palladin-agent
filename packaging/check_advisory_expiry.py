@@ -11,8 +11,6 @@ MCP_EXPIRES_ON = date(2026, 11, 25)
 MCP_TEMPORARY_IDS = {"RUSTSEC-2026-0457", "RUSTSEC-2026-0462"}
 CHRONO_EXPIRES_ON = date(2027, 1, 1)
 CHRONO_TEMPORARY_IDS = {"RUSTSEC-2026-0543"}
-DALEK_EXPIRES_ON = date(2027, 1, 1)
-DALEK_TEMPORARY_IDS = {"RUSTSEC-2026-0620"}
 LIBCRUX_EXPIRES_ON = date(2027, 3, 31)
 LIBCRUX_TEMPORARY_IDS = {"RUSTSEC-2026-0173"}
 
@@ -27,8 +25,6 @@ def expired_ignores(policy, today):
         expired |= ignored & MCP_TEMPORARY_IDS
     if today >= CHRONO_EXPIRES_ON:
         expired |= ignored & CHRONO_TEMPORARY_IDS
-    if today >= DALEK_EXPIRES_ON:
-        expired |= ignored & DALEK_TEMPORARY_IDS
     if today >= LIBCRUX_EXPIRES_ON:
         expired |= ignored & LIBCRUX_TEMPORARY_IDS
     return sorted(expired)
