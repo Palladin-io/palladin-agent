@@ -602,7 +602,10 @@ fn frozen_exit_codes_cover_usage_environment_retry_and_permission_classes() {
 
 #[test]
 fn script_method_not_allowed_is_a_stable_content_free_cli_denial() {
-    let access = CredentialAccess::MethodNotAllowed;
+    let access = CredentialAccess::MethodNotAllowed {
+        grant_id: None,
+        approved_methods: None,
+    };
     assert_eq!(exit_code_for_access(&access), 77);
     let message = access_message(&access, CredentialMethod::Exec).expect("denial message");
     assert_eq!(

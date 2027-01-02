@@ -2614,12 +2614,21 @@ fn inject_failure(error: &InjectServiceError) -> ToolOutcome {
 fn access_name(access: &CredentialAccess) -> &'static str {
     match access {
         CredentialAccess::Granted { .. } => "granted",
-        CredentialAccess::Pending { .. } => "pending",
+        CredentialAccess::Pending {
+            upgrades_grant_id: None,
+            ..
+        } => "pending",
+        CredentialAccess::Pending {
+            upgrades_grant_id: Some(_),
+            ..
+        } => "upgrade-pending",
         CredentialAccess::Denied => "denied",
+        CredentialAccess::UpgradeDenied { .. } => "upgrade-denied",
         CredentialAccess::Revoked => "revoked",
         CredentialAccess::Expired => "expired",
         CredentialAccess::Consumed => "consumed",
-        CredentialAccess::MethodNotAllowed => "method-not-allowed",
+        CredentialAccess::MethodNotAllowed { .. } => "method-not-allowed",
+        CredentialAccess::FullGrantMethodNotAllowed { .. } => "full-grant-method-not-allowed",
         CredentialAccess::ScriptExecOnly => "script-exec-only",
         CredentialAccess::InjectOnly => "inject-only",
         CredentialAccess::Unavailable => "unavailable",

@@ -506,13 +506,17 @@ fn access(name: &str) -> CredentialAccess {
             created: None,
             poll_interval_ms: None,
             max_wait_ms: None,
+            upgrades_grant_id: None,
         },
         "unavailable" => CredentialAccess::Unavailable,
         "denied" => CredentialAccess::Denied,
         "revoked" => CredentialAccess::Revoked,
         "expired" => CredentialAccess::Expired,
         "consumed" => CredentialAccess::Consumed,
-        "method-not-allowed" => CredentialAccess::MethodNotAllowed,
+        "method-not-allowed" => CredentialAccess::MethodNotAllowed {
+            grant_id: None,
+            approved_methods: None,
+        },
         "script-exec-only" => CredentialAccess::ScriptExecOnly,
         "blocked" => CredentialAccess::Blocked,
         _ => panic!("unknown fixture access state"),
@@ -525,6 +529,7 @@ fn pending(id: &str) -> CredentialAccess {
         created: None,
         poll_interval_ms: None,
         max_wait_ms: None,
+        upgrades_grant_id: None,
     }
 }
 
@@ -532,11 +537,12 @@ const fn access_name(access: &CredentialAccess) -> &'static str {
     match access {
         CredentialAccess::Granted { .. } => "granted",
         CredentialAccess::Pending { .. } => "pending",
-        CredentialAccess::Denied => "denied",
+        CredentialAccess::Denied | CredentialAccess::UpgradeDenied { .. } => "denied",
         CredentialAccess::Revoked => "revoked",
         CredentialAccess::Expired => "expired",
         CredentialAccess::Consumed => "consumed",
-        CredentialAccess::MethodNotAllowed => "method-not-allowed",
+        CredentialAccess::MethodNotAllowed { .. }
+        | CredentialAccess::FullGrantMethodNotAllowed { .. } => "method-not-allowed",
         CredentialAccess::ScriptExecOnly => "script-exec-only",
         CredentialAccess::InjectOnly => "inject-only",
         CredentialAccess::Unavailable => "unavailable",

@@ -583,6 +583,52 @@ impl McpAccess {
             .is_ok_and(|access| mcp_objects::scope_includes(&self.grant_scope, name, access))
     }
 
+    /// Whether the grant already allows everything a request for `requested` asks for. A tool
+    /// without a member's classification counts as unknown, so a read-only grant never includes
+    /// it and the request goes to the members.
+    pub(super) fn includes_scope(&self, requested: &Value) -> bool {
+        let current = self.grant_scope["kind"].as_str();
+        match requested["kind"].as_str() {
+            Some("selected") => requested["tools"].as_array().is_some_and(|tools| {
+                !tools.is_empty()
+                    && tools.iter().all(|tool| {
+                        tool.as_str().is_some_and(|name| {
+                            let access =
+                                self.classification(name).unwrap_or(McpToolAccess::Unknown);
+                            mcp_objects::scope_includes(&self.grant_scope, name, access)
+                        })
+                    })
+            }),
+            Some("readOnly") => matches!(current, Some("readOnly" | "readWrite" | "all")),
+            Some("readWrite") => matches!(current, Some("readWrite" | "all")),
+            Some("all") => current == Some("all"),
+            _ => false,
+        }
+    }
+
+    pub(super) fn scope_label(&self) -> String {
+        let scope = &self.grant_scope;
+        match scope["kind"].as_str() {
+            Some("readOnly") => "Read only".to_owned(),
+            Some("readWrite") => "Read & write".to_owned(),
+            Some("all") => "All tools".to_owned(),
+            Some("selected") => {
+                let tools = scope["tools"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>();
+                let shown = tools.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+                match tools.len().saturating_sub(3) {
+                    0 => format!("Selected tools: {shown}"),
+                    more => format!("Selected tools: {shown} +{more}"),
+                }
+            }
+            _ => "Unknown scope".to_owned(),
+        }
+    }
+
     fn classification(&self, tool: &str) -> Option<McpToolAccess> {
         self.policy.as_value()["classifications"]
             .as_array()

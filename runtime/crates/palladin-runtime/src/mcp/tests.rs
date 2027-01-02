@@ -18,7 +18,7 @@ use palladin_api::CredentialAccess;
 use palladin_core::public_store::{
     HYBRID_PROFILE_SCHEMA_VERSION, PublicAgentEntry, PublicProfileConfig, PublicSigningKey,
 };
-use palladin_credential::wait::WaitOptions;
+use palladin_credential::wait::{MIN_POLL_MS, WaitOptions};
 use palladin_mcp_fake::{Era, FakeUpstream, Reply, tool, tool_result};
 use palladin_mcp_upstream::Network;
 use palladin_platform::secure_store::{OperationAuthorization, OperationScope};
@@ -29,8 +29,8 @@ use self::fake_palladin::{
     FakePalladin, LABEL, agent_signing, open_access_reason, open_call_details, policy, token_state,
 };
 use super::{
-    McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpFailure, McpServers,
-    McpToolsOutcome,
+    McpAccessDecision, McpAccessRequest, McpCallOutcome, McpCallRequest, McpCurrentAccess,
+    McpFailure, McpServers, McpToolsOutcome,
 };
 use crate::discovery::LocalDiscoveryIndex;
 use crate::{RuntimeError, RuntimeOperation, RuntimeSession};
@@ -210,6 +210,15 @@ async fn request_access(
     scope: Value,
     reason: &str,
 ) -> Result<McpAccessDecision, RuntimeError> {
+    request_access_waiting(palladin, scope, reason, 0).await
+}
+
+async fn request_access_waiting(
+    palladin: &FakePalladin,
+    scope: Value,
+    reason: &str,
+    wait_ms: u64,
+) -> Result<McpAccessDecision, RuntimeError> {
     session(palladin, Network::public(), RuntimeOperation::McpRequest)
         .request_mcp_access(
             McpAccessRequest {
@@ -218,7 +227,8 @@ async fn request_access(
                 scope: &scope,
                 reason,
                 wait: WaitOptions {
-                    wait_ms: Some(0),
+                    wait_ms: Some(wait_ms),
+                    poll_ms: Some(MIN_POLL_MS),
                     ..WaitOptions::default()
                 },
             },
@@ -228,9 +238,130 @@ async fn request_access(
         .await
 }
 
+/// The Agent has no active grant for the server yet.
+fn without_access(palladin: &FakePalladin) {
+    palladin.served().overrides.push((
+        "/access",
+        Reply::json(403, &json!({ "code": "not-granted" })),
+    ));
+}
+
+fn current(palladin: &FakePalladin, scope: &str) -> McpCurrentAccess {
+    McpCurrentAccess {
+        grant_id: palladin.served().grant.to_string(),
+        scope: scope.to_owned(),
+    }
+}
+
+const UPGRADE_REQUEST: &str = "5a5e0000-0000-4000-8000-0000000000ee";
+
+fn upgrade_answer(palladin: &FakePalladin, status: &str) -> Reply {
+    Reply::json(
+        200,
+        &json!({
+            "grantId": UPGRADE_REQUEST,
+            "status": status,
+            "requestType": "upgradeRequest",
+            "upgradesGrantId": palladin.served().grant.to_string(),
+        }),
+    )
+}
+
+#[tokio::test]
+async fn a_request_that_the_current_access_includes_is_not_sent() {
+    let palladin = FakePalladin::start().await;
+    palladin.served().grant_scope = json!({ "kind": "readWrite" });
+    palladin.served().policy = policy(json!([{ "tool": "query", "access": "read" }]));
+    for scope in [
+        json!({ "kind": "readOnly" }),
+        json!({ "kind": "readWrite" }),
+        json!({ "kind": "selected", "tools": ["query"] }),
+    ] {
+        let decision = request_access(&palladin, scope, "why").await;
+        assert_eq!(
+            decision.expect("decision"),
+            McpAccessDecision::Covered {
+                current: current(&palladin, "Read & write")
+            }
+        );
+    }
+    palladin.served().full = true;
+    let decision = request_access(&palladin, json!({ "kind": "all" }), "why").await;
+    assert_eq!(
+        decision.expect("decision"),
+        McpAccessDecision::Covered {
+            current: current(&palladin, "All tools")
+        }
+    );
+    assert!(palladin.received("/request-access").is_empty());
+}
+
+#[tokio::test]
+async fn a_wider_request_names_the_current_grant_and_keeps_it() {
+    for status in ["pending", "denied"] {
+        let palladin = FakePalladin::start().await;
+        palladin.served().grant_scope = json!({ "kind": "readOnly" });
+        let answer = upgrade_answer(&palladin, status);
+        palladin
+            .served()
+            .overrides
+            .push(("/request-access", answer));
+        let scope = json!({ "kind": "selected", "tools": ["query"] });
+        let received = request_access(&palladin, scope, "why").await;
+        let (request_id, current_access) =
+            (UPGRADE_REQUEST.to_owned(), current(&palladin, "Read only"));
+        let expected = if status == "pending" {
+            McpAccessDecision::UpgradePending {
+                request_id,
+                current: current_access,
+            }
+        } else {
+            McpAccessDecision::UpgradeDenied {
+                request_id,
+                current: current_access,
+            }
+        };
+        assert_eq!(received.expect("decision"), expected);
+        let requests = palladin.received("/request-access");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].body["upgradesGrantId"],
+            palladin.served().grant.to_string()
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_approved_upgrade_reports_the_widened_scope() {
+    let palladin = FakePalladin::start().await;
+    palladin.served().grant_scope = json!({ "kind": "readOnly" });
+    let before = palladin.access_reply();
+    let answer = upgrade_answer(&palladin, "pending");
+    let decided = Reply::json(
+        200,
+        &json!({ "grantId": UPGRADE_REQUEST, "status": "superseded" }),
+    );
+    {
+        let mut served = palladin.served();
+        served.overrides.push(("/access", before));
+        served.overrides.push(("/request-access", answer));
+        served.overrides.push(("/status", decided));
+        served.grant_scope = json!({ "kind": "readWrite" });
+    }
+    let decision = request_access_waiting(&palladin, json!({ "kind": "readWrite" }), "why", 6_000);
+    assert_eq!(
+        decision.await.expect("decision"),
+        McpAccessDecision::Widened {
+            current: current(&palladin, "Read & write"),
+            includes_request: true,
+        }
+    );
+}
+
 #[tokio::test]
 async fn an_access_request_shows_the_tools_to_members_only() {
     let palladin = FakePalladin::start().await;
+    without_access(&palladin);
     let scope = json!({ "kind": "selected", "tools": ["insight-list", "query-run"] });
     let decision = request_access(&palladin, scope.clone(), " Weekly report ").await;
     assert!(matches!(
@@ -264,6 +395,7 @@ async fn an_access_request_reports_the_members_decision() {
         ),
     ] {
         let palladin = FakePalladin::start().await;
+        without_access(&palladin);
         let answer = json!({ "grantId": palladin.ids().grant.to_string(), "status": status });
         palladin
             .served()

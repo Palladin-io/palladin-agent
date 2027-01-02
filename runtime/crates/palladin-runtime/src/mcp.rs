@@ -28,7 +28,7 @@ use time::OffsetDateTime;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use self::access::release;
+use self::access::{McpTarget, release};
 pub use self::add::{McpAddOutcome, McpApiKey, McpServerProposal, mcp_server_host};
 use self::catalog::OfferedTool;
 pub use self::foreign::{MAX_FOREIGN_BYTES, PALLADIN_MARK};
@@ -56,7 +56,44 @@ pub struct McpAccessRequest<'a> {
 #[derive(Debug, Eq, PartialEq)]
 pub enum McpAccessDecision {
     Granted,
+    /// The current access already includes the requested scope; nothing was sent.
+    Covered {
+        current: McpCurrentAccess,
+    },
+    /// A member decided the request to widen `current.grant_id`. `current` is the access after
+    /// the decision, which may still not include everything requested.
+    Widened {
+        current: McpCurrentAccess,
+        includes_request: bool,
+    },
+    /// Awaiting a member's decision. The current access stays active meanwhile.
+    UpgradePending {
+        request_id: String,
+        current: McpCurrentAccess,
+    },
+    /// A member refused to widen the current access, which stays active.
+    UpgradeDenied {
+        request_id: String,
+        current: McpCurrentAccess,
+    },
     NotGranted(CredentialAccess),
+}
+
+/// The active grant of this Agent for one MCP server and its opened scope.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpCurrentAccess {
+    pub grant_id: String,
+    /// `Read only`, `Read & write`, `All tools` or the selected tool names.
+    pub scope: String,
+}
+
+impl McpCurrentAccess {
+    fn of(access: &access::McpAccess) -> Self {
+        Self {
+            grant_id: access.grant_id.clone(),
+            scope: access.scope_label(),
+        }
+    }
 }
 
 pub struct McpCallRequest<'a> {
@@ -225,7 +262,8 @@ impl From<ApiError> for Stop {
 
 impl RuntimeSession<'_> {
     /// Asks the members for access and waits for their decision. Palladin sees that this Agent
-    /// asks for this Entry, not which tools it wants.
+    /// asks for this Entry, not which tools it wants. With an active grant that does not include
+    /// the requested scope, the request asks to widen that grant, which keeps working meanwhile.
     pub async fn request_mcp_access<H>(
         &self,
         request: McpAccessRequest<'_>,
@@ -238,13 +276,44 @@ impl RuntimeSession<'_> {
         self.begin_operation(RuntimeOperation::McpRequest)?;
         let operation = self.operation_cancellation(cancellation)?;
         let cancellation = operation.token();
-        let (vault_id, requested) = tokio::select! {
+        let sent = tokio::select! {
             biased;
             () = cancellation.cancelled() => {
                 self.ensure_authorized()?;
                 return Err(RuntimeError::WaitCancelled);
             }
-            requested = self.send_mcp_access_request(&request) => requested?,
+            sent = async {
+                let target = self
+                    .resolve_mcp_target(request.server, request.vault)
+                    .await?;
+                // Sealing validates the request before anything is decided.
+                let reason = self.seal_mcp_access_request(&request, &target)?;
+                let current = self.current_mcp_grant(&target).await?;
+                if let Some(access) = &current
+                    && access.includes_scope(request.scope)
+                {
+                    return Ok(Err(McpCurrentAccess::of(access)));
+                }
+                let current = current.as_ref().map(McpCurrentAccess::of);
+                let vault_id = target.manifest.vault_id.clone();
+                let requested = self
+                    .api
+                    .request_mcp_access(
+                        &vault_id,
+                        &target.scope.entry_id.to_string(),
+                        &reason,
+                        current.as_ref().map(|current| current.grant_id.as_str()),
+                    )
+                    .await?;
+                Ok::<_, RuntimeError>(Ok((target, current, vault_id, requested)))
+            } => sent?,
+        };
+        let (target, current, vault_id, requested) = match sent {
+            Ok(sent) => sent,
+            Err(current) => {
+                self.ensure_authorized()?;
+                return Ok(McpAccessDecision::Covered { current });
+            }
         };
         let grant_id = requested.grant_id.clone();
         let hints = WaitHints {
@@ -267,40 +336,70 @@ impl RuntimeSession<'_> {
             WaitError::Cancelled => RuntimeError::WaitCancelled,
             WaitError::Poll(error) => RuntimeError::Api(error),
         })?;
-        self.ensure_authorized()?;
-        Ok(match access {
+        let decision = match (access, current) {
             // How the shared wait reports an active grant.
-            CredentialAccess::Unavailable => McpAccessDecision::Granted,
-            access => McpAccessDecision::NotGranted(access),
-        })
+            (CredentialAccess::Unavailable, None) => McpAccessDecision::Granted,
+            (CredentialAccess::Unavailable, Some(_)) => {
+                match self.current_mcp_grant(&target).await? {
+                    Some(access) => McpAccessDecision::Widened {
+                        includes_request: access.includes_scope(request.scope),
+                        current: McpCurrentAccess::of(&access),
+                    },
+                    None => McpAccessDecision::Granted,
+                }
+            }
+            (CredentialAccess::Pending { grant_id, .. }, Some(current)) => {
+                McpAccessDecision::UpgradePending {
+                    request_id: grant_id,
+                    current,
+                }
+            }
+            (CredentialAccess::Denied, Some(current)) => McpAccessDecision::UpgradeDenied {
+                request_id: grant_id,
+                current,
+            },
+            (access, _) => McpAccessDecision::NotGranted(access),
+        };
+        self.ensure_authorized()?;
+        Ok(decision)
     }
 
-    async fn send_mcp_access_request(
+    /// The active grant for the server with its opened scope, or `None` when this Agent has none
+    /// or its material cannot be opened; Palladin then answers the request as before.
+    async fn current_mcp_grant(
+        &self,
+        target: &McpTarget,
+    ) -> Result<Option<access::McpAccess>, RuntimeError> {
+        let opened = match self.fetch_mcp_access(target, true).await {
+            Ok(response) => self.open_mcp_material(target, response).await,
+            Err(stop) => Err(stop),
+        };
+        match opened {
+            Ok(opened) => Ok(opened.map(|(access, _)| access)),
+            Err(Stop::Runtime(error)) => Err(error),
+            Err(Stop::Failed(_) | Stop::Unauthorized) => Ok(None),
+        }
+    }
+
+    fn seal_mcp_access_request(
         &self,
         request: &McpAccessRequest<'_>,
-    ) -> Result<(String, palladin_api::GrantStatusResponse), RuntimeError> {
+        target: &McpTarget,
+    ) -> Result<palladin_crypto::EncryptedReasonEnvelope, RuntimeError> {
         let signing = self
             .profile_signing
             .as_ref()
             .filter(|signing| signing.hybrid().is_some())
             .ok_or(RuntimeError::SigningKeyUpgradeRequired)?;
-        let target = self
-            .resolve_mcp_target(request.server, request.vault)
-            .await?;
         let entry_id = target.scope.entry_id.to_string();
         let context = self.access_reason_context(&target.manifest, &entry_id, CALL_METHOD)?;
-        let reason = seal_mcp_access_reason(request.reason, request.scope, context, signing)
-            .map_err(|error| match error {
+        seal_mcp_access_reason(request.reason, request.scope, context, signing).map_err(|error| {
+            match error {
                 CryptoError::InvalidLength => RuntimeError::McpScopeTooLarge,
                 CryptoError::InvalidProfile => RuntimeError::InvalidMcpAccessRequest,
                 error => RuntimeError::Crypto(error),
-            })?;
-        let vault_id = target.manifest.vault_id;
-        let requested = self
-            .api
-            .request_mcp_access(&vault_id, &entry_id, &reason)
-            .await?;
-        Ok((vault_id, requested))
+            }
+        })
     }
 
     /// Calls one tool. The credential goes only to the server's configured origin; a call that

@@ -20,7 +20,7 @@ pub use types::{
     AgentVaultManifestItem, AgentVaultManifestsResponse, AgentVisibleField,
     BrowserPairingCredentialEnvelopeResponse, BrowserPairingStatusResponse, CredentialAccess,
     CredentialCiphertext, CredentialGrantType, CredentialMethod, EntrySearchItem,
-    EntrySearchResult, EnvelopeScopeContract, GetCredentialOptions, GrantStatus,
+    EntrySearchResult, EnvelopeScopeContract, GetCredentialOptions, GrantRequestType, GrantStatus,
     GrantStatusResponse, InjectDiscoveryBinding, ReportCredentialStaleInput,
     ScriptExecutionDiscovery, ScriptExecutionPackageResponse, ScriptExecutionVaultEntry,
     SignInAlternative, SignInMethod, SignInProviderEntry, StaleReasonCode,

@@ -222,7 +222,15 @@ Discovery label; `--vault <vaultId>` with the Entry ID names a server that is no
 `palladin mcp request <server> --reason <text>` asks the Vault members for access, with
 `--read-only` (default), `--read-write`, `--all` or `--tools a,b`. The wanted tools are sealed
 inside the encrypted reason, so Palladin does not see them. Names that the catalog of a discoverable
-server does not list are mentioned on standard error; the request is sent anyway.
+server does not list are mentioned on standard error; the request is sent anyway. With an active
+grant, the runtime opens its scope first: a request that the scope already includes is not sent,
+and a wider one names that grant as `upgradesGrantId`. The grant keeps working until a member
+decides; a refusal leaves it unchanged.
+
+`get`, `exec` and `inject` with a method that an active GRANULAR grant lacks answer
+`method-not-allowed` with the grant and its methods. Repeated with `--reason`, the call asks a
+member to widen that grant and reports the pending request and the grant that stays active. An
+active FULL grant is never widened by request: a member must change it.
 
 - `palladin-mcp-upstream` is the only code that sends the credential. It accepts named HTTPS
   hosts whose every DNS answer is a public address and connects to exactly the checked address.

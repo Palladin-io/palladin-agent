@@ -397,6 +397,11 @@ impl FakePalladin {
             .expect("reference")
     }
 
+    /// The access answer of the current state, to serve once before the state changes.
+    pub(super) fn access_reply(&self) -> Reply {
+        Reply::json(200, &self.served().access(&self.ids))
+    }
+
     pub(super) fn served(&self) -> MutexGuard<'_, Served> {
         self.served.lock().expect("served")
     }

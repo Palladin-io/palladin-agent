@@ -23,9 +23,9 @@ use browser_pairing::{
 };
 pub use mcp::{
     MAX_FOREIGN_BYTES, McpAccessDecision, McpAccessRequest, McpAddOutcome, McpApiKey,
-    McpCallOutcome, McpCallRequest, McpFailure, McpReconnectOutcome, McpServer, McpServerAccess,
-    McpServerProposal, McpServers, McpSignIn, McpToolsOutcome, PALLADIN_MARK, ServedMcpServer,
-    mcp_server_host,
+    McpCallOutcome, McpCallRequest, McpCurrentAccess, McpFailure, McpReconnectOutcome, McpServer,
+    McpServerAccess, McpServerProposal, McpServers, McpSignIn, McpToolsOutcome, PALLADIN_MARK,
+    ServedMcpServer, mcp_server_host,
 };
 pub use mcp_audit::McpAuditReport;
 pub use submission::{
@@ -6260,7 +6260,10 @@ impl RuntimeSession<'_> {
                 Ok(response) => Ok(Ok(response)),
                 Err(ApiError::Http(404)) => Ok(Err(CredentialAccess::Unavailable)),
                 Err(ApiError::ScriptMethodNotAllowed) => {
-                    Ok(Err(CredentialAccess::MethodNotAllowed))
+                    Ok(Err(CredentialAccess::MethodNotAllowed {
+                        grant_id: None,
+                        approved_methods: None,
+                    }))
                 }
                 Err(ApiError::ScriptExpired) => Ok(Err(CredentialAccess::Expired)),
                 Err(ApiError::Http(429)) => Ok(Err(CredentialAccess::Consumed)),
@@ -6574,9 +6577,13 @@ impl RuntimeSession<'_> {
             _ => WaitHints::default(),
         };
         let policy = resolve_wait_policy(request.wait, hints)?;
-        let pending_grant_id = match &initial {
-            CredentialAccess::Pending { grant_id, .. } => Some(grant_id.clone()),
-            _ => None,
+        let (pending_grant_id, upgrades_grant_id) = match &initial {
+            CredentialAccess::Pending {
+                grant_id,
+                upgrades_grant_id,
+                ..
+            } => (Some(grant_id.clone()), upgrades_grant_id.clone()),
+            _ => (None, None),
         };
         let access = await_grant_exponential(
             initial,
@@ -6590,22 +6597,31 @@ impl RuntimeSession<'_> {
                     .api
                     .get_grant_status(request.vault_id, grant_id)
                     .await?;
-                match status.status {
-                    GrantStatus::Pending => Ok(CredentialAccess::Pending {
+                match (status.status, upgrades_grant_id.clone()) {
+                    (GrantStatus::Pending, upgrades_grant_id) => Ok(CredentialAccess::Pending {
                         grant_id: status.grant_id,
                         created: None,
                         poll_interval_ms: None,
                         max_wait_ms: None,
+                        upgrades_grant_id,
                     }),
-                    GrantStatus::Active => {
+                    // An approved upgrade supersedes the grant it widened; Palladin then answers
+                    // with the access that is current.
+                    (GrantStatus::Active | GrantStatus::Superseded, _) => {
                         self.api
                             .get_credential(request.vault_id, request.entry_id, options)
                             .await
                     }
-                    GrantStatus::Denied => Ok(CredentialAccess::Denied),
-                    GrantStatus::Revoked => Ok(CredentialAccess::Revoked),
-                    GrantStatus::Expired => Ok(CredentialAccess::Expired),
-                    GrantStatus::Consumed => Ok(CredentialAccess::Consumed),
+                    (GrantStatus::Denied, Some(upgrades_grant_id)) => {
+                        Ok(CredentialAccess::UpgradeDenied {
+                            grant_id: status.grant_id,
+                            upgrades_grant_id,
+                        })
+                    }
+                    (GrantStatus::Denied, None) => Ok(CredentialAccess::Denied),
+                    (GrantStatus::Revoked, _) => Ok(CredentialAccess::Revoked),
+                    (GrantStatus::Expired, _) => Ok(CredentialAccess::Expired),
+                    (GrantStatus::Consumed, _) => Ok(CredentialAccess::Consumed),
                 }
             },
             tokio::time::sleep,
@@ -7262,10 +7278,12 @@ fn script_grant_status_as_access(status: GrantStatusResponse) -> CredentialAcces
             created: status.created,
             poll_interval_ms: status.poll_interval_ms,
             max_wait_ms: status.max_wait_ms,
+            upgrades_grant_id: status.upgrades_grant_id,
         },
         // The shared wait primitive stops on every non-Pending value. Unavailable is an
-        // internal signal here: the grant is Active and the caller may fetch the package.
-        GrantStatus::Active => CredentialAccess::Unavailable,
+        // internal signal here: the grant is Active, or another grant of this Agent replaced
+        // it, and the caller may fetch the current package.
+        GrantStatus::Active | GrantStatus::Superseded => CredentialAccess::Unavailable,
         GrantStatus::Denied => CredentialAccess::Denied,
         GrantStatus::Revoked => CredentialAccess::Revoked,
         GrantStatus::Expired => CredentialAccess::Expired,
@@ -8346,7 +8364,10 @@ mod tests {
 
         assert_eq!(
             outcome,
-            CredentialExecOutcome::NotGranted(CredentialAccess::MethodNotAllowed)
+            CredentialExecOutcome::NotGranted(CredentialAccess::MethodNotAllowed {
+                grant_id: None,
+                approved_methods: None,
+            })
         );
         let requests = requests.lock().expect("requests");
         assert_eq!(requests.len(), 1);
@@ -10547,6 +10568,61 @@ mod tests {
             );
             assert!(!request.contains("requestedMethods"));
         }
+    }
+
+    #[tokio::test]
+    async fn a_denied_upgrade_request_reports_the_grant_that_stays_active() {
+        const REQUEST: &str = "77777777-7777-4777-8777-777777777777";
+        const CURRENT: &str = "66666666-6666-4666-8666-666666666666";
+        let pending = format!(
+            r#"{{"access":"pending","grantId":"{REQUEST}","created":true,"upgradesGrantId":"{CURRENT}"}}"#
+        );
+        let denied = format!(
+            r#"{{"grantId":"{REQUEST}","status":"denied","expiresAt":null,"queryLimit":null}}"#
+        );
+        let (host, requests) = credential_server_owned(vec![pending, denied]).await;
+        let encryption = agent_keys();
+        let api = ApiClient::new(
+            ApiHost::parse(&host).expect("host"),
+            OrganizationApiKey::new("pl_shared_organization_fixture".to_owned()),
+            &STANDARD.encode(encryption.current().public_key()),
+            "fixture-host",
+            None,
+        )
+        .expect("API client");
+        let mut session = runtime_session(host, api, encryption);
+        session.operation = RuntimeOperation::GetCredential;
+        let waiting = CredentialDeliveryRequest {
+            wait: WaitOptions {
+                wait_ms: Some(6_000),
+                poll_ms: Some(palladin_credential::wait::MIN_POLL_MS),
+                progress: None,
+            },
+            ..request()
+        };
+
+        let delivery = session
+            .deliver_credential(
+                waiting,
+                CredentialMethod::Get,
+                &CancellationToken::new(),
+                |_| {},
+            )
+            .await
+            .expect("a refusal is a delivery result");
+
+        let CredentialDelivery::NotGranted(access) = delivery else {
+            panic!("an upgrade refusal delivers nothing");
+        };
+        assert_eq!(
+            access,
+            CredentialAccess::UpgradeDenied {
+                grant_id: REQUEST.to_owned(),
+                upgrades_grant_id: CURRENT.to_owned(),
+            }
+        );
+        let requests = requests.lock().expect("requests");
+        assert!(requests[1].contains(&format!("/grants/{REQUEST}/status")));
     }
 
     #[tokio::test]

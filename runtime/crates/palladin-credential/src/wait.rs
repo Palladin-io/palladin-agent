@@ -388,6 +388,7 @@ mod tests {
             created: None,
             poll_interval_ms: None,
             max_wait_ms: None,
+            upgrades_grant_id: None,
         }
     }
 

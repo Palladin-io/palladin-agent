@@ -219,12 +219,28 @@ pub enum CredentialAccess {
         created: Option<bool>,
         poll_interval_ms: Option<u64>,
         max_wait_ms: Option<u64>,
+        /// The active grant that this pending request would widen; it keeps working meanwhile.
+        upgrades_grant_id: Option<String>,
     },
     Denied,
+    /// A member refused to widen the active grant `upgrades_grant_id`, which stays active.
+    UpgradeDenied {
+        grant_id: String,
+        upgrades_grant_id: String,
+    },
     Revoked,
     Expired,
     Consumed,
-    MethodNotAllowed,
+    /// The active grant `grant_id` does not allow the method. A request with a reason asks a
+    /// member to widen it.
+    MethodNotAllowed {
+        grant_id: Option<String>,
+        approved_methods: Option<u16>,
+    },
+    /// An active FULL grant lacks the method. Only a member can change a FULL grant.
+    FullGrantMethodNotAllowed {
+        grant_id: String,
+    },
     ScriptExecOnly,
     /// Credit Card and Passkey Entries: the Agent may only use them through Inject.
     InjectOnly,
@@ -316,6 +332,8 @@ struct CredentialAccessWire {
     created: Option<bool>,
     poll_interval_ms: Option<u64>,
     max_wait_ms: Option<u64>,
+    upgrades_grant_id: Option<String>,
+    code: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -349,11 +367,10 @@ impl<'de> Deserialize<'de> for CredentialAccess {
             .delivery_policy
             .map(GrantDeliveryPolicyWire::into_code)
             .transpose()?;
-        let granted_fields_absent = wire.organization_id.is_none()
+        let delivery_fields_absent = wire.organization_id.is_none()
             && wire.vault_id.is_none()
             && wire.agent_id.is_none()
             && wire.agent_access_epoch.is_none()
-            && wire.approved_methods.is_none()
             && wire.entry_id.is_none()
             && wire.grant_type.is_none()
             && delivery_policy.is_none()
@@ -362,13 +379,16 @@ impl<'de> Deserialize<'de> for CredentialAccess {
             && wire.agent_wrapped_vault_key.is_none()
             && wire.entry_key.is_none()
             && wire.member_secret.is_none();
-        let pending_fields_absent = wire.grant_id.is_none()
-            && wire.created.is_none()
-            && wire.poll_interval_ms.is_none()
-            && wire.max_wait_ms.is_none();
+        let granted_fields_absent = delivery_fields_absent && wire.approved_methods.is_none();
+        let timing_fields_absent =
+            wire.created.is_none() && wire.poll_interval_ms.is_none() && wire.max_wait_ms.is_none();
+        let upgrade_fields_absent = wire.upgrades_grant_id.is_none() && wire.code.is_none();
+        let pending_fields_absent =
+            wire.grant_id.is_none() && timing_fields_absent && upgrade_fields_absent;
         match wire.access.as_str() {
             "granted"
-                if wire.created.is_none()
+                if upgrade_fields_absent
+                    && wire.created.is_none()
                     && wire.poll_interval_ms.is_none()
                     && wire.max_wait_ms.is_none() =>
             {
@@ -438,20 +458,49 @@ impl<'de> Deserialize<'de> for CredentialAccess {
                     inject_discovery_binding: wire.inject_discovery_binding,
                 })
             }
-            "pending" if granted_fields_absent => Ok(Self::Pending {
+            "pending" if granted_fields_absent && wire.code.is_none() => Ok(Self::Pending {
                 grant_id: wire
                     .grant_id
                     .ok_or_else(|| de::Error::missing_field("grantId"))?,
                 created: wire.created,
                 poll_interval_ms: wire.poll_interval_ms,
                 max_wait_ms: wire.max_wait_ms,
+                upgrades_grant_id: wire.upgrades_grant_id,
             }),
-            "denied" if granted_fields_absent && pending_fields_absent => Ok(Self::Denied),
+            "denied" if granted_fields_absent && pending_fields_absent && upgrade_fields_absent => {
+                Ok(Self::Denied)
+            }
+            "denied" if granted_fields_absent && wire.code.is_none() && timing_fields_absent => {
+                Ok(Self::UpgradeDenied {
+                    grant_id: wire
+                        .grant_id
+                        .ok_or_else(|| de::Error::missing_field("grantId"))?,
+                    upgrades_grant_id: wire
+                        .upgrades_grant_id
+                        .ok_or_else(|| de::Error::missing_field("upgradesGrantId"))?,
+                })
+            }
             "revoked" if granted_fields_absent && pending_fields_absent => Ok(Self::Revoked),
             "expired" if granted_fields_absent && pending_fields_absent => Ok(Self::Expired),
             "consumed" if granted_fields_absent && pending_fields_absent => Ok(Self::Consumed),
-            "method-not-allowed" if granted_fields_absent && pending_fields_absent => {
-                Ok(Self::MethodNotAllowed)
+            "method-not-allowed"
+                // It names the active grant and the methods that grant allows.
+                if delivery_fields_absent
+                    && timing_fields_absent
+                    && wire.upgrades_grant_id.is_none() =>
+            {
+                match wire.code.as_deref() {
+                    None => Ok(Self::MethodNotAllowed {
+                        grant_id: wire.grant_id,
+                        approved_methods: wire.approved_methods,
+                    }),
+                    Some("full-grant-method-not-allowed") => Ok(Self::FullGrantMethodNotAllowed {
+                        grant_id: wire
+                            .grant_id
+                            .ok_or_else(|| de::Error::missing_field("grantId"))?,
+                    }),
+                    Some(_) => Err(de::Error::custom("unknown method denial code")),
+                }
             }
             "script-exec-only" if granted_fields_absent && pending_fields_absent => {
                 Ok(Self::ScriptExecOnly)
@@ -530,6 +579,17 @@ pub enum GrantStatus {
     Revoked,
     Expired,
     Consumed,
+    /// Replaced by another grant of this Agent, such as an approved upgrade request.
+    Superseded,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum GrantRequestType {
+    Enrollment,
+    AccessRequest,
+    /// Asks to widen the active grant named by `upgrades_grant_id`.
+    UpgradeRequest,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -542,6 +602,8 @@ pub struct GrantStatusResponse {
     pub created: Option<bool>,
     pub poll_interval_ms: Option<u64>,
     pub max_wait_ms: Option<u64>,
+    pub request_type: Option<GrantRequestType>,
+    pub upgrades_grant_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -833,7 +895,8 @@ pub(crate) struct StaleRequestBody {
 mod tests {
     use super::{
         AgentDiscoverySnapshotResponse, AgentVaultManifestsResponse, CredentialAccess,
-        CredentialCiphertext, CredentialGrantType,
+        CredentialCiphertext, CredentialGrantType, GrantRequestType, GrantStatus,
+        GrantStatusResponse,
     };
 
     const GRANTED: &str = r#"{
@@ -1039,6 +1102,123 @@ mod tests {
             r#""expiresAt":"2026-08-28T12:00:00Z""#,
         );
         assert!(serde_json::from_str::<CredentialAccess>(&confused).is_err());
+    }
+
+    /// A refusal or pending answer as the backend writes it, with its empty delivery fields.
+    fn backend_answer(fields: serde_json::Value) -> Result<CredentialAccess, serde_json::Error> {
+        let mut answer = serde_json::json!({
+            "organizationId": null, "vaultId": null, "agentId": null, "agentAccessEpoch": null,
+            "approvedMethods": null, "entryId": null, "grantType": null, "deliveryPolicy": null,
+            "expiresAt": null, "grantEnvelope": null, "agentWrappedVaultKey": null,
+            "entryKey": null, "memberSecret": null, "grantId": null, "created": null,
+            "pollIntervalMs": null, "maxWaitMs": null
+        });
+        for (name, value) in fields.as_object().expect("fields") {
+            answer[name] = value.clone();
+        }
+        serde_json::from_value(answer)
+    }
+
+    const REQUEST: &str = "77777777-7777-4777-8777-777777777777";
+    const CURRENT: &str = "66666666-6666-4666-8666-666666666666";
+
+    #[test]
+    fn upgrade_answers_name_the_request_and_the_grant_it_widens() {
+        assert_eq!(
+            backend_answer(serde_json::json!({
+                "access": "pending", "grantId": REQUEST, "created": true,
+                "upgradesGrantId": CURRENT
+            }))
+            .expect("pending upgrade"),
+            CredentialAccess::Pending {
+                grant_id: REQUEST.to_owned(),
+                created: Some(true),
+                poll_interval_ms: None,
+                max_wait_ms: None,
+                upgrades_grant_id: Some(CURRENT.to_owned()),
+            }
+        );
+        assert_eq!(
+            backend_answer(serde_json::json!({
+                "access": "denied", "grantId": REQUEST, "upgradesGrantId": CURRENT
+            }))
+            .expect("denied upgrade"),
+            CredentialAccess::UpgradeDenied {
+                grant_id: REQUEST.to_owned(),
+                upgrades_grant_id: CURRENT.to_owned(),
+            }
+        );
+        assert_eq!(
+            backend_answer(serde_json::json!({ "access": "denied" })).expect("denied"),
+            CredentialAccess::Denied
+        );
+        for confused in [
+            serde_json::json!({ "access": "denied", "grantId": REQUEST }),
+            serde_json::json!({ "access": "denied", "upgradesGrantId": CURRENT }),
+            serde_json::json!({ "access": "revoked", "upgradesGrantId": CURRENT }),
+        ] {
+            assert!(backend_answer(confused).is_err());
+        }
+    }
+
+    #[test]
+    fn a_method_denial_tells_a_granular_grant_from_a_full_grant() {
+        assert_eq!(
+            backend_answer(serde_json::json!({
+                "access": "method-not-allowed", "approvedMethods": 2, "grantId": CURRENT
+            }))
+            .expect("granular denial"),
+            CredentialAccess::MethodNotAllowed {
+                grant_id: Some(CURRENT.to_owned()),
+                approved_methods: Some(2),
+            }
+        );
+        assert_eq!(
+            backend_answer(serde_json::json!({ "access": "method-not-allowed" }))
+                .expect("legacy denial"),
+            CredentialAccess::MethodNotAllowed {
+                grant_id: None,
+                approved_methods: None,
+            }
+        );
+        assert_eq!(
+            backend_answer(serde_json::json!({
+                "access": "method-not-allowed", "approvedMethods": 3, "grantId": CURRENT,
+                "code": "full-grant-method-not-allowed"
+            }))
+            .expect("FULL denial"),
+            CredentialAccess::FullGrantMethodNotAllowed {
+                grant_id: CURRENT.to_owned(),
+            }
+        );
+        for confused in [
+            serde_json::json!({ "access": "method-not-allowed", "code": "other" }),
+            serde_json::json!({
+                "access": "method-not-allowed", "code": "full-grant-method-not-allowed"
+            }),
+            serde_json::json!({ "access": "method-not-allowed", "entryId": "entry" }),
+        ] {
+            assert!(backend_answer(confused).is_err());
+        }
+    }
+
+    #[test]
+    fn a_grant_status_names_a_superseded_grant_and_an_upgrade_request() {
+        let status: GrantStatusResponse = serde_json::from_value(serde_json::json!({
+            "grantId": REQUEST, "status": "superseded", "expiresAt": null, "queryLimit": null
+        }))
+        .expect("superseded");
+        assert_eq!(status.status, GrantStatus::Superseded);
+        let requested: GrantStatusResponse = serde_json::from_value(serde_json::json!({
+            "grantId": REQUEST, "status": "pending", "requestType": "upgradeRequest",
+            "upgradesGrantId": CURRENT
+        }))
+        .expect("upgrade request");
+        assert_eq!(
+            requested.request_type,
+            Some(GrantRequestType::UpgradeRequest)
+        );
+        assert_eq!(requested.upgrades_grant_id.as_deref(), Some(CURRENT));
     }
 
     fn granted_granular_json() -> serde_json::Value {
