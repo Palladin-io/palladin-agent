@@ -132,13 +132,16 @@ const MAX_SYNC_STATE_CHANGED_ATTEMPTS: usize = 3;
 const SYNC_STATE_CHANGED_BACKOFF_MS: u64 = 50;
 
 /// The backend is the party the pinned Vault and approver keys constrain, so an Agent ID it
-/// reports for an already registered profile must never reset them.
-fn ensure_registered_agent_id_unchanged(
+/// reports must never reset them. A profile without pins has no trust to lose and follows it.
+fn ensure_pins_survive_registered_agent_id(
     config: &PublicProfileConfig,
     agent_id: &str,
 ) -> Result<(), RuntimeError> {
+    let pinned = !config.vault_trust_anchors.is_empty() || config.approver_trust_anchor.is_some();
     match config.agent_id.as_deref() {
-        Some(registered) if registered != agent_id => Err(RuntimeError::AgentIdentityChanged),
+        Some(registered) if pinned && registered != agent_id => {
+            Err(RuntimeError::AgentIdentityChanged)
+        }
         _ => Ok(()),
     }
 }
@@ -2252,7 +2255,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
             AgentRegistrationResult::Unreachable { .. } => None,
         };
         if let (Some(existing), Some(agent_id)) = (&existing_config, &agent_id)
-            && let Err(error) = ensure_registered_agent_id_unchanged(existing, agent_id)
+            && let Err(error) = ensure_pins_survive_registered_agent_id(existing, agent_id)
         {
             self.cleanup_unused_new_organization(
                 &state,
@@ -2284,13 +2287,16 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
                     .unwrap_or_default(),
                 vault_trust_anchors: existing_config
                     .as_ref()
+                    .filter(|config| config.agent_id == agent_id)
                     .map(|config| config.vault_trust_anchors.clone())
                     .unwrap_or_default(),
                 discovery_cache: existing_config
                     .as_ref()
+                    .filter(|config| config.agent_id == agent_id)
                     .and_then(|config| config.discovery_cache.clone()),
                 approver_trust_anchor: existing_config
                     .as_ref()
+                    .filter(|config| config.agent_id == agent_id)
                     .and_then(|config| config.approver_trust_anchor.clone()),
                 agent_id,
                 agent_active,
@@ -2476,7 +2482,7 @@ impl<S: SecretStore + Sync> RuntimeService<S> {
         | AgentRegistrationResult::Active { agent_id, .. }
         | AgentRegistrationResult::Deactivated { agent_id } = &registration
         {
-            ensure_registered_agent_id_unchanged(&config, agent_id)?;
+            ensure_pins_survive_registered_agent_id(&config, agent_id)?;
             config.agent_id = Some(agent_id.clone());
             config.agent_active = matches!(&registration, AgentRegistrationResult::Active { .. });
             config.encryption_public_key = Some(STANDARD.encode(encryption.current().public_key()));
@@ -7327,7 +7333,7 @@ pub enum RuntimeError {
     #[error("the Palladin API reported a different Agent signing key; the profile was not changed")]
     SigningKeyMismatch,
     #[error(
-        "the Palladin API reported a different Agent ID for this profile; the profile and its pinned Vault and approver keys were not changed. If this Agent was removed and has to enroll again, run `palladin --id <profile> disconnect --purge --confirm` and connect it again"
+        "the Palladin API reported a different Agent ID for this profile; the profile and its pinned Vault and approver keys were not changed. If this Agent was removed and has to enroll again, run `palladin --id <profile> disconnect --purge --confirm` and then `palladin --id <profile> connect`"
     )]
     AgentIdentityChanged,
     #[error("signed runtime release manifest is not configured; no identity was opened")]
@@ -11679,7 +11685,7 @@ mod tests {
         );
         let created = service.create_profile("default", None).expect("profile");
         let backend = Arc::new(Mutex::new(RegistrationBackend {
-            agent_id: TEST_AGENT_ID.to_owned(),
+            agent_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc".to_owned(),
             vault_signing_seed: 4,
             ..RegistrationBackend::default()
         }));
@@ -11720,6 +11726,14 @@ mod tests {
         };
 
         connect().await.expect("connect");
+        // Without pins there is no trust to lose, so re-enrollment needs no extra step.
+        backend.lock().expect("backend").agent_id = TEST_AGENT_ID.to_owned();
+        connect().await.expect("reconnect as a new Agent");
+        service
+            .status(Some("default"), "fixture-host", &connection)
+            .await
+            .expect("status");
+        assert_eq!(stored().agent_id.as_deref(), Some(TEST_AGENT_ID));
         open_session()
             .await
             .search_entries("service", None, None)

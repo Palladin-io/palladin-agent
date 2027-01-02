@@ -37,11 +37,12 @@ cross-Vault trust chain.
 
 The pins belong to the registered Agent of the signed local profile, and the
 backend cannot move them. When `status` or `connect` receives an Agent ID other
-than the registered one, the command fails, the profile is left unchanged, and
-every pinned Vault key, the pinned approver key and the Discovery checkpoint are
-kept. An Agent that was removed and has to enroll again starts from a new
-profile: the operator runs `palladin --id <profile> disconnect --purge --confirm`,
-a CLI-only command with no MCP path, and connects it again.
+than the registered one for a profile that holds a pinned Vault or approver key,
+the command fails, the profile is left unchanged, and every pin and the
+Discovery checkpoint are kept. To enroll such a profile again after its Agent
+was removed, the operator runs `palladin --id <profile> disconnect --purge --confirm`,
+a CLI-only command with no MCP path, and connects it again. A profile without
+pins follows the reported Agent ID as before.
 
 The Discovery index is serialized without credential plaintext, encrypted to
 the Agent's X25519 identity, and written atomically. Its digest and sequence are
