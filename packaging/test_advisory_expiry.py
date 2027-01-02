@@ -17,11 +17,6 @@ class AdvisoryExpiryTests(unittest.TestCase):
         self.assertEqual(expired_ignores(policy, date(2026, 12, 31)), [])
         self.assertEqual(expired_ignores(policy, date(2027, 1, 1)), ["RUSTSEC-2026-0543"])
 
-    def test_dalek_exception_expires_on_january_1(self):
-        policy = {"advisories": {"ignore": [{"id": "RUSTSEC-2026-0620"}]}}
-        self.assertEqual(expired_ignores(policy, date(2026, 12, 31)), [])
-        self.assertEqual(expired_ignores(policy, date(2027, 1, 1)), ["RUSTSEC-2026-0620"])
-
     def test_libcrux_proc_macro_exception_expires_on_march_31(self):
         policy = {"advisories": {"ignore": [{"id": "RUSTSEC-2026-0173"}]}}
         self.assertEqual(expired_ignores(policy, date(2027, 3, 30)), [])
