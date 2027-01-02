@@ -607,7 +607,10 @@ fn script_exec_result_returns_safe_stdout_or_one_explicit_withheld_code() {
 
 #[test]
 fn script_method_not_allowed_mcp_denial_contains_no_execution_output() {
-    let access = CredentialAccess::MethodNotAllowed;
+    let access = CredentialAccess::MethodNotAllowed {
+        grant_id: None,
+        approved_methods: None,
+    };
     let message = access_message(&access, CredentialMethod::Exec).expect("denial message");
     let outcome = pretty_result(&AccessResult {
         access: access_name(&access),

@@ -36,7 +36,7 @@ use palladin_core::panic::install_redacted_panic_hook;
 use palladin_core::profiles::ProfileRepository;
 use palladin_core::secret::OrganizationApiKey;
 use palladin_core::terminal::is_safe_terminal_text;
-use palladin_credential::access::{access_message, exit_code_for_access};
+use palladin_credential::access::{EX_NOPERM, EX_TEMPFAIL, access_message, exit_code_for_access};
 use palladin_credential::fields::{FieldSelector, redact_totp_secrets, resolve_field};
 use palladin_credential::generator::{
     ALL_CLASSES, CharacterClass, DEFAULT_PASSWORD_LENGTH, DEFAULT_SYMBOLS, PasswordPolicy,
@@ -1286,6 +1286,56 @@ async fn mcp_request(
             println!("Access is active. Call a tool with palladin mcp call.");
             synchronize_clients(service, Some(session.profile_name())).await;
             ExitCode::SUCCESS
+        }
+        Ok(McpAccessDecision::Covered { current }) => {
+            println!(
+                "Access is active (current scope: {}). Call a tool with palladin mcp call.",
+                safe_terminal_text(&current.scope)
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(McpAccessDecision::Widened {
+            current,
+            includes_request,
+        }) => {
+            synchronize_clients(service, Some(session.profile_name())).await;
+            if includes_request {
+                println!(
+                    "Access widened to {}. Call a tool with palladin mcp call.",
+                    safe_terminal_text(&current.scope)
+                );
+                ExitCode::SUCCESS
+            } else {
+                eprintln!(
+                    "Error: A member decided the request, but the current access ({}) does not include the requested scope.",
+                    safe_terminal_text(&current.scope)
+                );
+                ExitCode::from(EX_NOPERM)
+            }
+        }
+        Ok(McpAccessDecision::UpgradePending {
+            request_id,
+            current,
+        }) => {
+            eprintln!(
+                "Requested wider access (request {}), awaiting approval. Current access ({}, grant {}) stays active.",
+                palladin_cli::shorten_identifier(&request_id),
+                safe_terminal_text(&current.scope),
+                palladin_cli::shorten_identifier(&current.grant_id)
+            );
+            ExitCode::from(EX_TEMPFAIL)
+        }
+        Ok(McpAccessDecision::UpgradeDenied {
+            request_id,
+            current,
+        }) => {
+            eprintln!(
+                "Error: A member denied wider access (request {}). Current access ({}, grant {}) stays active.",
+                palladin_cli::shorten_identifier(&request_id),
+                safe_terminal_text(&current.scope),
+                palladin_cli::shorten_identifier(&current.grant_id)
+            );
+            ExitCode::from(EX_NOPERM)
         }
         Ok(McpAccessDecision::NotGranted(access)) => {
             if let Some(message) = access_message(&access, CredentialMethod::Exec) {

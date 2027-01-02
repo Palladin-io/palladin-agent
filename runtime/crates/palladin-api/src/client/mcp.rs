@@ -305,14 +305,19 @@ impl ApiClient {
     }
 
     /// Asks for access. The wanted tools are part of the encrypted reason. An active or pending
-    /// grant, or a member's refusal, is answered instead of a new request.
+    /// grant, or a member's refusal, is answered instead of a new request. `upgrades_grant_id`
+    /// names the current active McpAccess grant that the request asks to widen.
     pub async fn request_mcp_access(
         &self,
         vault_id: &str,
         entry_id: &str,
         encrypted_reason: &EncryptedReasonEnvelope,
+        upgrades_grant_id: Option<&str>,
     ) -> Result<crate::GrantStatusResponse, ApiError> {
-        let body = serde_json::json!({ "encryptedReason": encrypted_reason });
+        let mut body = serde_json::json!({ "encryptedReason": encrypted_reason });
+        if let Some(grant_id) = upgrades_grant_id {
+            body["upgradesGrantId"] = serde_json::json!(grant_id);
+        }
         self.mcp_post(vault_id, entry_id, "request-access", &body)
             .await
     }
